@@ -1,0 +1,14 @@
+PiShock – Intiface Bridge v0.2.4
+Date: 2026-11-23
+
+Local verification:
+- 93 automated tests pass with `python -m pytest -q`.
+- New tests verify old Custom profile backward compatibility, Step/Linear/Sine 25 ms waveform samples,
+  accurate conversion from Sine presets into editable points, and interpolation persistence.
+- Xvfb GUI smoke test passed with two remembered DG-LAB controllers and four channel cards.
+- GUI test: click/drag Sine points, convert to editable Custom, switch interpolation,
+  auto-save independently per channel, display side-by-side at 1150px and stacked at 580px.
+- PiShock cloud transport, controller and DG-LAB BLE packet-writing/connection paths were not modified.
+
+Not hardware-verified here:
+- Actual Windows PyInstaller build and physical DG-LAB/PiShock output.

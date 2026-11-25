@@ -1,0 +1,14 @@
+{
+  "version": { "major": 5, "minor": 5 },
+  "user_configs": {
+    "protocols": {
+      "lovense": {
+        "communication": [
+          { "websocket": { "name": "LVSDevice" } }
+        ],
+        "configurations": []
+      }
+    },
+    "devices": []
+  }
+}

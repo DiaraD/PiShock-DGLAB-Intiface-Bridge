@@ -1,0 +1,542 @@
+"""DG-LAB BLE bonding, persistent reconnection and optional output hosting.
+
+The write driver is in dglab_output.py; no automatic output on pairing.
+Runs an asyncio event loop on its own thread for the lifetime of the GUI.
+Windows reconnection may use a paired-device WinRT GATT fallback when the
+peripheral no longer advertises outside pairing mode.
+"""
+from __future__ import annotations
+
+import asyncio
+import queue
+import re
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+ADDRESS_RE = re.compile(r"^(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$")
+
+
+@dataclass(frozen=True)
+class RememberedDevice:
+    address: str
+    kind: str
+    label: str
+
+    def __post_init__(self):
+        if not ADDRESS_RE.fullmatch(self.address):
+            raise ValueError("Invalid Bluetooth address")
+        if self.kind not in {"Opossum vibration controller (V1)", "DG-LAB Coyote e-stim 3.0",
+                             "DG-LAB Coyote e-stim 2.0"}:
+            raise ValueError("Unrecognized DG-LAB device type")
+        if not 1 <= len(self.label) <= 80:
+            raise ValueError("Invalid device label")
+
+    def serialize(self) -> dict:
+        return {"address": self.address.upper().replace("-", ":"),
+                "kind": self.kind, "label": self.label}
+
+    @classmethod
+    def parse(cls, item: dict) -> "RememberedDevice":
+        return cls(str(item["address"]), str(item["kind"]), str(item["label"]))
+
+
+class WindowsPairedGATT:
+    """WinRT GATT client using the OS paired-device cache (no advertisement scan).
+
+    The session is not a BleakClient; it implements the minimal async BLE API
+    used by DGOutputDriver: write_gatt_char, start_notify and stop_notify.
+    Windows-only; the implementation cannot be exercised in Linux tests.
+    """
+    def __init__(self, device, service, session):
+        self.device, self.service, self.session = device, service, session
+        self._characteristics = {}
+        self._notifications = {}
+
+    @property
+    def is_connected(self) -> bool:
+        from winrt.windows.devices.bluetooth import BluetoothConnectionStatus
+        return self.device.connection_status == BluetoothConnectionStatus.CONNECTED
+
+    async def _characteristic(self, char_uuid: str):
+        import uuid
+        from winrt.windows.devices.bluetooth import BluetoothCacheMode
+        from winrt.windows.devices.bluetooth.genericattributeprofile import GattCommunicationStatus
+        key = char_uuid.lower()
+        if key in self._characteristics:
+            return self._characteristics[key]
+        result = await self.service.get_characteristics_async(BluetoothCacheMode.UNCACHED)
+        if result.status != GattCommunicationStatus.SUCCESS:
+            raise ConnectionError(f'Windows GATT characteristic enumeration: {result.status}')
+        found = next((ch for ch in result.characteristics if ch.uuid == uuid.UUID(key)), None)
+        if found is None:
+            raise ConnectionError(f'DG-LAB GATT characteristic {key} not available')
+        self._characteristics[key] = found
+        return found
+
+    async def write_gatt_char(self, char_uuid: str, data: bytes, response=True):
+        from winrt.windows.storage.streams import Buffer
+        from winrt.windows.devices.bluetooth.genericattributeprofile import GattWriteOption, GattCommunicationStatus
+        characteristic = await self._characteristic(char_uuid)
+        payload = bytes(data)
+        buffer = Buffer(len(payload))
+        buffer.length = len(payload)
+        with memoryview(buffer) as view:
+            view[:] = payload
+        choice = GattWriteOption.WRITE_WITH_RESPONSE if response else GattWriteOption.WRITE_WITHOUT_RESPONSE
+        result = await characteristic.write_value_with_result_and_option_async(buffer, choice)
+        if result.status != GattCommunicationStatus.SUCCESS:
+            raise ConnectionError(f'Windows GATT write returned {result.status}')
+
+    async def start_notify(self, char_uuid: str, callback):
+        from winrt.windows.devices.bluetooth.genericattributeprofile import (
+            GattCommunicationStatus, GattClientCharacteristicConfigurationDescriptorValue as CCCD)
+        characteristic = await self._characteristic(char_uuid)
+        key = char_uuid.lower()
+        if key in self._notifications:
+            return
+        def on_value(sender, args):
+            with memoryview(args.characteristic_value) as frame:
+                callback(sender, bytes(frame))
+        token = characteristic.add_value_changed(on_value)
+        try:
+            status = await characteristic.write_client_characteristic_configuration_descriptor_async(CCCD.NOTIFY)
+            if status != GattCommunicationStatus.SUCCESS:
+                raise ConnectionError(f'Windows GATT notification subscription: {status}')
+        except Exception:
+            characteristic.remove_value_changed(token)
+            raise
+        self._notifications[key] = (characteristic, token)
+
+    async def stop_notify(self, char_uuid: str):
+        from winrt.windows.devices.bluetooth.genericattributeprofile import (
+            GattClientCharacteristicConfigurationDescriptorValue as CCCD)
+        key = char_uuid.lower()
+        if key not in self._notifications:
+            return
+        characteristic, token = self._notifications.pop(key)
+        characteristic.remove_value_changed(token)
+        await characteristic.write_client_characteristic_configuration_descriptor_async(CCCD.NONE)
+
+    async def disconnect(self):
+        for key in list(self._notifications):
+            try:
+                await self.stop_notify(key)
+            except Exception:
+                pass
+        self._characteristics.clear()
+        if self.session is not None:
+            self.session.maintain_connection = False
+            self.session.close()
+        if self.service is not None:
+            self.service.close()
+        self.device.close()
+
+
+async def connect_paired_windows(address: str):
+    """Use Windows' paired device cache instead of a fresh BLE scan.
+
+    WinRT may still refuse connection if the device is not actually bonded to
+    this PC, is connected to a phone, or has a stale/randomized identity.
+    """
+    from winrt.windows.devices.bluetooth import BluetoothLEDevice
+    from winrt.windows.devices.bluetooth.genericattributeprofile import GattCommunicationStatus, GattSession
+    from winrt.windows.devices.bluetooth import BluetoothCacheMode
+
+    device = await BluetoothLEDevice.from_bluetooth_address_async(int(address.replace(":", "").replace("-", ""), 16))
+    if device is None:
+        raise ConnectionError("Not found in Windows Bluetooth cache; pair once with this PC")
+    service = None
+    session = None
+    try:
+        info = device.device_information
+        if not info.pairing.is_paired:
+            raise ConnectionError("Windows does not have a Bluetooth bond for this device; use Pair once")
+        # Force a device round-trip: cached service metadata is not evidence of a live link.
+        result = await device.get_gatt_services_async(BluetoothCacheMode.UNCACHED)
+        if result.status != GattCommunicationStatus.SUCCESS or not result.services:
+            raise ConnectionError(f"Windows could not read device GATT services ({result.status})")
+        import uuid
+        # The 180C service contains both the Opossum and Coyote 3.0 write and
+        # notify characteristics. The first returned service may be Battery.
+        service_uuid = uuid.UUID('0000180c-0000-1000-8000-00805f9b34fb')
+        service = next((svc for svc in result.services if svc.uuid == service_uuid), None)
+        if service is None:
+            raise ConnectionError('Paired controller does not expose DG-LAB 0x180C GATT service')
+        session = await GattSession.from_device_id_async(service.device_id)
+        if session is None:
+            raise ConnectionError("Windows could not maintain a GATT session")
+        session.maintain_connection = True
+        return WindowsPairedGATT(device, service, session)
+    except Exception:
+        if session is not None:
+            session.close()
+        if service is not None:
+            service.close()
+        device.close()
+        raise
+
+
+async def pair_initial(address: str, scanner=None, client_factory=None, *, bond: bool = True):
+    """Discover and bond a *named and explicitly selected* peripheral.
+
+    Returns a connected BLE client that must remain on a running event loop.
+    """
+    if scanner is None:
+        from bleak import BleakScanner
+        scanner = BleakScanner
+    device = await scanner.find_device_by_address(address, timeout=7.0)
+    if device is None:
+        raise ConnectionError("Device not advertising; enable pairing mode and press Pair within 20 seconds")
+    if client_factory is None:
+        from bleak import BleakClient
+        client_factory = BleakClient
+    # Only Coyote V3 with newer firmware is known to require an OS bond.
+    # V2 and Opossum can support connection without Windows pairing.
+    client = client_factory(device, pair=bond, timeout=30.0)
+    await client.connect()
+    if not client.is_connected:
+        raise ConnectionError("Bluetooth connection was not established")
+    return client
+
+
+async def reconnect_remembered(address: str, *, client_factory=None, winrt_connector=None, windows=False,
+                               prefer_paired_cache=False):
+    """Reconnect using BLE, then the Windows bonded GATT cache.
+
+    Prefer the paired cache for newer Coyote V3 firmware, which may advertise
+    anonymously after bonding. Otherwise, use an ordinary BLE connection first.
+    Failure of either path is not a signal that the device needs a factory reset.
+    """
+    if client_factory is None:
+        from bleak import BleakClient
+        client_factory = BleakClient
+    if winrt_connector is None:
+        winrt_connector = connect_paired_windows
+    failure_details = []
+    methods = (["cache", "ble"] if windows and prefer_paired_cache
+               else (["ble", "cache"] if windows else ["ble"]))
+    for method in methods:
+        try:
+            if method == "cache":
+                client = await asyncio.wait_for(winrt_connector(address), timeout=14.0)
+                if not client.is_connected:
+                    await client.disconnect()
+                    raise ConnectionError("Windows GATT session was not connected")
+                return client, "Windows paired-device cache"
+            client = client_factory(address, pair=False, timeout=8.0)
+            await client.connect()
+            if not client.is_connected:
+                raise ConnectionError("BLE device did not connect")
+            return client, "BLE"
+        except Exception as exc:
+            failure_details.append(f"{method}: {type(exc).__name__} ({str(exc)[:85]})")
+    raise ConnectionError("; ".join(failure_details))
+
+
+class DGConnectionManager:
+    """One remembered DG-LAB device with an optional two-channel Intiface driver."""
+    def __init__(self, event_queue: queue.Queue, remembered: RememberedDevice | None = None,
+                 auto_connect: bool = True, connector: Callable | None = None,
+                 pairer: Callable | None = None, retry_seconds: float = 12.0):
+        self.events = event_queue
+        self.actions: queue.Queue[tuple] = queue.Queue()
+        self.remembered = remembered
+        self.auto_connect = auto_connect
+        self.connector = connector or reconnect_remembered
+        self.pairer = pairer or pair_initial
+        self.retry_seconds = retry_seconds
+        self.output_config = {'enabled': {'A': False, 'B': False},
+                              'url': 'ws://127.0.0.1:54817', 'options': None}
+        self._stop = threading.Event()
+        self.thread: threading.Thread | None = None
+
+    def start(self):
+        if self.thread and self.thread.is_alive():
+            return
+        self.thread = threading.Thread(target=self._thread_main, daemon=True, name="DG-LAB-BLE-GATT")
+        self.thread.start()
+
+    def pair(self, candidate: RememberedDevice):
+        self.actions.put(("pair", candidate))
+
+    def reconnect(self):
+        self.actions.put(("reconnect", None))
+
+    def forget(self):
+        self.actions.put(("forget", None))
+
+    def set_auto_connect(self, value: bool):
+        self.actions.put(("auto", bool(value)))
+
+    def configure_outputs(self, enabled: dict, url: str, options):
+        self.output_config = {'enabled': dict(enabled), 'url': url, 'options': options}
+        self.actions.put(('configure', None))
+
+    def shutdown(self):
+        self._stop.set()
+        self.actions.put(("quit", None))
+
+    def _thread_main(self):
+        try:
+            asyncio.run(self._run())
+        except Exception as exc:
+            self.events.put(("status", f"Bluetooth worker stopped: {type(exc).__name__}"))
+
+    async def _run(self):
+        current = None
+        active = None
+        attempted = 0.0
+        from .dglab_output import DGOutputDriver, OPOSSUM, COYOTE3
+        from .dglab_virtual import dg_virtual_session
+        driver = None
+        output_task = None
+        virtual_tasks = {}
+        output_client = None
+        virtual_url = None
+        failed_output_client = None
+        unwritable_logged_client = None
+
+        async def stop_output():
+            nonlocal driver, output_task, output_client, virtual_url
+            for task in virtual_tasks.values():
+                task.cancel()
+            if virtual_tasks:
+                await asyncio.gather(*virtual_tasks.values(), return_exceptions=True)
+            virtual_tasks.clear()
+            if output_task is not None:
+                output_task.cancel()
+                await asyncio.gather(output_task, return_exceptions=True)
+                output_task = None
+            driver = output_client = virtual_url = None
+
+        pending_request = None
+        if self.remembered and self.auto_connect:
+            pending_request = ("reconnect", None)
+        self.events.put(("status", "Disconnected"))
+        try:
+            while not self._stop.is_set():
+                action = pending_request
+                pending_request = None
+                while True:
+                    try:
+                        new_action = self.actions.get_nowait()
+                    except queue.Empty:
+                        break
+                    action = new_action
+                if action:
+                    cmd, arg = action
+                    if cmd == "quit":
+                        break
+                    if cmd == "forget":
+                        failed_output_client = None
+                        await stop_output()
+                        self.remembered = None
+                        self.auto_connect = False
+                        if current is not None:
+                            await current.disconnect()
+                        current = active = None
+                        self.events.put(("status", "Forgotten (no DG-LAB device selected)"))
+                    elif cmd == "auto":
+                        self.auto_connect = bool(arg)
+                    elif cmd == "pair":
+                        failed_output_client = None
+                        await stop_output()
+                        if current is not None:
+                            await current.disconnect()
+                        current = active = None
+                        self.events.put(("status", "Pairing selected DG-LAB device with this PC…"))
+                        try:
+                            # Ask Windows to bond only for newer Coyote V3; other
+                            # DG-LAB models may be connectable without bonding.
+                            if self.pairer is pair_initial:
+                                current = await self.pairer(arg.address, bond=arg.kind.endswith("3.0"))
+                            else:
+                                current = await self.pairer(arg.address)
+                            if not current.is_connected:
+                                raise ConnectionError("Pairing returned no GATT connection")
+                            active = arg
+                            self.remembered = arg
+                            self.auto_connect = True
+                            attempted = time.monotonic()
+                            self.events.put(("remembered", arg))
+                            self.events.put(("device-status", (arg.address, "Connected")))
+                            self.events.put(("status", f"Connected and remembered: {arg.label}"))
+                        except Exception as exc:
+                            self.events.put(("device-status", (arg.address, "Connection failed")))
+                            self.events.put(("status", f"{arg.label}: Initial connection failed: {type(exc).__name__}: {str(exc)[:165]}"))
+                    elif cmd == "reconnect" and self.remembered:
+                        failed_output_client = None
+                        await stop_output()
+                        attempted = 0.0
+                        if current is not None:
+                            await current.disconnect()
+                        current = active = None
+                if current is not None and not current.is_connected:
+                    failed_output_client = None
+                    await stop_output()
+                    try:
+                        await current.disconnect()
+                    except Exception:
+                        pass
+                    current = active = None
+                    label = self.remembered.label if self.remembered else "DG-LAB controller"
+                    if self.remembered:
+                        self.events.put(("device-status", (self.remembered.address, "Disconnected")))
+                    self.events.put(("status", f"{label}: Bluetooth disconnected; reconnect pending"))
+                if (current is None and self.remembered is not None and self.auto_connect and
+                        time.monotonic() - attempted >= self.retry_seconds):
+                    attempted = time.monotonic()
+                    self.events.put(("status", f"Reconnecting {self.remembered.label} without pairing mode…"))
+                    try:
+                        import sys
+                        if self.connector is reconnect_remembered:
+                            current, method = await self.connector(
+                                self.remembered.address, windows=(sys.platform == "win32"),
+                                prefer_paired_cache=False)
+                        else:
+                            current, method = await self.connector(
+                                self.remembered.address, windows=(sys.platform == "win32"))
+                        if not current.is_connected:
+                            raise ConnectionError("Bluetooth GATT not connected")
+                        active = self.remembered
+                        self.events.put(("device-status", (active.address, "Connected")))
+                        self.events.put(("status", f"Connected: {active.label} using {method}"))
+                    except Exception as exc:
+                        self.events.put(("device-status", (self.remembered.address, "Retry pending")))
+                        self.events.put(("status", f"{self.remembered.label}: Reconnection unsuccessful "
+                                         f"({type(exc).__name__}: {str(exc)[:140]}); will retry"))
+                cfg = self.output_config
+                enabled = cfg['enabled']
+                supported = active is not None and active.kind in {OPOSSUM, COYOTE3}
+                writable = current is not None and hasattr(current, 'write_gatt_char')
+                wanted = set(ch for ch in ('A', 'B') if enabled.get(ch)) if supported and writable else set()
+                if current is not None and any(enabled.values()) and not writable and output_task is None and current is not unwritable_logged_client:
+                    # Current GATT adapter must implement write_gatt_char.
+                    self.events.put(('status', f'{active.label}: Paired cache connected, but writable BLE link unavailable'))
+                    unwritable_logged_client = current
+                if wanted and current is not failed_output_client and (driver is None or output_client is not current):
+                    await stop_output()
+                    driver = DGOutputDriver(current, active.kind, lambda msg: self.events.put(('status', msg)),
+                                            cfg['options'],
+                                            on_frame=lambda frame: self.events.put(('output-frame', (active.address, frame))))
+                    output_client = current
+                    output_task = asyncio.create_task(driver.run())
+                    self.events.put(('output-state', (active.address, 'BLE writer starting')))
+                if driver is not None:
+                    if cfg['options'] is not None and driver.options != cfg['options']:
+                        driver.options = cfg['options']
+                        driver._last_levels = None  # new strength target gets applied once
+                    if virtual_url is not None and virtual_url != cfg['url']:
+                        for task in virtual_tasks.values():
+                            task.cancel()
+                        await asyncio.gather(*virtual_tasks.values(), return_exceptions=True)
+                        virtual_tasks.clear()
+                    virtual_url = cfg['url']
+                    if output_task.done():
+                        err = output_task.exception() if not output_task.cancelled() else None
+                        self.events.put(('status', f'{active.label}: DG output worker ended: {type(err).__name__}: {str(err)[:100]}'))
+                        self.events.put(('output-state', (active.address, f'BLE writer ended: {type(err).__name__}: {str(err)[:100]}')))
+                        failed_output_client = current  # report error; no blind output retry on same BLE link
+                        await stop_output()
+                    else:
+                        for channel in ('A', 'B'):
+                            key = channel
+                            if key not in wanted and key in virtual_tasks:
+                                driver.update(key, 0)
+                                virtual_tasks[key].cancel()
+                                await asyncio.gather(virtual_tasks.pop(key), return_exceptions=True)
+                            if key in wanted and key not in virtual_tasks:
+                                virtual_tasks[key] = asyncio.create_task(dg_virtual_session(
+                                    cfg['url'], active.address, active.kind, key, driver.update,
+                                    lambda msg: self.events.put(('status', msg))))
+                        if not wanted:
+                            await stop_output()
+                await asyncio.sleep(0.1)
+        finally:
+            await stop_output()
+            if current is not None:
+                try:
+                    await current.disconnect()
+                except Exception:
+                    pass
+
+
+class DGMultiConnectionManager:
+    """Independent retained GATT connections for each remembered DG-LAB unit.
+
+    Each underlying manager retries on disconnection. Both
+    Opossum and Coyote can remain remembered and connected simultaneously.
+    Never automatically pairs or forgets a separate device.
+    """
+    def __init__(self, events: queue.Queue, remembered: list[RememberedDevice] | None = None,
+                 auto_connect: bool = True, manager_factory=None):
+        self.events = events
+        self.auto_connect = auto_connect
+        self.manager_factory = manager_factory or DGConnectionManager
+        self.managers: dict[str, DGConnectionManager] = {}
+        self.devices: dict[str, RememberedDevice] = {}
+        self._started = False
+        self.output_enabled = {}
+        self.output_url = 'ws://127.0.0.1:54817'
+        self.output_options = None
+        for item in remembered or []:
+            self._ensure(item)
+
+    def _ensure(self, device: RememberedDevice):
+        key = device.address.upper().replace('-', ':')
+        if key in self.managers:
+            self.devices[key] = device
+            return self.managers[key]
+        manager = self.manager_factory(self.events, remembered=device, auto_connect=self.auto_connect)
+        self.devices[key] = device
+        self.managers[key] = manager
+        if hasattr(manager, 'configure_outputs'):
+            manager.configure_outputs(self.output_enabled.get(key, {}), self.output_url,
+                                      self.output_options.get(key) if isinstance(self.output_options, dict) else self.output_options)
+        if self._started:
+            manager.start()
+        return manager
+
+    def start(self):
+        self._started = True
+        for manager in self.managers.values():
+            manager.start()
+
+    def pair(self, device: RememberedDevice):
+        self._ensure(device).pair(device)
+
+    def reconnect(self, address: str | None = None):
+        if address is None:
+            targets = self.managers.values()
+        else:
+            targets = [self.managers[address.upper().replace('-', ':')]] if address.upper().replace('-', ':') in self.managers else []
+        for manager in targets:
+            manager.reconnect()
+
+    def forget(self, address: str):
+        key = address.upper().replace('-', ':')
+        manager = self.managers.pop(key, None)
+        self.devices.pop(key, None)
+        if manager:
+            manager.shutdown()
+
+    def set_auto_connect(self, value: bool):
+        self.auto_connect = bool(value)
+        for manager in self.managers.values():
+            manager.set_auto_connect(value)
+
+    def configure_outputs(self, enabled: dict, url: str, options):
+        self.output_enabled = {address.upper().replace('-', ':'): dict(channels)
+                               for address, channels in enabled.items()}
+        self.output_url = url
+        self.output_options = options
+        for address, manager in self.managers.items():
+            if hasattr(manager, 'configure_outputs'):
+                manager.configure_outputs(self.output_enabled.get(address, {}), url,
+                                          options.get(address) if isinstance(options, dict) else options)
+
+    def shutdown(self):
+        for manager in self.managers.values():
+            manager.shutdown()

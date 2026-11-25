@@ -1,0 +1,4 @@
+-r requirements.txt
+pyinstaller>=6.12,<7
+pytest>=8,<10
+pytest-asyncio>=1.0,<2

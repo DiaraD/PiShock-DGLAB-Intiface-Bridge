@@ -1,0 +1,158 @@
+"""Runtime models and persistable, non-secret settings."""
+from __future__ import annotations
+from dataclasses import dataclass, field, asdict
+import json
+import os
+from pathlib import Path
+
+MODES = ("vibration", "beep", "shock")
+
+
+def config_directory() -> Path:
+    base = os.environ.get("APPDATA") or str(Path.home() / ".config")
+    return Path(base) / "PiShockIntifaceBridge"
+
+
+@dataclass
+class Shocker:
+    client_id: int
+    shocker_id: int
+    name: str
+    hub_name: str = "PiShock"
+    paused: bool = False
+
+    @property
+    def uid(self) -> str:
+        return f"{self.client_id}:{self.shocker_id}"
+
+    @staticmethod
+    def from_dict(obj: dict) -> "Shocker":
+        c, s = int(obj["client_id"]), int(obj["shocker_id"])
+        if c <= 0 or s <= 0:
+            raise ValueError("Device IDs must be positive")
+        return Shocker(c, s, str(obj.get("name", f"Shocker {s}"))[:80],
+                       str(obj.get("hub_name", "PiShock"))[:80], bool(obj.get("paused", False)))
+
+
+@dataclass
+class Settings:
+    username: str = ""
+    user_id: int = 0
+    intiface_url: str = "ws://127.0.0.1:54817"
+    max_shock_percent: int = 20
+    max_pulse_ms: int = 4000
+    vibration_ms: int = 1600
+    beep_ms: int = 1200
+    shock_ms: int = 4000  # default for new installations; stored settings remain unchanged
+    shock_cooldown_ms: int = 1000
+    beep_cooldown_ms: int = 4000  # minimum interval between audible beeps
+    vibration_gap_ms: int = 2000  # user-facing vibration cooldown (legacy JSON field name)
+    input_zero_grace_ms: int = 300  # ignore transient OSC zero samples
+    test_beep_ms: int = 1500
+    beep_threshold_percent: int = 90
+    shock_threshold_percent: int = 90
+    enabled: dict = field(default_factory=dict)
+    devices: list[Shocker] = field(default_factory=list)
+    dglab_remembered: dict = field(default_factory=dict)  # v0.1.6 legacy migration
+    dglab_remembered_devices: list[dict] = field(default_factory=list)
+    dglab_auto_connect: bool = True
+    dglab_enabled: dict = field(default_factory=dict)  # BLE address -> A/B expose flags
+    dglab_coyote_strength: int = 20  # strength at Intiface 100%, device-native 0..200
+    dglab_coyote_frequency: int = 80  # V3 frequency encoding 10..240
+    dglab_coyote_waveform: int = 30  # waveform amplitude 0..100
+    dglab_patterns: dict = field(default_factory=dict)  # address -> A/B individual waveform profiles
+
+    def validate(self) -> None:
+        if not (1 <= self.max_shock_percent <= 100):
+            raise ValueError("Shock ceiling must be 1–100%")
+        if not (100 <= self.max_pulse_ms <= 4000):
+            raise ValueError("Maximum pulse must be 100–4000 ms")
+        for name in ("vibration_ms", "beep_ms", "shock_ms"):
+            if not (50 <= int(getattr(self, name)) <= 4000):
+                raise ValueError(f"{name} must be 50–4000 ms")
+        if not (0 <= self.shock_cooldown_ms <= 60000):
+            raise ValueError("Shock cooldown must be 0–60000 ms")
+        if not (0 <= self.beep_cooldown_ms <= 60000):
+            raise ValueError("Beep cooldown must be 0–60000 ms")
+        if not (0 <= self.vibration_gap_ms <= 60000):
+            raise ValueError("Vibration cooldown must be 0–60000 ms")
+        if not (100 <= self.input_zero_grace_ms <= 750):
+            raise ValueError("Transient zero grace must be 100–750 ms")
+        if not (100 <= self.test_beep_ms <= 4000):
+            raise ValueError("Test beep must be 100–4000 ms")
+        for key in ("beep_threshold_percent", "shock_threshold_percent"):
+            if not (5 <= int(getattr(self,key)) <= 100):
+                raise ValueError(f"{key} must be 5–100%")
+        if not (self.intiface_url.startswith("ws://127.0.0.1:") or
+                self.intiface_url.startswith("ws://localhost:") or
+                self.intiface_url.startswith("ws://[::1]:")):
+            raise ValueError("For safety, Intiface Device WebSocket URL must be loopback")
+        if not self.intiface_url.rsplit(":", 1)[-1].isdigit():
+            raise ValueError("Intiface URL must include a port")
+        if self.user_id < 0:
+            raise ValueError("User ID must be nonnegative")
+        from .dglab_connection import RememberedDevice
+        if self.dglab_remembered:
+            RememberedDevice.parse(self.dglab_remembered)
+        if len(self.dglab_remembered_devices) > 12:
+            raise ValueError("At most 12 remembered DG-LAB devices")
+        ids = [RememberedDevice.parse(item).address.upper().replace('-', ':')
+               for item in self.dglab_remembered_devices]
+        if len(set(ids)) != len(ids):
+            raise ValueError("Duplicate DG-LAB device address")
+        if not isinstance(self.dglab_enabled, dict):
+            raise ValueError("Invalid DG-LAB exposure settings")
+        for address, channels in self.dglab_enabled.items():
+            if not isinstance(address, str) or not isinstance(channels, dict) or any(
+                    ch not in ('A', 'B') or not isinstance(value, bool)
+                    for ch, value in channels.items()):
+                raise ValueError("Invalid DG-LAB channel exposure")
+        from .dglab_patterns import ChannelProfile
+        if not isinstance(self.dglab_patterns, dict):
+            raise ValueError('Invalid DG-LAB waveform profiles')
+        for address, channels in self.dglab_patterns.items():
+            if not isinstance(address, str) or not isinstance(channels, dict):
+                raise ValueError('Invalid DG-LAB profile address')
+            for channel, profile in channels.items():
+                if channel not in ('A', 'B') or not isinstance(profile, dict):
+                    raise ValueError('Invalid DG-LAB channel profile')
+                ChannelProfile.parse(profile)
+        from .dglab_output import OutputOptions
+        OutputOptions(self.dglab_coyote_strength, self.dglab_coyote_frequency,
+                      self.dglab_coyote_waveform).validate()
+
+    def is_enabled(self, uid: str, mode: str) -> bool:
+        return bool(self.enabled.get(uid, {}).get(mode, False))
+
+    def set_enabled(self, uid: str, mode: str, value: bool) -> None:
+        if mode not in MODES:
+            raise ValueError("Unknown mode")
+        self.enabled.setdefault(uid, {})[mode] = bool(value)
+
+
+def load_settings(path: Path | None = None) -> Settings:
+    path = path or config_directory() / "settings.json"
+    if not path.is_file():
+        return Settings()
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    valid = set(Settings.__dataclass_fields__) - {"devices"}
+    data = {k: v for k, v in obj.items() if k in valid}
+    s = Settings(**data)
+    s.devices = [Shocker.from_dict(x) for x in obj.get("devices", [])]
+    if not s.dglab_remembered_devices and s.dglab_remembered:
+        # Preserve a device selected in v0.1.6 without requiring pairing again.
+        s.dglab_remembered_devices = [s.dglab_remembered]
+    # Exposure preferences survive restarts; command submission depends only on new input.
+    s.validate()
+    return s
+
+
+def save_settings(settings: Settings, path: Path | None = None) -> None:
+    settings.validate()
+    path = path or config_directory() / "settings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Persist explicit exposure preferences, never the unencrypted API key.
+    data = asdict(settings)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(temp, path)

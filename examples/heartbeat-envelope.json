@@ -1,0 +1,11 @@
+{
+  "format": "pishock-dglab-envelope-v1",
+  "profile": {
+    "pattern": "Heartbeat",
+    "amplitude": 70,
+    "period": 2.0,
+    "frequency": 80,
+    "strength": 20,
+    "custom": "0,25,50,100,50,25"
+  }
+}
