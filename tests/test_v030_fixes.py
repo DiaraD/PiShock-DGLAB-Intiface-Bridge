@@ -27,7 +27,12 @@ from pishock_bridge.dglab_connection import (DGConnectionManager, DGMultiConnect
 @pytest.mark.asyncio
 async def test_broker_offline_does_not_repeat_teardown_and_backs_off(monkeypatch):
     import pishock_bridge.pishock as module
-    monkeypatch.setattr(module, 'BROKER', 'ws://127.0.0.1:9')  # nothing listens here
+
+    def refused(*args, **kwargs):
+        # Fail instantly on every OS. (A real closed localhost port is refused at
+        # once on Linux but only after ~2 s of SYN retries on Windows.)
+        raise ConnectionRefusedError('refused')
+    monkeypatch.setattr(module.websockets, 'connect', refused)
     events, calls = [], []
     broker = Broker('u', 'k', 1, lambda kind, msg: events.append((kind, msg)))
     broker.retry_initial, broker.retry_max = 0.01, 0.04
