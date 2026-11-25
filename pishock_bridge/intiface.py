@@ -11,7 +11,7 @@ import json
 import re
 import websockets
 from websockets.exceptions import ConnectionClosed
-from .models import MODES, Settings, Shocker
+from .models import MODES, Settings, Shocker, LOVENSE_MODELS
 from .controller import describe_publish_error
 
 # These models all support single-channel Vibrate:N (0..20). Intiface uses
@@ -20,6 +20,15 @@ from .controller import describe_publish_error
 MODE_MODELS = {"vibration": ("Z", "Lovense Hush"),
                "beep": ("S", "Lovense Lush"),
                "shock": ("W", "Lovense Domi")}
+
+
+def model_key(shocker: Shocker, mode: str) -> str:
+    """Settings key for this virtual device's "Shows as" model."""
+    return f"{shocker.uid}:{mode}"
+
+
+def model_for(settings: Settings, shocker: Shocker, mode: str) -> str:
+    return settings.model_letter(model_key(shocker, mode), MODE_MODELS[mode][0])
 
 
 def virtual_address(shocker: Shocker, mode: str) -> str:
@@ -148,6 +157,7 @@ class VirtualDeviceManager:
         self.settings, self.controller, self.emit = settings, controller, emit
         self.tasks: dict[tuple[str, str], asyncio.Task] = {}
         self.connected: set[tuple[str, str]] = set()  # DeviceType answered, NOT confirmed registered
+        self.session_models: dict[tuple[str, str], str] = {}
         self.running = False
 
     def _desired(self) -> dict[tuple[str, str], Shocker]:
@@ -180,15 +190,23 @@ class VirtualDeviceManager:
     async def reconcile(self) -> None:
         desired = self._desired() if self.running else {}
         for key, task in list(self.tasks.items()):
-            if key not in desired:
+            changed_model = (key in desired and key in self.session_models and
+                             self.session_models[key] != model_for(self.settings, desired[key], key[1]))
+            if key not in desired or changed_model:
+                # A new "Shows as" model needs a fresh registration: Intiface
+                # only asks DeviceType once per connection.
                 task.cancel()
                 self.tasks.pop(key, None)
+                if changed_model:
+                    await asyncio.gather(task, return_exceptions=True)
         for key, device in desired.items():
             if key not in self.tasks or self.tasks[key].done():
                 self.tasks[key] = asyncio.create_task(self._session(device, key[1], key))
 
     async def _session(self, device: Shocker, mode: str, key: tuple[str, str]) -> None:
         address = virtual_address(device, mode)
+        model = model_for(self.settings, device, mode)
+        self.session_models[key] = model
         last_diagnostic: str | None = None
         last_logged = 0.0
         try:
@@ -206,7 +224,7 @@ class VirtualDeviceManager:
                         async for payload in ws:
                             if _has_command(payload, "DeviceType"):
                                 initialized = True
-                            response, levels = decode_lovense_command(payload, address, mode)
+                            response, levels = decode_lovense_command(payload, address, mode, model)
                             if response:
                                 # Lovense protocol replies use binary frames after JSON handshake.
                                 await ws.send(response.encode("ascii") if isinstance(response, str) else response)

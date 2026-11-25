@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from typing import Callable
-from .dglab_patterns import ChannelProfile, samples_for_frame
+from .dglab_patterns import ChannelProfile, samples_for_frame, frequencies_for_frame
 
 CHAR_WRITE = '0000150a-0000-1000-8000-00805f9b34fb'
 CHAR_NOTIFY = '0000150b-0000-1000-8000-00805f9b34fb'
@@ -83,12 +83,16 @@ def coyote3_b0_channel_profiles(a: int, b: int, *, profile_a: ChannelProfile,
     profile_b.validate()
     amplitude_a = samples_for_frame(profile_a, frame_index) if a else (0,) * 4
     amplitude_b = samples_for_frame(profile_b, frame_index) if b else (0,) * 4
+    # Per-slot frequency codes: official DG-LAB waveforms and Custom steps may
+    # vary them every 25 ms (same 4-byte field the V3 protocol defines).
+    freq_a = frequencies_for_frame(profile_a, frame_index)
+    freq_b = frequencies_for_frame(profile_b, frame_index)
     # B0 uses absolute intensity method 0b11 for each channel on changes.
     return (bytes((0xB0, 0x0F if set_strength else 0,
                    round(a * profile_a.strength / 20) if set_strength else 0,
                    round(b * profile_b.strength / 20) if set_strength else 0)) +
-            bytes((profile_a.frequency,) * 4) + bytes(amplitude_a) +
-            bytes((profile_b.frequency,) * 4) + bytes(amplitude_b))
+            bytes(freq_a) + bytes(amplitude_a) +
+            bytes(freq_b) + bytes(amplitude_b))
 
 
 @dataclass(frozen=True)
@@ -97,6 +101,7 @@ class OutputOptions:
     coyote_frequency: int = 80     # encoded V3 frequency 10..240
     coyote_waveform: int = 30     # waveform intensity 0..100
     profiles: dict[str, ChannelProfile] = field(default_factory=dict)
+    models: dict[str, str] = field(default_factory=dict)  # 'A'/'B' -> Lovense letter ("Shows as")
 
     def validate(self):
         _range(self.coyote_max_strength, 0, 200, 'Coyote max strength')

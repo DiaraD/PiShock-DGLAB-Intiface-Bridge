@@ -440,3 +440,168 @@ class Chip(tk.Label):
 def section_label(parent, text: str, style_prefix: str = 'Card'):
     """Small upper-case group heading inside a card."""
     return ttk.Label(parent, text=text.upper(), style=f'Faint.{style_prefix}.TLabel')
+
+
+def rounded_rect(canvas, x0, y0, x1, y1, r, **kw):
+    """Rounded rectangle on a Tk canvas (smoothed polygon)."""
+    r = max(0, min(r, (x1 - x0) / 2, (y1 - y0) / 2))
+    points = (x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1,
+              x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0)
+    return canvas.create_polygon(*points, smooth=True, **kw)
+
+
+class RoundButton(tk.Canvas):
+    """Circular icon button ('−', '+') with press-and-hold auto-repeat."""
+    def __init__(self, parent, text: str, command, size: int = 30, bg: str | None = None,
+                 repeat: bool = True):
+        self.size = S(size)
+        super().__init__(parent, width=self.size, height=self.size, bg=bg or C.surface,
+                         highlightthickness=0, bd=0, cursor='hand2')
+        self.text, self.command, self.repeat = text, command, repeat
+        self.enabled = True
+        self.hover = False
+        self._job = None
+        self.bind('<ButtonPress-1>', self._press)
+        self.bind('<ButtonRelease-1>', self._release)
+        self.bind('<Enter>', lambda e: self._set_hover(True))
+        self.bind('<Leave>', lambda e: (self._set_hover(False), self._release()))
+        self._draw()
+
+    def set_enabled(self, enabled: bool):
+        self.enabled = enabled
+        self.configure(cursor='hand2' if enabled else 'arrow')
+        self._draw()
+
+    def _set_hover(self, value):
+        self.hover = value
+        self._draw()
+
+    def _draw(self):
+        self.delete('all')
+        s = self.size
+        fill = (C.surface3 if self.hover else C.surface2) if self.enabled else C.surface
+        self.create_oval(1, 1, s - 1, s - 1, fill=fill, outline=C.border)
+        self.create_text(s / 2, s / 2, text=self.text, fill=C.accent if self.enabled else C.faint, font=F.h2)
+
+    def _press(self, _event=None):
+        if not self.enabled:
+            return
+        self.command()
+        if self.repeat:
+            self._job = self.after(420, self._tick)
+
+    def _tick(self):
+        if not self.enabled:
+            return
+        self.command()
+        self._job = self.after(70, self._tick)
+
+    def _release(self, _event=None):
+        if self._job is not None:
+            try:
+                self.after_cancel(self._job)
+            except tk.TclError:
+                pass
+            self._job = None
+
+
+class Stepper(tk.Frame):
+    """[−] value [+]: DG-LAB-style number control. Typing and ↑/↓ also work."""
+    def __init__(self, parent, variable: tk.StringVar, low, high, step=1, onchange=None,
+                 unit: str = '', width: int = 5, bg: str | None = None, fmt=None):
+        bg = bg or C.surface
+        super().__init__(parent, bg=bg)
+        self.variable, self.low, self.high, self.step = variable, low, high, step
+        self.onchange, self.fmt = onchange, fmt
+        self.minus = RoundButton(self, '−', lambda: self.nudge(-1), size=26, bg=bg)
+        self.minus.pack(side='left')
+        box = tk.Frame(self, bg=bg)
+        box.pack(side='left', padx=S(5))
+        self.entry = ttk.Entry(box, textvariable=variable, width=width, justify='center')
+        self.entry.pack(side='left')
+        if unit:
+            tk.Label(box, text=unit, bg=bg, fg=C.muted, font=F.small).pack(side='left', padx=(S(3), 0))
+        self.plus = RoundButton(self, '+', lambda: self.nudge(1), size=26, bg=bg)
+        self.plus.pack(side='left')
+        self.entry.bind('<KeyRelease>', self._typed)
+        self.entry.bind('<Up>', lambda e: self.nudge(1))
+        self.entry.bind('<Down>', lambda e: self.nudge(-1))
+        self.entry.bind('<Prior>', lambda e: self.nudge(10))
+        self.entry.bind('<Next>', lambda e: self.nudge(-10))
+        self._trace = variable.trace_add('write', lambda *_: self._validate_style())
+        self.bind('<Destroy>', self._cleanup, add='+')
+        self._validate_style()
+
+    def _cleanup(self, _event=None):
+        try:
+            self.variable.trace_remove('write', self._trace)
+        except (tk.TclError, ValueError):
+            pass
+
+    def set_enabled(self, enabled: bool):
+        self.minus.set_enabled(enabled)
+        self.plus.set_enabled(enabled)
+        self.entry.state(['!disabled' if enabled else 'disabled'])
+
+    def value(self):
+        try:
+            return float(self.variable.get().replace(',', '.'))
+        except (ValueError, tk.TclError):
+            return None
+
+    def _validate_style(self):
+        value = self.value()
+        ok = value is not None and self.low <= value <= self.high
+        try:
+            self.entry.configure(style='TEntry' if ok else 'Invalid.TEntry')
+        except tk.TclError:
+            pass
+
+    def _format(self, value):
+        if self.fmt:
+            return self.fmt(value)
+        return str(int(round(value))) if self.step >= 1 else f'{value:.2f}'.rstrip('0').rstrip('.')
+
+    def nudge(self, steps: int):
+        current = self.value()
+        value = max(self.low, min(self.high, (current if current is not None else self.low) + steps * self.step))
+        text = self._format(value)
+        if text != self.variable.get():
+            self.variable.set(text)
+            if self.onchange:
+                self.onchange()
+        return 'break'
+
+    def _typed(self, event):
+        if event.keysym in ('Up', 'Down', 'Prior', 'Next', 'Tab', 'ISO_Left_Tab'):
+            return
+        if self.onchange:
+            self.onchange()
+
+
+class Segmented(tk.Frame):
+    """Row of mutually exclusive pill buttons (A/B tabs, theme choice...)."""
+    def __init__(self, parent, options, value: str, command, bg: str | None = None, big: bool = False):
+        bg = bg or C.bg
+        super().__init__(parent, bg=bg)
+        self.command = command
+        self.value = value
+        self.buttons = {}
+        for key, text in options:
+            label = tk.Label(self, text=text, font=F.bold if big else F.small, cursor='hand2',
+                             padx=S(22 if big else 12), pady=S(8 if big else 4))
+            label.pack(side='left', padx=(0, S(6)), fill='x', expand=big)
+            label.bind('<Button-1>', lambda e, k=key: self.select(k))
+            self.buttons[key] = label
+        self._paint()
+
+    def select(self, key, notify: bool = True):
+        self.value = key
+        self._paint()
+        if notify and self.command:
+            self.command(key)
+
+    def _paint(self):
+        for key, label in self.buttons.items():
+            on = key == self.value
+            label.configure(bg=C.accent if on else C.surface2, fg=C.on_accent if on else C.accent)

@@ -95,7 +95,7 @@ def window(tmp_path, monkeypatch):
 
 def test_pages_build_and_navigate(window):
     app = window
-    assert set(app.pages) == {'dashboard', 'pishock', 'dglab', 'waveforms', 'intiface', 'log'}
+    assert set(app.pages) == {'dashboard', 'pishock', 'dglab', 'waveforms', 'intiface', 'log', 'settings'}
     for name in app.pages:
         app.show_page(name)
         pump(app.root)
@@ -118,32 +118,71 @@ def test_toggle_persists_even_with_invalid_form(window, tmp_path):
     assert app.form_dirty
 
 
-def test_waveform_editing_converts_preset_and_autosaves(window, tmp_path):
+def test_waveform_library_customize_and_step_painting(window, tmp_path):
     app = window
     app.dg_selected = COY.address
     app.show_page('waveforms')
-    app.pages['waveforms'].rebuild()
-    editor = app.pages['waveforms'].editors['A']
-    editor.vars['pattern'].set('Sine')
-    editor.select_pattern()
-    assert editor.vars['interpolation'].get() == 'Sine'
-    editor.graph_edit('down', 3, 80)
-    editor.graph_edit('move', 3, 70)
-    editor.graph_edit('up', 3, 70)
-    assert editor.vars['pattern'].get() == 'Custom'
-    assert editor.vars['interpolation'].get() == 'Sine'
-    assert editor.vars['custom'].get().split(',')[3] == '70'
-    editor.vars['interpolation'].set('Linear')
-    editor.select_interpolation()
+    page = app.pages['waveforms']
+    page.rebuild()
+    assert len([k for k in page.tiles if k.startswith('dg:')]) == 24     # all DG-LAB classics
+    page.choose('dg:TIDE')
+    assert app.profile(COY.address, 'A').pattern == 'dg:TIDE' and page.tiles['dg:TIDE'].selected
+    assert app.pages['dashboard'].channel_tiles[(COY.address, 'A')]['pattern'].get() == 'Tide'
+    page.customize()                                                     # official -> editable steps
+    profile = app.profile(COY.address, 'A')
+    assert profile.pattern == 'Custom' and len(profile.custom_values()) == 23 and profile.has_own_frequencies()
+    editor = page.steps
+    editor.set_steps((0,) * 23, profile.custom_freq_values(), True, profile.frequency, 'Step')
+    x0, pw, (iy, ih), _freq = editor._lanes()
+    editor._paint(SimpleNamespace(x=x0 + 1, y=iy), False, start=True)       # top of first bar = 100 %
+    editor._paint(SimpleNamespace(x=x0 + pw * 0.5, y=iy), False)           # drag: fills the skipped bars
+    editor._done()
+    values = app.profile(COY.address, 'A').custom_values()
+    assert values[0] == 100 and values[5] == 100 and values[-1] == 0
+    page.interp_changed('Linear')
+    page.vars['steps'].set('8')
+    page.steps_changed()
     pump(app.root, 400)
     saved = load_settings(tmp_path / 'PiShockIntifaceBridge' / 'settings.json')
-    assert saved.dglab_patterns[COY.address]['A']['interpolation'] == 'Linear'
-    assert 'B' not in saved.dglab_patterns.get(COY.address, {})
-    # The dashboard preview follows the editor.
-    assert app.pages['dashboard'].channel_tiles[(COY.address, 'A')]['pattern'].get() == 'Custom'
-    # Dashboard quick switch updates the editor.
-    app.pages['dashboard']._pattern(COY.address, 'A', 'Heartbeat')
-    assert editor.vars['pattern'].get() == 'Heartbeat'
+    a = saved.dglab_patterns[COY.address]['A']
+    assert a['pattern'] == 'Custom' and a['interpolation'] == 'Linear' and len(a['custom'].split(',')) == 8
+    # Channel B is independent.
+    page.select_channel('B')
+    page.choose('Sine')
+    assert app.profile(COY.address, 'B').pattern == 'Sine' and app.profile(COY.address, 'A').pattern == 'Custom'
+    # The dial's +/- changes the Coyote maximum strength.
+    before = app.profile(COY.address, 'B').strength
+    page.dials['B'].adjust(1)
+    assert app.profile(COY.address, 'B').strength == before + 1
+    # Dashboard quick switch reaches the open editor.
+    app.pages['dashboard']._pattern(COY.address, 'B', 'dg:HEARTBEAT')
+    assert 'Heartbeat' in page.editor_card.title_label.cget('text')
+    # An Opossum shows its own official set.
+    page.select_device(OPO.address)
+    assert len([k for k in page.tiles if k.startswith('ovc:')]) == 20
+
+
+def test_shows_as_model_and_settings_page(window, tmp_path):
+    app = window
+    app.show_page('intiface')
+    app.set_model('11:22:shock', 'X', 'W')
+    app.set_model(f'dg:{COY.address}:A', 'R', 'W')
+    saved = load_settings(tmp_path / 'PiShockIntifaceBridge' / 'settings.json')
+    assert saved.intiface_models == {'11:22:shock': 'X', f'dg:{COY.address}:A': 'R'}
+    assert app.dglab_options()[COY.address].models == {'A': 'R', 'B': 'W'}
+    tile = app.pages['dashboard'].mode_tiles[('11:22', 'shock')]
+    assert tile  # rebuilt after the model change
+    assert 'Ferri' in app.pages['pishock'].mode_addr['shock'].cget('text')
+    app.show_page('settings')
+    app.vars['vibration_ms'].set('7')
+    app.reset_timing_defaults()
+    assert app.vars['vibration_ms'].get() == '2' and app.vars['beep_cooldown_ms'].get() == '2'
+    app.vars['shock_cooldown_ms'].set('0')
+    app.vars['max_pulse_ms'].set('0')
+    assert app.save_form()
+    assert app.settings.shock_cooldown_ms == 0 and app.settings.max_pulse_ms == 0
+    app.set_theme(False)
+    assert app.settings.ui_dark is False and app.page_name == 'settings'
 
 
 def test_live_dglab_and_pishock_events_reach_the_ui(window):

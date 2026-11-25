@@ -1,8 +1,13 @@
-PiShock · DG-LAB → Intiface Bridge v0.3.0
+PiShock · DG-LAB → Intiface Bridge v0.4.0
 Date: 2026-11-25
 
 Local verification (Linux, Python 3.13):
-- 114 automated tests pass with `python -m pytest -q`, stable over repeated runs:
+- 152 automated tests pass with `python -m pytest -q` (v0.4.0), stable over repeated runs.
+  New in v0.4.0: tests/test_dglab_official.py (all 24 official Coyote waveforms reproduced
+  byte-for-byte, per-step frequencies, conversion to editable steps), zero/limit rules and
+  "Shows as" re-registration in tests/test_v030_fixes.py, and GUI tests for the new Waveforms,
+  Intiface and Settings pages.
+- v0.3.0 baseline (114 tests). On the user's Windows build with real Tk 113 passed, including all GUI tests; the one failure was an OS-dependent test timing issue, fixed since:
   - 93 tests from v0.2.4 (two Opossum expectations updated for the single-scaling fix),
   - 15 regression tests for the v0.3.0 fixes (tests/test_v030_fixes.py),
   - 6 GUI smoke tests (tests/test_gui_smoke.py): every page builds, navigation, toggles saved

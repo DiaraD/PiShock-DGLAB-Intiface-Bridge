@@ -5,6 +5,13 @@ import json
 import os
 from pathlib import Path
 
+MAX_DURATION_MS = 15_000  # PiShock's per-command maximum
+
+# Lovense models Intiface knows as exactly one 0-20 vibrator (Buttplug device
+# config). Any of them works for these virtual devices; only the name differs.
+LOVENSE_MODELS = {"Z": "Hush", "S": "Lush", "W": "Domi", "L": "Ambi", "X": "Ferri",
+                  "R": "Diamo", "T": "Calor", "Q": "Tenera", "V": "Mission", "ED": "Gush"}
+
 MODES = ("vibration", "beep", "shock")
 
 
@@ -41,11 +48,11 @@ class Settings:
     intiface_url: str = "ws://127.0.0.1:54817"
     max_shock_percent: int = 20
     max_pulse_ms: int = 4000
-    vibration_ms: int = 1600
-    beep_ms: int = 1200
+    vibration_ms: int = 2000
+    beep_ms: int = 2000
     shock_ms: int = 4000  # default for new installations; stored settings remain unchanged
     shock_cooldown_ms: int = 1000
-    beep_cooldown_ms: int = 4000  # minimum interval between audible beeps
+    beep_cooldown_ms: int = 2000  # minimum interval between audible beeps
     vibration_gap_ms: int = 2000  # user-facing vibration cooldown (legacy JSON field name)
     input_zero_grace_ms: int = 300  # ignore transient OSC zero samples
     test_beep_ms: int = 1500
@@ -63,28 +70,32 @@ class Settings:
     dglab_patterns: dict = field(default_factory=dict)  # address -> A/B individual waveform profiles
     ui_geometry: str = ""  # last window size/position (cosmetic only)
     ui_dark: bool = True   # dark or light window theme (cosmetic only)
+    # Lovense model letter each virtual device announces to Intiface ("Shows as").
+    # Keys: "<hub>:<shocker>:<mode>" for PiShock, "dg:<ADDRESS>:<A|B>" for DG-LAB.
+    intiface_models: dict = field(default_factory=dict)
 
     def validate(self) -> None:
-        if not (1 <= self.max_shock_percent <= 100):
-            raise ValueError("Shock ceiling must be 1–100%")
-        if not (100 <= self.max_pulse_ms <= 4000):
-            raise ValueError("Maximum pulse must be 100–4000 ms")
-        for name in ("vibration_ms", "beep_ms", "shock_ms"):
-            if not (50 <= int(getattr(self, name)) <= 4000):
-                raise ValueError(f"{name} must be 50–4000 ms")
-        if not (0 <= self.shock_cooldown_ms <= 60000):
-            raise ValueError("Shock cooldown must be 0–60000 ms")
-        if not (0 <= self.beep_cooldown_ms <= 60000):
-            raise ValueError("Beep cooldown must be 0–60000 ms")
-        if not (0 <= self.vibration_gap_ms <= 60000):
-            raise ValueError("Vibration cooldown must be 0–60000 ms")
-        if not (100 <= self.input_zero_grace_ms <= 750):
-            raise ValueError("Transient zero grace must be 100–750 ms")
-        if not (100 <= self.test_beep_ms <= 4000):
-            raise ValueError("Test beep must be 100–4000 ms")
+        # v0.3.1: every value may be 0. A duration of 0 (or max shock 0 %) means
+        # that output is simply not sent; max duration 0 means "no extra cap".
+        # Upper bounds follow PiShock's own limits (15 s per command).
+        if not (0 <= self.max_shock_percent <= 100):
+            raise ValueError("Shock ceiling must be 0–100%")
+        for name in ("max_pulse_ms", "vibration_ms", "beep_ms", "shock_ms", "test_beep_ms"):
+            if not (0 <= int(getattr(self, name)) <= MAX_DURATION_MS):
+                raise ValueError(f"{name} must be 0–{MAX_DURATION_MS} ms")
+        for name in ("shock_cooldown_ms", "beep_cooldown_ms", "vibration_gap_ms"):
+            if not (0 <= int(getattr(self, name)) <= 600_000):
+                raise ValueError(f"{name} must be 0–600000 ms")
+        if not (0 <= self.input_zero_grace_ms <= 5000):
+            raise ValueError("Transient zero grace must be 0–5000 ms")
         for key in ("beep_threshold_percent", "shock_threshold_percent"):
-            if not (5 <= int(getattr(self,key)) <= 100):
-                raise ValueError(f"{key} must be 5–100%")
+            if not (0 <= int(getattr(self,key)) <= 100):
+                raise ValueError(f"{key} must be 0–100%")
+        if not isinstance(self.intiface_models, dict) or len(self.intiface_models) > 500:
+            raise ValueError("Invalid Intiface model settings")
+        for key, letter in self.intiface_models.items():
+            if not isinstance(key, str) or letter not in LOVENSE_MODELS:
+                raise ValueError("Unknown Intiface model")
         if not (self.intiface_url.startswith("ws://127.0.0.1:") or
                 self.intiface_url.startswith("ws://localhost:") or
                 self.intiface_url.startswith("ws://[::1]:")):
@@ -126,6 +137,19 @@ class Settings:
             raise ValueError("Invalid window geometry")
         if not isinstance(self.ui_dark, bool):
             raise ValueError("Invalid theme setting")
+
+    def model_letter(self, key: str, default: str) -> str:
+        """Lovense model letter for a virtual device ("Shows as" in the app)."""
+        letter = self.intiface_models.get(key)
+        return letter if letter in LOVENSE_MODELS else default
+
+    def set_model_letter(self, key: str, letter: str, default: str) -> None:
+        if letter not in LOVENSE_MODELS:
+            raise ValueError("Unknown Intiface model")
+        if letter == default:
+            self.intiface_models.pop(key, None)
+        else:
+            self.intiface_models[key] = letter
 
     def is_enabled(self, uid: str, mode: str) -> bool:
         return bool(self.enabled.get(uid, {}).get(mode, False))

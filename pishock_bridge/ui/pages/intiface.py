@@ -6,13 +6,12 @@ from tkinter import ttk
 
 from ...dglab_output import OPOSSUM, COYOTE3
 from ...dglab_virtual import VIRTUAL_MODELS, dg_virtual_address
-from ...intiface import MODE_MODELS, virtual_address
-from ...models import MODES
+from ...intiface import MODE_MODELS, model_key, virtual_address
+from ...models import MODES, LOVENSE_MODELS
 from ..theme import C, F, S
 from ..widgets import Card, Dot
 from .base import Page, wrap_label
 
-STATE_TEXT = {'registered': 'Registered', 'connecting': 'Connecting…', 'offline': 'Offline'}
 
 
 class IntifacePage(Page):
@@ -56,55 +55,94 @@ class IntifacePage(Page):
             wrap_label(line, text, style='Card.TLabel', side='left', fill='x', expand=True)
         self.gap()
 
-        table = Card(self.body, 'Virtual devices', 'Everything this bridge can show in Intiface, live.')
+        table = Card(self.body, 'Virtual devices',
+                     'Everything this bridge can show in Intiface, live. Pick what each one shows as — any '
+                     'single-vibrator Lovense model works; only the name in Intiface changes.')
         table.pack(fill='x')
         ttk.Button(table.actions, text='Copy list', style='Ghost.TButton', command=self.copy).pack()
-        self.tree = ttk.Treeview(table.body, columns=('source', 'output', 'model', 'address', 'exposed', 'state'),
-                                 show='headings', height=6, selectmode='none')
-        for column, text, width, stretch in (('source', 'Device', 170, True), ('output', 'Output', 120, True),
-                                             ('model', 'Shows as', 110, False), ('address', 'Address', 130, False),
-                                             ('exposed', 'Exposed', 80, False), ('state', 'Intiface', 120, False)):
-            self.tree.heading(column, text=text, anchor='w')
-            self.tree.column(column, width=S(width), minwidth=S(60), stretch=stretch, anchor='w')
-        self.tree.tag_configure('off', foreground=C.faint)
-        self.tree.tag_configure('ok', foreground=C.success)
-        self.tree.pack(fill='x')
+        self.table = tk.Frame(table.body, bg=C.surface)
+        self.table.pack(fill='x')
+        wrap_label(table.body, 'Changing “Shows as” makes that one device re-register in Intiface, so apps may '
+                               'need to pick it again. The address stays the same.',
+                   style='Faint.Card.TLabel', fill='x', pady=(S(10), 0))
+        self.state_labels = {}
 
         app.on('probe', self.refresh_probe)
-        for topic in ('shockers', 'dg-devices', 'dg-live', 'pishock'):
+        for topic in ('shockers', 'dg-devices', 'models'):
             app.on(topic, self.refresh_table)
-        app.on('shocker-live', lambda uid, mode: self.refresh_table())
+        for topic in ('dg-live', 'pishock'):
+            app.on(topic, self.refresh_states)
+        app.on('shocker-live', lambda uid, mode: self.refresh_states())
         app.on('shocker-exposure', lambda uid, mode: self.refresh_table())
         app.on('dg-exposure', lambda a, c: self.refresh_table())
         self.refresh_probe()
         self.refresh_table()
 
     def rows(self):
+        """(row id, device, output, model key, default letter, address, exposed)."""
         app = self.app
         for device in app.settings.devices:
             for mode in MODES:
-                exposed = app.settings.is_enabled(device.uid, mode)
-                state = app.shocker_sessions.get((device.uid, mode)) if app.pishock_running else None
-                yield (f'{device.name} ({device.uid})', f'PiShock {mode}', f'Lovense {MODE_MODELS[mode][1].split()[-1]}',
-                       virtual_address(device, mode), exposed, state)
+                yield ((device.uid, mode), f'{device.name} ({device.uid})', f'PiShock {mode}',
+                       model_key(device, mode), MODE_MODELS[mode][0], virtual_address(device, mode),
+                       app.settings.is_enabled(device.uid, mode))
         for address, device in app.ble_manager.devices.items():
             if device.kind not in (OPOSSUM, COYOTE3):
                 continue
             for channel in ('A', 'B'):
-                exposed = app.settings.dglab_enabled.get(address, {}).get(channel, False)
-                yield (device.label, f'DG-LAB channel {channel}', f'Lovense {VIRTUAL_MODELS[device.kind][channel][1]}',
-                       dg_virtual_address(address, channel), exposed, app.dg_intiface.get((address, channel)))
+                yield ((address, channel), device.label, f'DG-LAB channel {channel}', f'dg:{address}:{channel}',
+                       VIRTUAL_MODELS[device.kind][channel][0], dg_virtual_address(address, channel),
+                       app.settings.dglab_enabled.get(address, {}).get(channel, False))
+
+    def state_for(self, row_id, exposed):
+        app = self.app
+        if not exposed:
+            return '—', 'off'
+        if row_id[1] in MODES:  # PiShock rows are (uid, mode); DG-LAB rows are (address, channel)
+            state = app.shocker_sessions.get(row_id) if app.pishock_running else None
+        else:
+            state = app.dg_intiface.get(row_id)
+        return {'registered': ('Registered', 'ok'), 'connecting': ('Connecting…', 'busy'),
+                'offline': ('Offline', 'off')}.get(state, ('—', 'off'))
 
     def refresh_table(self):
-        self.tree.delete(*self.tree.get_children())
-        count = 0
-        for source, output, model, address, exposed, state in self.rows():
-            count += 1
-            status = STATE_TEXT.get(state, '—') if exposed else '—'
-            tag = 'ok' if exposed and state == 'registered' else ('' if exposed else 'off')
-            self.tree.insert('', 'end', values=(source, output, model, address, 'Yes' if exposed else 'No', status),
-                             tags=(tag,) if tag else ())
-        self.tree.configure(height=max(2, min(12, count)))
+        for child in self.table.winfo_children():
+            child.destroy()
+        self.state_labels.clear()
+        names = {f'Lovense {name}': letter for letter, name in LOVENSE_MODELS.items()}
+        for col, (text, weight) in enumerate((('Device', 3), ('Output', 2), ('Shows as', 0), ('Address', 0),
+                                              ('Exposed', 0), ('Intiface', 0))):
+            tk.Label(self.table, text=text, bg=C.surface, fg=C.faint, font=F.small, anchor='w').grid(
+                row=0, column=col, sticky='w', padx=(0, S(14)), pady=(0, S(6)))
+            self.table.columnconfigure(col, weight=weight)
+        rows = list(self.rows())
+        if not rows:
+            tk.Label(self.table, text='Nothing yet — add a shocker or pair a DG-LAB controller.', bg=C.surface,
+                     fg=C.muted, font=F.base).grid(row=1, column=0, columnspan=6, sticky='w')
+        for index, (row_id, device, output, key, default, address, exposed) in enumerate(rows, start=1):
+            fg = C.text if exposed else C.faint
+            tk.Label(self.table, text=device, bg=C.surface, fg=fg, font=F.base, anchor='w').grid(
+                row=index, column=0, sticky='w', padx=(0, S(14)), pady=S(3))
+            tk.Label(self.table, text=output, bg=C.surface, fg=fg, font=F.base, anchor='w').grid(
+                row=index, column=1, sticky='w', padx=(0, S(14)))
+            var = tk.StringVar(value=f'Lovense {LOVENSE_MODELS[self.app.settings.model_letter(key, default)]}')
+            combo = ttk.Combobox(self.table, textvariable=var, values=list(names), state='readonly', width=15)
+            combo.grid(row=index, column=2, sticky='w', padx=(0, S(14)))
+            combo.bind('<<ComboboxSelected>>', lambda e, k=key, d=default, v=var:
+                       self.app.set_model(k, names[v.get()], d))
+            tk.Label(self.table, text=address, bg=C.surface, fg=C.muted, font=F.mono, anchor='w').grid(
+                row=index, column=3, sticky='w', padx=(0, S(14)))
+            tk.Label(self.table, text='Yes' if exposed else 'No', bg=C.surface, fg=fg, font=F.base).grid(
+                row=index, column=4, sticky='w', padx=(0, S(14)))
+            state = tk.Label(self.table, text='', bg=C.surface, font=F.base, anchor='w')
+            state.grid(row=index, column=5, sticky='w')
+            self.state_labels[row_id] = (state, exposed)
+        self.refresh_states()
+
+    def refresh_states(self):
+        for row_id, (label, exposed) in self.state_labels.items():
+            text, kind = self.state_for(row_id, exposed)
+            label.configure(text=text, fg=C.state(kind) if kind == 'ok' else (C.warning if kind == 'busy' else C.faint))
 
     def refresh_probe(self):
         text, kind = self.app.probe_result
@@ -113,6 +151,7 @@ class IntifacePage(Page):
 
     def copy(self):
         lines = ['Virtual Intiface devices (address → output):']
-        for source, output, model, address, exposed, _ in self.rows():
-            lines.append(f'{address}  {model:<14} {source} / {output}  [{"exposed" if exposed else "off"}]')
+        for _id, device, output, key, default, address, exposed in self.rows():
+            model = LOVENSE_MODELS[self.app.settings.model_letter(key, default)]
+            lines.append(f'{address}  Lovense {model:<8} {device} / {output}  [{"exposed" if exposed else "off"}]')
         self.app.copy_text('\n'.join(lines), 'Virtual device list')

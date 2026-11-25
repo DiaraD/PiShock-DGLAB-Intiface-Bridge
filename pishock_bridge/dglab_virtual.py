@@ -19,6 +19,7 @@ from typing import Callable
 import websockets
 from .intiface import decode_lovense_command
 from .dglab_output import OPOSSUM, COYOTE3
+from .models import LOVENSE_MODELS
 
 # Distinct labels in Intiface's standard device view (only compatibility names).
 VIRTUAL_MODELS = {
@@ -35,7 +36,8 @@ def dg_virtual_address(address: str, channel: str) -> str:
 
 async def dg_virtual_session(url: str, identity: str, kind: str, channel: str,
                              on_level, emit, *, reconnect_delay=3.0,
-                             on_state: Callable[[str, str], None] | None = None):
+                             on_state: Callable[[str, str], None] | None = None,
+                             model: str | None = None):
     """Run one virtual Intiface device for a DG-LAB channel until cancelled.
 
     ``on_state(channel, state)`` receives 'connecting', 'registered' or 'offline'.
@@ -43,6 +45,8 @@ async def dg_virtual_session(url: str, identity: str, kind: str, channel: str,
     if kind not in VIRTUAL_MODELS:
         raise NotImplementedError(f'No Intiface output device for {kind}')
     virtual_model, model_label = VIRTUAL_MODELS[kind][channel]
+    if model in LOVENSE_MODELS:  # user-chosen "Shows as"
+        virtual_model, model_label = model, LOVENSE_MODELS[model]
     address = dg_virtual_address(identity, channel)
     last_error = None
 

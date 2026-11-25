@@ -57,6 +57,15 @@ class Controller:
             self.states[shocker.uid] = OutputState()
         return self.states[shocker.uid]
 
+    def _duration(self, ms: int) -> int:
+        """Configured duration, capped by "Max duration" (0 = no extra cap)."""
+        cap = int(self.settings.max_pulse_ms)
+        return int(ms) if cap <= 0 else min(cap, int(ms))
+
+    def _not_sent(self, shocker: Shocker, mode: str, why: str) -> None:
+        self.emit("log", f"{shocker.name} / {mode}: not sent ({why})")
+        self._report(shocker, mode, f"Not sent: {why}", ok=False)
+
     def _report(self, shocker: Shocker, mode: str, text: str, ok: bool = True) -> None:
         """Structured per-mode activity for the dashboard (in addition to the log)."""
         self.emit("command", {"uid": shocker.uid, "mode": mode, "text": text, "ok": ok})
@@ -118,7 +127,10 @@ class Controller:
             self._cancel_timer(state)
             state.active_mode = None
             # Test duration can be set separately; still obey the global duration ceiling.
-            duration = min(self.settings.max_pulse_ms, self.settings.test_beep_ms)
+            duration = self._duration(self.settings.test_beep_ms)
+            if duration <= 0:
+                self._not_sent(shocker, "beep", "test beep duration is 0 s")
+                return
             now = time.monotonic()
             if now - state.last_beep_at < self.settings.beep_cooldown_ms / 1000 or now - state.last_output_at < 0.8:
                 self._suppressed(state, shocker, "beep", "beep cooldown")
@@ -165,7 +177,8 @@ class Controller:
         # output; the current fresh command is the trigger.
         threshold = (self.settings.shock_threshold_percent if mode == "shock"
                      else self.settings.beep_threshold_percent)
-        is_high = level * 5 >= threshold
+        # level 0 is a release, never a trigger (even with a 0 % trigger setting)
+        is_high = level > 0 and level * 5 >= threshold
         if not is_high:
             state.last_level[mode] = level
             # Intiface slider zero and sub-threshold samples are NOT PiShock
@@ -212,7 +225,13 @@ class Controller:
                 intensity = min(intensity, self.settings.max_shock_percent)
             if mode == "beep":
                 intensity = 0  # beeps have no meaningful adjustable intensity
-            duration = min(self.settings.max_pulse_ms, int(getattr(self.settings, f"{mode}_ms")))
+            duration = self._duration(getattr(self.settings, f"{mode}_ms"))
+            if duration <= 0:
+                self._not_sent(shocker, mode, f"{mode} duration is 0 s")
+                return
+            if mode == "shock" and intensity <= 0:
+                self._not_sent(shocker, mode, "max shock is 0 %")
+                return
             state.active_mode = mode
             state.last_output_at = now
             if mode == "shock":
@@ -313,7 +332,10 @@ class Controller:
                     state.active_mode = None
                     if not self._vibration_is_fresh(shocker, state):
                         return
-                    duration = min(self.settings.max_pulse_ms, self.settings.vibration_ms)
+                    duration = self._duration(self.settings.vibration_ms)
+                    if duration <= 0:
+                        self._not_sent(shocker, "vibration", "vibration duration is 0 s")
+                        return
                     state.active_mode = "vibration"
                     state.stop_task = asyncio.create_task(
                         self._deadline_stop(shocker, state, "vibration", duration))
@@ -358,7 +380,10 @@ class Controller:
                     time.monotonic() - state.last_output_at < self.settings.vibration_gap_ms / 1000):
                 self._suppressed(state, shocker, "vibration", "another output or hub cooldown")
                 return
-            duration = min(self.settings.max_pulse_ms, self.settings.vibration_ms)
+            duration = self._duration(self.settings.vibration_ms)
+            if duration <= 0:
+                self._not_sent(shocker, "vibration", "vibration duration is 0 s")
+                return
             state.last_output_at = time.monotonic()
             state.vib_last_sent = state.last_output_at
             state.active_mode = "vibration"

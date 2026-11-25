@@ -693,7 +693,7 @@ async def test_direct_vibration_diagnostic_independent_of_exposure():
     s, b, c, d = fixture()
     s.set_enabled(d.uid, "vibration", False)
     await c.test_vibration(d)
-    assert (d.uid, "vibration", 50, 1600) in b.sent
+    assert (d.uid, "vibration", 50, 2000) in b.sent  # v0.3.1 default: 2 s
     await c.test_vibration(d)
     assert len([x for x in b.sent if x[1] == "vibration"]) == 1
     await c.shutdown_stop()

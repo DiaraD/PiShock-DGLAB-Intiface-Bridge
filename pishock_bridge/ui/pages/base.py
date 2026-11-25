@@ -4,8 +4,23 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk
 
+from ...dglab_output import OPOSSUM, COYOTE3
+from ...dglab_patterns import ChannelProfile, BASIC_PATTERNS, official_for
 from ..theme import C, F, S
 from ..widgets import ScrollFrame
+
+SESSION_TEXT = {'registered': ('In Intiface', 'ok'), 'connecting': ('Connecting', 'busy'),
+                'offline': ('Offline', 'off')}
+FAMILY = {COYOTE3: 'coyote', OPOSSUM: 'opossum'}
+
+
+def channel_options(kind: str, profile: ChannelProfile) -> list[tuple[str, str]]:
+    """(pattern key, label) choices for a device, in library order."""
+    items = [(w.key, w.name) for w in official_for(FAMILY.get(kind, 'coyote'))]
+    items += [(name, name) for name in BASIC_PATTERNS] + [('Custom', 'Custom')]
+    if profile.audio_data:
+        items.append(('Audio Clip', 'Audio clip'))
+    return items
 
 
 class Page:

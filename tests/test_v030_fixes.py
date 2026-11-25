@@ -370,3 +370,134 @@ def test_wav_import_works_without_soundfile(tmp_path, monkeypatch):
     assert samples[-1] == 100 and samples[0] < 5 and list(samples) == sorted(samples)
     with pytest.raises(RuntimeError, match='soundfile'):
         import_audio_file(tmp_path / 'x.mp3')
+
+
+# ---------------------------------------------------------------- v0.3.1 settings rules
+class RecordingBroker:
+    connected = True
+
+    def __init__(self):
+        self.sent = []
+
+    async def publish(self, dev, mode, intensity, duration):
+        self.sent.append((mode, intensity, duration))
+
+
+def _controller(**overrides):
+    s = Settings(**overrides)
+    s.validate()
+    dev = Shocker(1, 2, 'Test')
+    s.devices = [dev]
+    for mode in ('vibration', 'beep', 'shock'):
+        s.set_enabled(dev.uid, mode, True)
+    events = []
+    broker = RecordingBroker()
+    return Controller(s, broker, lambda k, m: events.append((k, m))), broker, dev, events
+
+
+def test_new_defaults_are_two_seconds():
+    s = Settings()
+    assert (s.vibration_ms, s.beep_ms, s.beep_cooldown_ms) == (2000, 2000, 2000)
+    assert s.shock_ms == 4000 and s.shock_cooldown_ms == 1000
+
+
+def test_every_value_may_be_zero_and_long_durations_are_allowed():
+    zero = Settings(max_shock_percent=0, max_pulse_ms=0, vibration_ms=0, beep_ms=0, shock_ms=0,
+                    shock_cooldown_ms=0, beep_cooldown_ms=0, vibration_gap_ms=0, input_zero_grace_ms=0,
+                    test_beep_ms=0, beep_threshold_percent=0, shock_threshold_percent=0)
+    zero.validate()
+    Settings(shock_ms=15000, max_pulse_ms=15000, beep_cooldown_ms=600000).validate()
+    with pytest.raises(ValueError):
+        Settings(shock_ms=15001).validate()
+
+
+@pytest.mark.asyncio
+async def test_zero_duration_or_zero_max_shock_sends_nothing():
+    c, broker, dev, events = _controller(shock_ms=0)
+    await c.command(dev, 'shock', 20)
+    assert broker.sent == []
+    assert any('not sent (shock duration is 0 s)' in str(m) for k, m in events)
+    c, broker, dev, events = _controller(max_shock_percent=0)
+    await c.command(dev, 'shock', 20)
+    assert broker.sent == []
+    c, broker, dev, events = _controller(test_beep_ms=0)
+    await c.test_beep(dev)
+    assert broker.sent == []
+
+
+@pytest.mark.asyncio
+async def test_zero_trigger_fires_on_any_input_but_never_on_release():
+    c, broker, dev, _ = _controller(shock_threshold_percent=0, shock_cooldown_ms=0)
+    await c.command(dev, 'shock', 0)
+    assert broker.sent == []
+    await c.command(dev, 'shock', 1)
+    assert broker.sent == [('shock', 5, 4000)]
+    await c.shutdown_stop()
+
+
+@pytest.mark.asyncio
+async def test_max_duration_zero_means_no_extra_cap():
+    c, broker, dev, _ = _controller(max_pulse_ms=0, shock_ms=12000)
+    await c.command(dev, 'shock', 20)
+    assert broker.sent == [('shock', 20, 12000)]
+    c, broker, dev, _ = _controller(max_pulse_ms=3000, shock_ms=12000)
+    await c.command(dev, 'shock', 20)
+    assert broker.sent == [('shock', 20, 3000)]
+
+
+# ---------------------------------------------------------------- "Shows as" model choice
+@pytest.mark.asyncio
+async def test_pishock_device_reregisters_with_a_new_shows_as_model():
+    s = Settings()
+    dev = Shocker(1, 2, 'Test')
+    s.devices = [dev]
+    s.set_enabled(dev.uid, 'vibration', True)
+    replies = []
+    registered = asyncio.Event()
+
+    async def intiface(ws):
+        await ws.recv()
+        await ws.send(b'DeviceType;')
+        replies.append(await ws.recv())
+        registered.set()
+        await asyncio.sleep(5)
+
+    async with websockets.serve(intiface, '127.0.0.1', 0) as server:
+        s.intiface_url = f'ws://127.0.0.1:{server.sockets[0].getsockname()[1]}'
+        controller = Controller(s, RecordingBroker(), lambda k, m: None)
+        manager = VirtualDeviceManager(s, controller, lambda k, m: None)
+        await manager.start()
+        await asyncio.wait_for(registered.wait(), 3)
+        registered.clear()
+        s.set_model_letter('1:2:vibration', 'X', 'Z')       # Hush -> Ferri
+        await manager.reconcile()
+        await asyncio.wait_for(registered.wait(), 3)
+        await manager.stop()
+    assert replies[0].startswith(b'Z:11:') and replies[1].startswith(b'X:11:')
+    assert s.intiface_models == {'1:2:vibration': 'X'}
+    s.set_model_letter('1:2:vibration', 'Z', 'Z')           # back to default: entry removed
+    assert s.intiface_models == {}
+    with pytest.raises(ValueError):
+        Settings(intiface_models={'1:2:shock': 'NOPE'}).validate()
+
+
+@pytest.mark.asyncio
+async def test_dglab_channel_announces_the_chosen_model():
+    reply = []
+    done = asyncio.Event()
+
+    async def intiface(ws):
+        await ws.recv()
+        await ws.send(b'DeviceType;')
+        reply.append(await ws.recv())
+        done.set()
+        await asyncio.sleep(2)
+
+    async with websockets.serve(intiface, '127.0.0.1', 0) as server:
+        url = f'ws://127.0.0.1:{server.sockets[0].getsockname()[1]}'
+        task = asyncio.create_task(dg_virtual_session(url, 'AA:BB:CC:DD:EE:FF', COYOTE3, 'B',
+                                                      lambda *_: None, lambda _m: None, model='R'))
+        await asyncio.wait_for(done.wait(), 3)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert reply[0].startswith(b'R:11:')

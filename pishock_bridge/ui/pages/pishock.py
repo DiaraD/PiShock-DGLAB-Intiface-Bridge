@@ -5,9 +5,8 @@ import sys
 import tkinter as tk
 from tkinter import ttk
 
-from ...intiface import MODE_MODELS, virtual_address
-from ...models import MODES
-from ..app import TIMING_FIELDS
+from ...intiface import model_for, virtual_address
+from ...models import MODES, LOVENSE_MODELS
 from ..theme import C, F, S, MODE_COLOURS
 from ..widgets import Card, Switch, DraggableValue, Tooltip, Collapsible, section_label
 from .base import Page, wrap_label
@@ -95,8 +94,8 @@ class PiShockPage(Page):
             label = ttk.Label(row, text='', style='Mono.Card.TLabel')
             label.pack(side='left')
             self.mode_addr[mode] = label
-        wrap_label(self.detail, 'Intiface shows these as Lovense Hush / Lush / Domi — compatibility labels only, '
-                                'so you can tell them apart and rename them in Intiface.',
+        wrap_label(self.detail, 'The Lovense names are compatibility labels only; change what each one shows as '
+                                'on the Intiface page.',
                    style='Faint.Card.TLabel', fill='x', pady=(S(6), 0))
 
         add = Collapsible(shockers.body, 'Add a shocker by ID')
@@ -118,47 +117,17 @@ class PiShockPage(Page):
                    style='Faint.Card.TLabel', fill='x')
         self.gap()
 
-        # ---------------------------------------------------------- timing
-        timing = Card(self.body, 'Output timing & limits',
-                      'Applied to commands sent to PiShock. Hover a name for details.')
-        timing.pack(fill='x')
-        groups = ttk.Frame(timing.body, style='Card.TFrame')
-        groups.pack(fill='x')
-        names = []
-        for field in TIMING_FIELDS:
-            if field[6] not in names:
-                names.append(field[6])
-        for col, group in enumerate(names):
-            groups.columnconfigure(col, weight=1, uniform='g')
-            box = ttk.Frame(groups, style='Card.TFrame')
-            box.grid(row=0, column=col, sticky='nw', padx=(0 if col == 0 else S(16), 0))
-            section_label(box, group).pack(anchor='w', pady=(0, S(6)))
-            for key, label, unit, low, high, step, grp, help_text in TIMING_FIELDS:
-                if grp != group:
-                    continue
-                row = ttk.Frame(box, style='Card.TFrame')
-                row.pack(fill='x', pady=S(3))
-                name = ttk.Label(row, text=label, style='Card.TLabel', width=17)
-                name.pack(side='left')
-                Tooltip(name, help_text)
-                DraggableValue(row, app.vars[key], low, high, step, width=6, unit=unit).pack(side='left')
-        wrap_label(timing.body,
-                   'Vibration: newest non-zero input, jitter-tolerant and rate-limited; repeats only while fresh '
-                   'input arrives. Beep: fires at or above its trigger after the cooldown. Shock: one command with '
-                   'the full duration per accepted trigger; the cooldown starts after it ends. The bridge never '
-                   'sends an automatic PiShock STOP — not on slider release, mode change, disconnect or error.',
-                   style='Faint.Card.TLabel', fill='x', pady=(S(12), 0))
-        bottom = ttk.Frame(timing.body, style='Card.TFrame')
-        bottom.pack(fill='x', pady=(S(10), 0))
-        self.save_button2 = ttk.Button(bottom, text='Save', command=app.save_form)
-        self.save_button2.pack(side='left')
-        self.dirty_label2 = ttk.Label(bottom, text='', style='Warn.Card.TLabel')
-        self.dirty_label2.pack(side='left', padx=(S(10), 0))
+        hint = ttk.Frame(self.body)
+        hint.pack(fill='x')
+        ttk.Label(hint, text='Durations, cooldowns and limits are under', style='Sub.TLabel').pack(side='left')
+        tk.Label(hint, text='Settings →', bg=C.bg, fg=C.accent, font=F.small, cursor='hand2').pack(side='left', padx=S(4))
+        hint.winfo_children()[-1].bind('<Button-1>', lambda e: app.show_page('settings'))
 
         app.on('shockers', self.refresh_tree)
         app.on('shocker-exposure', lambda uid, mode: self.refresh_tree())
         app.on('pishock', self.refresh_status)
         app.on('form-dirty', self.refresh_dirty)
+        app.on('models', self.refresh_selected)
         app.on('credentials', self.refresh_credentials)
         self.refresh_tree()
         self.refresh_status()
@@ -192,7 +161,8 @@ class PiShockPage(Page):
         for mode in MODES:
             self.mode_vars[mode].set(bool(device and app.settings.is_enabled(device.uid, mode)))
             self.mode_addr[mode].configure(
-                text=f'{MODE_MODELS[mode][1]}  ·  {virtual_address(device, mode)}' if device else '—')
+                text=(f'Lovense {LOVENSE_MODELS[model_for(app.settings, device, mode)]}  ·  '
+                      f'{virtual_address(device, mode)}') if device else '—')
         self.refresh_status()
 
     def refresh_status(self):
@@ -206,12 +176,8 @@ class PiShockPage(Page):
         self.test_vib.state([state])
 
     def refresh_dirty(self, dirty):
-        text = 'Unsaved changes' if dirty else ''
-        self.dirty_label.configure(text=text)
-        self.dirty_label2.configure(text=text)
-        style = 'Accent.TButton' if dirty else 'TButton'
-        self.save_button.configure(style=style)
-        self.save_button2.configure(style=style)
+        self.dirty_label.configure(text='Unsaved changes' if dirty else '')
+        self.save_button.configure(style='Accent.TButton' if dirty else 'TButton')
 
     def refresh_credentials(self):
         if self.app.saved_key:

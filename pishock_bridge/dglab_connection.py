@@ -289,7 +289,8 @@ class DGConnectionManager:
         active = None
         attempted = 0.0
         from .dglab_output import DGOutputDriver, OPOSSUM, COYOTE3, TICK_SECONDS
-        from .dglab_virtual import dg_virtual_session
+        from .dglab_virtual import dg_virtual_session, VIRTUAL_MODELS
+        virtual_models: dict[str, str] = {}
         driver = None
         output_task = None
         virtual_tasks = {}
@@ -455,16 +456,26 @@ class DGConnectionManager:
                     else:
                         for channel in ('A', 'B'):
                             key = channel
+                            letter = ((cfg['options'].models.get(key) if cfg['options'] is not None
+                                       and hasattr(cfg['options'], 'models') else None)
+                                      or VIRTUAL_MODELS[active.kind][key][0])
+                            if key in virtual_tasks and virtual_models.get(key) != letter:
+                                # New "Shows as" model: re-register this channel only.
+                                driver.update(key, 0)
+                                virtual_tasks[key].cancel()
+                                await asyncio.gather(virtual_tasks.pop(key), return_exceptions=True)
                             if key not in wanted and key in virtual_tasks:
                                 driver.update(key, 0)
                                 virtual_tasks[key].cancel()
                                 await asyncio.gather(virtual_tasks.pop(key), return_exceptions=True)
                             if key in wanted and key not in virtual_tasks:
+                                virtual_models[key] = letter
                                 virtual_tasks[key] = asyncio.create_task(dg_virtual_session(
                                     cfg['url'], active.address, active.kind, key, driver.update,
                                     lambda msg: self.events.put(('status', msg)),
                                     on_state=lambda ch, st, a=active.address:
-                                        self.events.put(('intiface-state', (a, ch, st)))))
+                                        self.events.put(('intiface-state', (a, ch, st))),
+                                    model=letter))
                         if not wanted:
                             await stop_output()
                 await asyncio.sleep(0.1)

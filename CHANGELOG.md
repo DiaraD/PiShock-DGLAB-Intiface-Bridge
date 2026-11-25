@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.0 — 2026-11-25
+
+### Waveforms, in the style of the DG-LAB app
+- Gold-on-black theme like the DG-LAB app.
+- New Waveforms page: channel dials (Coyote shows the current strength in device units and the maximum, adjusted with −/+), gold Channel A/B tabs, a tile library and an editor for the selected channel.
+- All official DG-LAB waveforms from DG-LAB's own `dglab-kit-python` (GPL-3.0; data kept in `dglab_official.py` with attribution): 24 Coyote (挤压, 气泡, …, 呼吸, 潮汐, 连击, …, 挑逗1, 挑逗2) and 20 Opossum. They play at their native 100 ms timing, and on the Coyote with their own per-25 ms frequencies. Tests check that every Coyote waveform is reproduced byte-for-byte.
+- Coyote packets now carry per-slot frequency codes (same 4-byte field as before), used by official waveforms and by Custom steps with their own frequencies.
+- New step editor replaces the point editor: paint bars by clicking or dragging (right-drag paints zero), with a frequency lane on the Coyote; 2–100 steps (was 32); Hold/Ramp/Smooth between steps; Clear; text editing.
+- "Customize" turns any waveform into editable steps; official ones keep their exact timing and frequencies.
+- Preview shows the real 25 ms slots, plus the frequency lane when relevant. Dashboard quick selector lists the official waveforms by name.
+
+### Settings and Intiface
+- New **Settings** page in the sidebar: PiShock timing & limits (moved from the PiShock page) with −/+ steppers and *Reset to defaults*, the theme switch (moved from the sidebar footer), and the settings/log folder.
+- Defaults: vibration 2 s (was 1.6), beep 2 s (was 1.2), beep cooldown 2 s (was 4). Saved settings are not changed automatically.
+- Every timing value may be 0. Duration 0 or max shock 0 % means "not sent" (logged); max duration 0 means no extra cap; trigger 0 % fires on any non-zero input but never on release. Durations up to 15 s (PiShock's maximum), cooldowns up to 10 min, input grace up to 5 s.
+- **Shows as**: each virtual device (PiShock mode or DG-LAB channel) can present itself as any single-vibrator Lovense model Intiface knows (Hush, Lush, Domi, Ambi, Ferri, Diamo, Calor, Tenera, Mission, Gush). Changing it re-registers just that device; its address stays the same.
+
+### Tests
+- 152 automated tests (was 114): official-waveform byte checks, per-step frequencies, zero rules, model re-registration, and new GUI tests for the library, Customize, step painting, dials, Shows as and Settings.
+
+
 ## 0.3.0 — 2026-11-25
 
 ### Interface overhaul

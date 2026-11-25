@@ -25,45 +25,46 @@ class Palette:
     def __init__(self, dark: bool):
         self.dark = dark
         if dark:
-            self.bg = '#121419'
-            self.sidebar = '#0d0f13'
-            self.surface = '#1a1d24'
-            self.surface2 = '#232731'
-            self.surface3 = '#2c313d'
-            self.border = '#2b303b'
-            self.text = '#e7e9ef'
-            self.muted = '#9ca3b4'
-            self.faint = '#666d7e'
-            self.accent = '#ff8a3d'
-            self.accent_hover = '#ff9d5c'
-            self.on_accent = '#1a0f05'
-            self.blue = '#5aa9ff'
-            self.success = '#3ecf8e'
-            self.warning = '#f5b942'
-            self.danger = '#ff5d6c'
-            self.violet = '#b69cff'
-            self.graph_bg = '#16191f'
-            self.graph_grid = '#262b35'
+            # Close to the DG-LAB app: near-black panels, warm gold accent.
+            self.bg = '#121212'
+            self.sidebar = '#0b0b0b'
+            self.surface = '#1e1e1e'
+            self.surface2 = '#2a2a2a'
+            self.surface3 = '#383838'
+            self.border = '#2c2c2c'
+            self.text = '#ededed'
+            self.muted = '#a8a8a8'
+            self.faint = '#6e6e6e'
+            self.accent = '#f2d27e'
+            self.accent_hover = '#ffe29b'
+            self.on_accent = '#1b1608'
+            self.blue = '#7fb2ff'
+            self.success = '#5fd39a'
+            self.warning = '#f0b64a'
+            self.danger = '#ff6470'
+            self.violet = '#c3a6ff'
+            self.graph_bg = '#181818'
+            self.graph_grid = '#2a2a2a'
         else:
-            self.bg = '#f2f3f6'
-            self.sidebar = '#e7e9ee'
+            self.bg = '#f3f2ef'
+            self.sidebar = '#e8e6e1'
             self.surface = '#ffffff'
-            self.surface2 = '#f3f4f7'
-            self.surface3 = '#e6e8ee'
-            self.border = '#d8dce4'
-            self.text = '#1b1e26'
-            self.muted = '#5b6274'
-            self.faint = '#8d93a3'
-            self.accent = '#e8681c'
-            self.accent_hover = '#f27a30'
-            self.on_accent = '#ffffff'
+            self.surface2 = '#f4f3f0'
+            self.surface3 = '#e7e5df'
+            self.border = '#dcd9d2'
+            self.text = '#1d1b17'
+            self.muted = '#5f5b52'
+            self.faint = '#908b80'
+            self.accent = '#d9a826'
+            self.accent_hover = '#e6b739'
+            self.on_accent = '#1d1606'
             self.blue = '#2f6fde'
             self.success = '#1c9a60'
             self.warning = '#b7800a'
             self.danger = '#d63447'
             self.violet = '#7656d8'
-            self.graph_bg = '#f7f9fc'
-            self.graph_grid = '#e3e7ee'
+            self.graph_bg = '#faf9f6'
+            self.graph_grid = '#e6e3dc'
 
     def blend(self, colour: str, amount: float, base: str | None = None) -> str:
         """Mix ``colour`` into ``base`` (default: surface). Tk has no alpha."""
@@ -83,7 +84,7 @@ MODE_COLOURS = {}
 
 
 class Fonts:
-    base = small = tiny = title = h1 = h2 = mono = bold = None
+    base = small = tiny = title = h1 = h2 = mono = bold = display = None
 
 
 F = Fonts()
@@ -134,6 +135,7 @@ def apply_theme(root: tk.Tk, dark: bool = True) -> None:
     F.h2 = tkfont.Font(root, family=display, size=11, weight='bold')
     F.h1 = tkfont.Font(root, family=display, size=15, weight='bold')
     F.title = tkfont.Font(root, family=display, size=12, weight='bold')
+    F.display = tkfont.Font(root, family=display, size=28, weight='bold')
     F.mono = tkfont.Font(root, family=mono, size=9)
     for name in ('TkDefaultFont', 'TkTextFont', 'TkMenuFont'):
         try:

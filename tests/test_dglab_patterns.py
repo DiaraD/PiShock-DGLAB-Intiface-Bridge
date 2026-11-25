@@ -158,7 +158,7 @@ def test_graph_point_helpers_clamp_and_limit():
     with pytest.raises(ValueError):
         remove_custom_point((20, 40), 1)
     with pytest.raises(ValueError):
-        add_custom_point(tuple(range(32)), 10, 55)
+        add_custom_point(tuple(range(100)), 10, 55)
 
 
 def test_new_identical_models_still_have_different_virtual_addresses():

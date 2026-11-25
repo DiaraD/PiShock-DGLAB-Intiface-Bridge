@@ -23,7 +23,8 @@ from dataclasses import replace
 from tkinter import ttk, messagebox
 
 from .. import __version__
-from ..models import MODES, Settings, Shocker, config_directory, load_settings_or_default, save_settings
+from ..models import MODES, LOVENSE_MODELS, Settings, Shocker, config_directory, load_settings_or_default, save_settings
+from ..dglab_virtual import VIRTUAL_MODELS
 from ..credentials import load_api_key, store_api_key, clear_api_key
 from ..service import BridgeService
 from ..intiface import probe_intiface
@@ -37,30 +38,33 @@ from .widgets import NavButton, StatusPill
 
 # (settings key, label, unit, low, high, step, group, help)
 TIMING_FIELDS = (
-    ('shock_ms', 'Shock duration', 's', .05, 4, .1, 'Durations',
+    ('shock_ms', 'Shock duration', 's', 0, 15, .1, 'Durations',
      'Sent once per accepted trigger as a single PiShock shock with this duration (d). '
-     'Slider jitter or zero never shortens it.'),
-    ('vibration_ms', 'Vibration pulse', 's', .05, 4, .1, 'Durations',
-     'Length of each vibration command. Repeats only while fresh Intiface input keeps arriving.'),
-    ('beep_ms', 'Beep pulse', 's', .05, 4, .1, 'Durations', 'Length of each beep command.'),
-    ('test_beep_ms', 'Test beep', 's', .1, 4, .1, 'Durations',
+     'Slider jitter or zero never shortens it. 0 = shocks are not sent.'),
+    ('vibration_ms', 'Vibration pulse', 's', 0, 15, .1, 'Durations',
+     'Length of each vibration command. Repeats only while fresh Intiface input keeps arriving. '
+     '0 = vibration is not sent.'),
+    ('beep_ms', 'Beep pulse', 's', 0, 15, .1, 'Durations', 'Length of each beep command. 0 = beeps are not sent.'),
+    ('test_beep_ms', 'Test beep', 's', 0, 15, .1, 'Durations',
      'Length of the “Test beep” button (longer is easier to notice).'),
-    ('max_pulse_ms', 'Max duration', 's', .1, 4, .1, 'Durations',
-     'Upper cap applied to every PiShock command duration.'),
-    ('shock_cooldown_ms', 'Shock cooldown', 's', 0, 60, .5, 'Cooldowns',
+    ('max_pulse_ms', 'Max duration', 's', 0, 15, .1, 'Durations',
+     'Extra cap applied to every PiShock command duration. 0 = no extra cap '
+     '(PiShock itself allows up to 15 s).'),
+    ('shock_cooldown_ms', 'Shock cooldown', 's', 0, 600, .5, 'Cooldowns',
      'Minimum time after a shock finishes before another shock is accepted. 0 is allowed.'),
-    ('vibration_gap_ms', 'Vibration cooldown', 's', 0, 60, .5, 'Cooldowns',
-     'Minimum time between vibration commands (protects the hub from command floods).'),
-    ('beep_cooldown_ms', 'Beep cooldown', 's', 0, 60, .5, 'Cooldowns',
-     'Minimum time between beeps.'),
-    ('max_shock_percent', 'Max shock', '%', 1, 100, 1, 'Limits & triggers',
-     'Shock intensity ceiling. Intiface 100 % is clamped to this.'),
-    ('shock_threshold_percent', 'Shock trigger', '%', 5, 100, 1, 'Limits & triggers',
-     'Intiface level at or above which the shock device fires.'),
-    ('beep_threshold_percent', 'Beep trigger', '%', 5, 100, 1, 'Limits & triggers',
-     'Intiface level at or above which the beep device fires.'),
-    ('input_zero_grace_ms', 'Input grace', 's', .1, .75, .05, 'Limits & triggers',
-     'Brief zero samples from OSC shorter than this are ignored for vibration.'),
+    ('vibration_gap_ms', 'Vibration cooldown', 's', 0, 600, .5, 'Cooldowns',
+     'Minimum time between vibration commands. 0 is allowed.'),
+    ('beep_cooldown_ms', 'Beep cooldown', 's', 0, 600, .5, 'Cooldowns',
+     'Minimum time between beeps. 0 is allowed.'),
+    ('max_shock_percent', 'Max shock', '%', 0, 100, 1, 'Limits & triggers',
+     'Shock intensity ceiling. Intiface 100 % is clamped to this. 0 = shocks are not sent.'),
+    ('shock_threshold_percent', 'Shock trigger', '%', 0, 100, 1,
+     'Limits & triggers', 'Intiface level at or above which the shock device fires. 0 = any non-zero input '
+     '(releasing the slider never fires).'),
+    ('beep_threshold_percent', 'Beep trigger', '%', 0, 100, 1, 'Limits & triggers',
+     'Intiface level at or above which the beep device fires. 0 = any non-zero input.'),
+    ('input_zero_grace_ms', 'Input grace', 's', 0, 5, .05, 'Limits & triggers',
+     'Brief zero samples from OSC shorter than this are ignored for vibration. 0 = no grace.'),
 )
 SECONDS_FIELDS = {key for key, _l, unit, *_ in TIMING_FIELDS if unit == 's'}
 
@@ -95,6 +99,7 @@ class MainWindow:
         self.dg_live_profiles: dict[tuple[str, str], ChannelProfile] = {}
         self.dg_commit_jobs: dict[tuple[str, str], str] = {}
         self.dg_selected: str | None = None
+        self.dg_channel = 'A'
         self.ble_scan_events: queue.Queue = queue.Queue()
         self.ble_connection_events: queue.Queue = queue.Queue()
         self.probe_events: queue.Queue = queue.Queue()
@@ -177,7 +182,8 @@ class MainWindow:
         self.root.geometry(f'{w}x{h}')
 
     def build_ui(self):
-        from .pages import DashboardPage, PiShockPage, DGLabPage, WaveformsPage, IntifacePage, LogPage
+        from .pages import (DashboardPage, PiShockPage, DGLabPage, WaveformsPage, IntifacePage, LogPage,
+                            SettingsPage)
         for child in self.root.winfo_children():
             child.destroy()
         self.listeners.clear()
@@ -209,12 +215,12 @@ class MainWindow:
             button.pack(fill='x')
             self.nav[name] = button
         foot = tk.Frame(side, bg=C.sidebar)
-        foot.pack(side='bottom', fill='x', padx=S(16), pady=S(14))
-        theme_link = tk.Label(foot, text=('☀  Light theme' if C.dark else '☾  Dark theme'),
-                              bg=C.sidebar, fg=C.muted, font=F.small, cursor='hand2')
-        theme_link.pack(anchor='w')
-        theme_link.bind('<Button-1>', lambda e: self.toggle_theme())
-        tk.Label(foot, text=f'v{__version__}', bg=C.sidebar, fg=C.faint, font=F.tiny).pack(anchor='w', pady=(S(6), 0))
+        foot.pack(side='bottom', fill='x')
+        settings_nav = NavButton(foot, '⚙', 'Settings', lambda: self.show_page('settings'))
+        settings_nav.pack(fill='x')
+        self.nav['settings'] = settings_nav
+        tk.Label(foot, text=f'v{__version__}', bg=C.sidebar, fg=C.faint, font=F.tiny).pack(
+            anchor='w', padx=S(16), pady=(S(6), S(14)))
 
         main = tk.Frame(shell, bg=C.bg)
         main.pack(side='left', fill='both', expand=True)
@@ -258,13 +264,14 @@ class MainWindow:
             'waveforms': WaveformsPage(self, self.page_host),
             'intiface': IntifacePage(self, self.page_host),
             'log': LogPage(self, self.page_host),
+            'settings': SettingsPage(self, self.page_host),
         }
         self.show_page(self.page_name)
         self.set_error(self.last_error)
         self.refresh_header()
 
     TITLES = {'dashboard': 'Dashboard', 'pishock': 'PiShock', 'dglab': 'DG-LAB devices',
-              'waveforms': 'Waveforms', 'intiface': 'Intiface', 'log': 'Activity log'}
+              'waveforms': 'Waveforms', 'intiface': 'Intiface', 'log': 'Activity log', 'settings': 'Settings'}
 
     def show_page(self, name: str):
         self.page_name = name
@@ -278,6 +285,10 @@ class MainWindow:
         for key, button in self.nav.items():
             button.set_selected(key == name)
         self.page_title.configure(text=self.TITLES.get(name, ''))
+
+    def set_theme(self, dark: bool):
+        if bool(dark) != C.dark:
+            self.toggle_theme()
 
     def toggle_theme(self):
         dark = not C.dark
@@ -433,6 +444,26 @@ class MainWindow:
         self.log('Settings saved', source='app')
         return True
 
+    def reset_timing_defaults(self):
+        """Put the factory defaults into the timing form (saved with Save)."""
+        defaults = Settings()
+        for key, *_rest in TIMING_FIELDS:
+            value = getattr(defaults, key)
+            self.vars[key].set(f'{value / 1000:g}' if key in SECONDS_FIELDS else str(value))
+        self.log('Timing & limits reset to defaults in the form (not saved yet)', source='app')
+
+    def set_model(self, key: str, letter: str, default: str):
+        """Change what a virtual device "shows as" in Intiface; it re-registers."""
+        try:
+            self.settings.set_model_letter(key, letter, default)
+        except ValueError as exc:
+            self.set_error(str(exc))
+            return
+        self.persist()
+        self.log(f'Intiface model for {key} set to Lovense {LOVENSE_MODELS[letter]} '
+                 '(the device re-registers in Intiface)', source='intiface')
+        self.emit('models')
+
     def forget_key(self):
         try:
             clear_api_key()
@@ -568,10 +599,15 @@ class MainWindow:
     def dglab_options(self):
         options = {}
         for address in self.ble_manager.devices if hasattr(self, 'ble_manager') else ():
+            device = self.ble_manager.devices[address]
+            models = {}
+            if device.kind in VIRTUAL_MODELS:
+                models = {ch: self.settings.model_letter(f'dg:{address}:{ch}', VIRTUAL_MODELS[device.kind][ch][0])
+                          for ch in ('A', 'B')}
             options[address] = OutputOptions(
                 self.settings.dglab_coyote_strength, self.settings.dglab_coyote_frequency,
                 self.settings.dglab_coyote_waveform,
-                profiles={ch: self.saved_profile(address, ch) for ch in ('A', 'B')})
+                profiles={ch: self.saved_profile(address, ch) for ch in ('A', 'B')}, models=models)
         return options
 
     def saved_profile(self, address: str, channel: str) -> ChannelProfile:

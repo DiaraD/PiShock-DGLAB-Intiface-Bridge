@@ -6,24 +6,21 @@ import tkinter as tk
 from tkinter import ttk
 
 from ...dglab_output import OPOSSUM, COYOTE3
-from ...dglab_patterns import PATTERNS, replace_pattern
+from ...dglab_patterns import replace_pattern, pattern_label
 from ...dglab_virtual import VIRTUAL_MODELS, dg_virtual_address
-from ...intiface import MODE_MODELS, virtual_address
-from ...models import MODES
+from ...intiface import model_for, virtual_address
+from ...models import MODES, LOVENSE_MODELS
 from ..theme import C, F, S, MODE_COLOURS
 from ..widgets import Card, Chip, Switch, LevelBar, section_label
 from ..waveform import MiniWave
-from .base import Page, responsive, wrap_label, link
-
-SESSION_TEXT = {'registered': ('In Intiface', 'ok'), 'connecting': ('Connecting', 'busy'),
-                'offline': ('Offline', 'off')}
-
+from .base import Page, responsive, wrap_label, link, SESSION_TEXT, channel_options
 
 class DashboardPage(Page):
     def build(self):
         app = self.app
         self.mode_tiles: dict = {}
         self.channel_tiles: dict = {}
+        self.labels: dict = {}
         self.welcome = Card(self.body, 'Welcome — three steps to get going',
                             'Do these once; everything is remembered afterwards.')
         steps = (
@@ -83,6 +80,7 @@ class DashboardPage(Page):
         app.on('dg-profile', self.refresh_profile)
         app.on('playhead', self.refresh_playheads)
         app.on('log', lambda entry: self.refresh_activity())
+        app.on('models', lambda: (self.rebuild_pishock(), self.rebuild_dglab()))
         self.rebuild_pishock()
         self.rebuild_dglab()
         self.refresh_activity()
@@ -138,7 +136,8 @@ class DashboardPage(Page):
                 tk.Label(top, text=mode.title(), bg=C.surface2, fg=C.text, font=F.bold).pack(side='left', padx=(S(8), 0))
                 chip = Chip(top, bg=C.surface2)
                 chip.pack(side='right')
-                tk.Label(tile, text=f'Intiface: {MODE_MODELS[mode][1]} · {virtual_address(device, mode)}',
+                tk.Label(tile, text=f'Intiface: Lovense {LOVENSE_MODELS[model_for(app.settings, device, mode)]} · '
+                              f'{virtual_address(device, mode)}',
                          bg=C.surface2, fg=C.faint, font=F.tiny, anchor='w').pack(fill='x', pady=(S(6), 0))
                 last = tk.Label(tile, text='', bg=C.surface2, fg=C.muted, font=F.small, anchor='w')
                 last.pack(fill='x')
@@ -226,7 +225,8 @@ class DashboardPage(Page):
                 Switch(top, var, bg=C.surface2,
                        command=lambda a=address, c=channel, v=var: app.set_dg_exposed(a, c, v.get())).pack(side='left')
                 tk.Label(top, text=f'Channel {channel}', bg=C.surface2, fg=C.text, font=F.bold).pack(side='left', padx=(S(8), 0))
-                model = VIRTUAL_MODELS[device.kind][channel][1]
+                model = LOVENSE_MODELS[app.settings.model_letter(f'dg:{address}:{channel}',
+                                                                  VIRTUAL_MODELS[device.kind][channel][0])]
                 tk.Label(top, text=f'{model} · {dg_virtual_address(address, channel)}', bg=C.surface2,
                          fg=C.faint, font=F.tiny).pack(side='left', padx=(S(8), 0))
                 ichip = Chip(top, bg=C.surface2)
@@ -241,7 +241,7 @@ class DashboardPage(Page):
                 combo = ttk.Combobox(side, textvariable=pattern, state='readonly', width=11)
                 combo.pack(anchor='e')
                 combo.bind('<<ComboboxSelected>>', lambda e, a=address, c=channel, v=pattern:
-                           self._pattern(a, c, v.get()))
+                           self._pattern(a, c, self.labels.get((a, c), {}).get(v.get(), v.get())))
                 level_text = tk.Label(side, text='', bg=C.surface2, fg=C.text, font=F.h2, anchor='e')
                 level_text.pack(anchor='e', pady=(S(4), 0))
                 bar = LevelBar(tile, height=5, bg=C.surface2)
@@ -277,9 +277,11 @@ class DashboardPage(Page):
         if not tile:
             return
         profile = self.app.profile(address, channel)
-        choices = [p for p in PATTERNS if p != 'Audio Clip' or profile.audio_data]
-        tile['combo'].configure(values=choices)
-        tile['pattern'].set(profile.pattern)
+        device = self.app.ble_manager.devices.get(address)
+        options = channel_options(device.kind if device else COYOTE3, profile)
+        self.labels[(address, channel)] = {label: key for key, label in options}
+        tile['combo'].configure(values=[label for _key, label in options], height=16)
+        tile['pattern'].set(pattern_label(profile.pattern))
         tile['wave'].set(profile, self.app.playhead(address, channel), tile['var'].get())
 
     def refresh_playheads(self):
