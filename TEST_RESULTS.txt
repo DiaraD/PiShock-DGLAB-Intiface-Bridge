@@ -1,14 +1,24 @@
-PiShock – Intiface Bridge v0.2.4
-Date: 2026-11-23
+PiShock · DG-LAB → Intiface Bridge v0.3.0
+Date: 2026-11-25
 
-Local verification:
-- 93 automated tests pass with `python -m pytest -q`.
-- New tests verify old Custom profile backward compatibility, Step/Linear/Sine 25 ms waveform samples,
-  accurate conversion from Sine presets into editable points, and interpolation persistence.
-- Xvfb GUI smoke test passed with two remembered DG-LAB controllers and four channel cards.
-- GUI test: click/drag Sine points, convert to editable Custom, switch interpolation,
-  auto-save independently per channel, display side-by-side at 1150px and stacked at 580px.
-- PiShock cloud transport, controller and DG-LAB BLE packet-writing/connection paths were not modified.
+Local verification (Linux, Python 3.13):
+- 114 automated tests pass with `python -m pytest -q`, stable over repeated runs:
+  - 93 tests from v0.2.4 (two Opossum expectations updated for the single-scaling fix),
+  - 15 regression tests for the v0.3.0 fixes (tests/test_v030_fixes.py),
+  - 6 GUI smoke tests (tests/test_gui_smoke.py): every page builds, navigation, toggles saved
+    independently of the timing form, waveform editing/autosave, dashboard <-> editor sync,
+    live PiShock/DG-LAB/Intiface events, add/remove shocker, pairing/rename/forget, theme switch, close.
+- All modules compile under Python 3.11, 3.12 and 3.13.
 
-Not hardware-verified here:
-- Actual Windows PyInstaller build and physical DG-LAB/PiShock output.
+Environment limits (be aware):
+- Tk, `websockets`, `bleak`, `soundfile` and `pytest-asyncio` were NOT installable in the development
+  sandbox (no network). Tests ran against sandbox-only stand-ins: a minimal RFC 6455 `websockets`
+  implementation, a small async test runner, and a strict headless Tk stand-in that rejects unknown
+  widget/canvas options, mismatched ttk styles and invalid pack/grid use. These stand-ins are not
+  part of the project.
+- The GUI has therefore not been seen on a real screen. `build_windows.bat` re-runs the full suite
+  with the real libraries before building; please also look over the window once.
+
+Not hardware-verified:
+- Windows PyInstaller build, physical PiShock/DG-LAB output, real Intiface registration,
+  WinRT paired-cache reconnection, and whether the clean-shutdown change helps the Coyote reconnect issue.

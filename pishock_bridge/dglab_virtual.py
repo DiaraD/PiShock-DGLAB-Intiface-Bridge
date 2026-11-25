@@ -2,13 +2,20 @@
 
 The WebSocket Device Manager sees one synthetic device per channel, with a
 stable address and distinct model ID. Does not depend on PiShock broker status.
+
+When the Intiface session for a channel ends (Intiface closed, crashed or the
+socket dropped), the channel's *buffered input* is cleared to 0, exactly like
+the PiShock side clears local input on disconnect. Nothing extra is sent: the
+BLE writer simply continues its normal 100 ms frames with a zero level, instead
+of replaying the last slider value indefinitely with nobody controlling it.
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
-import time
+from typing import Callable
+
 import websockets
 from .intiface import decode_lovense_command
 from .dglab_output import OPOSSUM, COYOTE3
@@ -27,33 +34,55 @@ def dg_virtual_address(address: str, channel: str) -> str:
 
 
 async def dg_virtual_session(url: str, identity: str, kind: str, channel: str,
-                             on_level, emit, *, reconnect_delay=3.0):
+                             on_level, emit, *, reconnect_delay=3.0,
+                             on_state: Callable[[str, str], None] | None = None):
+    """Run one virtual Intiface device for a DG-LAB channel until cancelled.
+
+    ``on_state(channel, state)`` receives 'connecting', 'registered' or 'offline'.
+    """
     if kind not in VIRTUAL_MODELS:
         raise NotImplementedError(f'No Intiface output device for {kind}')
     virtual_model, model_label = VIRTUAL_MODELS[kind][channel]
     address = dg_virtual_address(identity, channel)
     last_error = None
-    while True:
-        initialized = False
-        try:
-            async with websockets.connect(url, open_timeout=4, ping_interval=15,
-                                          ping_timeout=8, max_size=8192) as ws:
-                await ws.send(json.dumps({'identifier': 'LVSDevice', 'address': address, 'version': 0}))
-                async for frame in ws:
-                    if isinstance(frame, (bytes, str)) and 'DeviceType' in str(frame):
-                        initialized = True
-                    reply, levels = decode_lovense_command(
-                        frame, address, mode='vibration', model=virtual_model)
-                    if reply:
-                        await ws.send(reply.encode('ascii') if isinstance(reply, str) else reply)
-                    if levels:
-                        on_level(channel, levels[-1])
-                problem = f'Intiface closed (code {ws.close_code})'
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            problem = f'{type(exc).__name__} (Intiface DG-LAB connection)'
-        if problem != last_error:
-            emit(f'DG-LAB {channel} ({model_label}): {problem}; DeviceType={initialized}; retry in {reconnect_delay:g}s')
-            last_error = problem
-        await asyncio.sleep(reconnect_delay)
+
+    def state(value: str):
+        if on_state is not None:
+            on_state(channel, value)
+
+    try:
+        while True:
+            initialized = False
+            state('connecting')
+            try:
+                async with websockets.connect(url, open_timeout=4, ping_interval=15,
+                                              ping_timeout=8, max_size=8192) as ws:
+                    await ws.send(json.dumps({'identifier': 'LVSDevice', 'address': address, 'version': 0}))
+                    async for frame in ws:
+                        if isinstance(frame, (bytes, str)) and 'DeviceType' in str(frame) and not initialized:
+                            initialized = True
+                            state('registered')
+                            if last_error is not None:
+                                emit(f'DG-LAB {channel} ({model_label}): registered with Intiface again')
+                                last_error = None
+                        reply, levels = decode_lovense_command(
+                            frame, address, mode='vibration', model=virtual_model)
+                        if reply:
+                            await ws.send(reply.encode('ascii') if isinstance(reply, str) else reply)
+                        if levels:
+                            on_level(channel, levels[-1])
+                    problem = f'Intiface closed (code {ws.close_code})'
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                problem = f'{type(exc).__name__} (Intiface DG-LAB connection)'
+            finally:
+                # Clear stale buffered input; see module docstring.
+                on_level(channel, 0)
+            state('offline')
+            if problem != last_error:
+                emit(f'DG-LAB {channel} ({model_label}): {problem}; DeviceType={initialized}; retry in {reconnect_delay:g}s')
+                last_error = problem
+            await asyncio.sleep(reconnect_delay)
+    finally:
+        state('offline')

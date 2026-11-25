@@ -18,6 +18,8 @@ from .dglab_patterns import ChannelProfile, samples_for_frame
 CHAR_WRITE = '0000150a-0000-1000-8000-00805f9b34fb'
 CHAR_NOTIFY = '0000150b-0000-1000-8000-00805f9b34fb'
 TICK_SECONDS = 0.1
+NOTIFY_TIMEOUT = 4.0   # notifications are diagnostic only; never block output on them
+WRITE_TIMEOUT = 3.0    # a GATT write that hangs this long is reported as an error
 OPOSSUM = 'Opossum vibration controller (V1)'
 COYOTE3 = 'DG-LAB Coyote e-stim 3.0'
 COYOTE2 = 'DG-LAB Coyote e-stim 2.0'
@@ -128,6 +130,7 @@ class DGOutputDriver:
         self._notified = []
         self.packet_count = 0
         self.on_frame = on_frame
+        self._subscribed = False
         # Most DG-LAB manuals list this as a Write characteristic; Bleak must
         # use write-with-response when the peripheral does not advertise Write
         # Without Response. Determine the mode from actual GATT properties.
@@ -152,46 +155,71 @@ class DGOutputDriver:
                 self._notified.pop(0)
         # No inferred command changes, autonomous stops, or waveform adjustments.
 
+    def _pattern_samples(self, channel: str, level: int) -> tuple:
+        """The channel's 4x25 ms envelope slots; all zero while the input level is 0.
+
+        The *level* is carried by the channel intensity (Opossum B3 / Coyote
+        absolute strength). The 25 ms slots carry only the pattern shape, so the
+        input level is applied once (linear), not twice.
+        """
+        if not level:
+            return (0, 0, 0, 0)
+        profile = self.options.profiles.get(channel)
+        if profile is not None:
+            return samples_for_frame(profile, self.packet_count)
+        return (100, 100, 100, 100)
+
+    async def _write(self, packet: bytes):
+        await asyncio.wait_for(
+            self.client.write_gatt_char(CHAR_WRITE, packet, response=self._response),
+            timeout=WRITE_TIMEOUT)
+
+    async def _subscribe(self):
+        """Best-effort notification subscription (only used for diagnostics)."""
+        if not hasattr(self.client, 'start_notify'):
+            return
+        try:
+            await asyncio.wait_for(self.client.start_notify(CHAR_NOTIFY, self.notification),
+                                   timeout=NOTIFY_TIMEOUT)
+            self._subscribed = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.emit(f'{self.kind}: notifications unavailable ({type(exc).__name__}); '
+                      'continuing — output does not depend on them')
+
     async def run(self):
         if not hasattr(self.client, 'write_gatt_char'):
             raise ConnectionError('Bluetooth connection is read-only (Windows cache session); reconnect using Bleak for output')
-        if hasattr(self.client, 'start_notify'):
-            await self.client.start_notify(CHAR_NOTIFY, self.notification)
+        self._subscribed = False
+        await self._subscribe()
         self.emit(f'{self.kind}: BLE output stream ready (100ms frames, two channels)')
         try:
             while self.client.is_connected:
                 a, b = self.levels['A'], self.levels['B']
+                sample_a = self._pattern_samples('A', a)
+                sample_b = self._pattern_samples('B', b)
                 if self.kind == OPOSSUM:
                     if self._last_levels != (a, b):
-                        await self.client.write_gatt_char(
-                            CHAR_WRITE, opossum_b3(round(a * 10), round(b * 10)), response=self._response)
-                    sample_a = samples_for_frame(self.options.profiles['A'], self.packet_count) if 'A' in self.options.profiles else (round(a * 5),) * 4
-                    sample_b = samples_for_frame(self.options.profiles['B'], self.packet_count) if 'B' in self.options.profiles else (round(b * 5),) * 4
-                    if 'A' in self.options.profiles:
-                        sample_a = tuple(round(v * a / 20) for v in sample_a)
-                    if 'B' in self.options.profiles:
-                        sample_b = tuple(round(v * b / 20) for v in sample_b)
-                    await self.client.write_gatt_char(
-                        CHAR_WRITE, opossum_b0(sample_a, sample_b), response=self._response)
+                        await self._write(opossum_b3(round(a * 10), round(b * 10)))
+                    await self._write(opossum_b0(sample_a, sample_b))
                 else:
                     if self.options.profiles:
-                        pa = self.options.profiles.get('A', ChannelProfile(amplitude=self.options.coyote_waveform,
-                                                                            frequency=self.options.coyote_frequency,
-                                                                            strength=self.options.coyote_max_strength))
-                        pb = self.options.profiles.get('B', ChannelProfile(amplitude=self.options.coyote_waveform,
-                                                                            frequency=self.options.coyote_frequency,
-                                                                            strength=self.options.coyote_max_strength))
+                        default = ChannelProfile(amplitude=self.options.coyote_waveform,
+                                                 frequency=self.options.coyote_frequency,
+                                                 strength=self.options.coyote_max_strength)
+                        pa = self.options.profiles.get('A', default)
+                        pb = self.options.profiles.get('B', default)
                         packet = coyote3_b0_channel_profiles(a, b, profile_a=pa,
                             profile_b=pb, frame_index=self.packet_count,
                             set_strength=self._last_levels != (a, b))
-                        sample_a, sample_b = tuple(packet[8:12]), tuple(packet[16:20])
                     else:
                         packet = coyote3_b0(a, b, strength_limit=self.options.coyote_max_strength,
                                    frequency=self.options.coyote_frequency,
                                    waveform=self.options.coyote_waveform,
                                    set_strength=self._last_levels != (a, b))
-                        sample_a, sample_b = tuple(packet[8:12]), tuple(packet[16:20])
-                    await self.client.write_gatt_char(CHAR_WRITE, packet, response=self._response)
+                    sample_a, sample_b = tuple(packet[8:12]), tuple(packet[16:20])
+                    await self._write(packet)
                 self._last_levels = (a, b)
                 self.packet_count += 1
                 if self.on_frame is not None and self.packet_count % 5 == 1:
@@ -200,5 +228,9 @@ class DGOutputDriver:
                                    'B': {'level': b * 5, 'samples': sample_b}})
                 await asyncio.sleep(TICK_SECONDS)
         finally:
-            if hasattr(self.client, 'stop_notify') and self.client.is_connected:
-                await self.client.stop_notify(CHAR_NOTIFY)
+            if self._subscribed and hasattr(self.client, 'stop_notify'):
+                try:
+                    if self.client.is_connected:
+                        await asyncio.wait_for(self.client.stop_notify(CHAR_NOTIFY), timeout=2.0)
+                except Exception:
+                    pass  # never mask the original writer error

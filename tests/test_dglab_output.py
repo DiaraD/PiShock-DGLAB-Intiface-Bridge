@@ -75,7 +75,9 @@ async def test_opossum_driver_writes_both_channels():
     await driver.run()
     assert ble.notifications[0][0] == CHAR_NOTIFY
     assert ble.writes[0] == (CHAR_WRITE, opossum_b3(100, 200), True)
-    assert ble.writes[1] == (CHAR_WRITE, opossum_b0(50, 100), True)
+    # v0.3.0: level goes into B3 only; without a profile the slots are a full
+    # steady envelope (previously the level was applied a second time here).
+    assert ble.writes[1] == (CHAR_WRITE, opossum_b0(100, 100), True)
     assert all(response for _, _, response in ble.writes)
 
 

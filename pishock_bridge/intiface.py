@@ -12,6 +12,7 @@ import re
 import websockets
 from websockets.exceptions import ConnectionClosed
 from .models import MODES, Settings, Shocker
+from .controller import describe_publish_error
 
 # These models all support single-channel Vibrate:N (0..20). Intiface uses
 # the model letter to show three different names, avoiding six identical Hush
@@ -153,6 +154,14 @@ class VirtualDeviceManager:
         return {(d.uid, mode): d for d in self.settings.devices for mode in MODES
                 if not d.paused and self.settings.is_enabled(d.uid, mode)}
 
+    def _session_state(self, device: Shocker, mode: str, state: str) -> None:
+        """Per virtual device: 'connecting', 'registered' or 'offline'."""
+        self.emit("intiface-session", {"uid": device.uid, "mode": mode, "state": state})
+
+    def _summary(self) -> str:
+        n = len(self.connected)
+        return f"{n} device{'s' if n != 1 else ''} registered" if n else "Waiting for Intiface"
+
     async def start(self) -> None:
         self.running = True
         await self.reconcile()
@@ -166,7 +175,7 @@ class VirtualDeviceManager:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.tasks.clear()
         self.connected.clear()
-        self.emit("intiface", "Disconnected")
+        self.emit("intiface", "Not connected")
 
     async def reconcile(self) -> None:
         desired = self._desired() if self.running else {}
@@ -188,6 +197,7 @@ class VirtualDeviceManager:
                 control_seen = False
                 last_input_audit = 0.0
                 try:
+                    self._session_state(device, mode, "connecting")
                     async with websockets.connect(self.settings.intiface_url, open_timeout=4,
                                                   ping_interval=15, ping_timeout=8,
                                                   max_size=8192) as ws:
@@ -202,7 +212,8 @@ class VirtualDeviceManager:
                                 await ws.send(response.encode("ascii") if isinstance(response, str) else response)
                             if initialized and key not in self.connected:
                                 self.connected.add(key)
-                                self.emit("intiface", f"Initialized: {len(self.connected)} (not yet verified in Devices)")
+                                self.emit("intiface", self._summary())
+                                self._session_state(device, mode, "registered")
                                 self.emit("log", f"Intiface DeviceType answered: {device.name} / {mode} / {address}")
                             if levels and not control_seen:
                                 control_seen = True
@@ -217,7 +228,16 @@ class VirtualDeviceManager:
                                     last_input_audit = now
                             # Preserve the original single-intensity-command limit.
                             for level in levels[:1]:
-                                await self.controller.command(device, mode, level)
+                                try:
+                                    await self.controller.command(device, mode, level)
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as exc:
+                                    # A slow/failed PiShock ACK is a PiShock problem; it must not
+                                    # tear down this Intiface device session. No retry, no STOP.
+                                    reason = describe_publish_error(exc)
+                                    self.emit("log", f"{device.name} / {mode}: PiShock command failed ({reason})")
+                                    self.controller._report(device, mode, f"Failed: {reason}", ok=False)
                         diagnostic = close_diagnostic(ws.close_code, initialized)
                 except asyncio.CancelledError:
                     raise
@@ -235,7 +255,8 @@ class VirtualDeviceManager:
                     await self.controller.disable(device, mode)
                     state = self.controller._state(device)
                     state.last_level[mode] = 0
-                    self.emit("intiface", f"Initialized: {len(self.connected)} (check Intiface Devices)")
+                    self.emit("intiface", self._summary())
+                    self._session_state(device, mode, "offline")
                 if self.running and self.settings.is_enabled(device.uid, mode):
                     now = asyncio.get_running_loop().time()
                     if diagnostic != last_diagnostic or now - last_logged > 30:
@@ -246,3 +267,4 @@ class VirtualDeviceManager:
             pass
         finally:
             self.connected.discard(key)
+            self._session_state(device, mode, "offline")

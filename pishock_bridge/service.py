@@ -6,7 +6,7 @@ import threading
 import traceback
 from .models import Settings, Shocker
 from .pishock import Broker, PiShockRequestError, discover_devices, resolve_user_id
-from .controller import Controller
+from .controller import Controller, describe_publish_error
 from .intiface import VirtualDeviceManager
 
 
@@ -31,9 +31,12 @@ class BridgeService:
         self.events.put((name, message))
 
     async def _run(self):
-        self.settings.validate()
+        try:
+            self.settings.validate()
+        except ValueError as exc:
+            raise BridgeStartupError(str(exc)) from None
         if not self.settings.username.strip() or not self.api_key.strip():
-            raise ValueError("Enter PiShock username and API key")
+            raise BridgeStartupError("Enter PiShock username and API key")
         self.emit("broker", "Authenticating")
         if not self.settings.user_id:
             self.emit("log", "PiShock authentication: looking up User ID using HTTP header")
@@ -109,10 +112,24 @@ class BridgeService:
         self.thread.start()
         self.started.wait(timeout=2)
 
-    def dispatch(self, coroutine):
+    def dispatch(self, coroutine, label: str | None = None):
         if not self.loop or not self.thread or not self.thread.is_alive():
+            coroutine.close()
             return None
-        return asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+        future = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+        if label:
+            def report(done):
+                if done.cancelled():
+                    return
+                exc = done.exception()
+                if exc is not None:
+                    self.emit("log", f"{label} failed: {describe_publish_error(exc)}")
+            future.add_done_callback(report)
+        return future
+
+    @property
+    def running(self) -> bool:
+        return bool(self.thread and self.thread.is_alive())
 
     async def _shutdown(self):
         if self.manager:
@@ -127,7 +144,7 @@ class BridgeService:
     def stop(self) -> None:
         if not self.loop or not self.thread or not self.thread.is_alive():
             return
-        future = self.dispatch(self._shutdown())
+        future = self.dispatch(self._shutdown(), "Shutdown")
         if future:
             try:
                 future.result(timeout=4)
@@ -149,7 +166,7 @@ class BridgeService:
 
     def update_settings(self) -> None:
         if self.loop and self.manager:
-            self.dispatch(self._update())
+            self.dispatch(self._update(), "Settings update")
 
     def test_selected_beep(self, uid: str) -> None:
         if not self.controller or not self.broker or not self.broker.connected:
@@ -159,7 +176,7 @@ class BridgeService:
         if shocker is None:
             self.emit("log", "Test beep unavailable: selected device no longer configured")
             return
-        self.dispatch(self.controller.test_beep(shocker))
+        self.dispatch(self.controller.test_beep(shocker), "Test beep")
 
     def test_selected_vibration(self, uid: str) -> None:
         if not self.controller or not self.broker or not self.broker.connected:
@@ -169,5 +186,5 @@ class BridgeService:
         if shocker is None:
             self.emit("log", "Test vibration unavailable: selected ID unknown")
             return
-        self.dispatch(self.controller.test_vibration(shocker))
+        self.dispatch(self.controller.test_vibration(shocker), "Test vibration")
 

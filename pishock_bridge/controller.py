@@ -34,6 +34,17 @@ class OutputState:
     last_level_log: dict = field(default_factory=dict)
 
 
+def describe_publish_error(exc: BaseException) -> str:
+    """Short, credential-free reason for a failed PiShock publish."""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return "no broker acknowledgement within 3s"
+    if isinstance(exc, ConnectionError):
+        return "broker disconnected"
+    if isinstance(exc, RuntimeError) and "rejected" in str(exc).lower():
+        return "broker rejected the command (check IDs/permissions)"
+    return type(exc).__name__
+
+
 class Controller:
     def __init__(self, settings: Settings, broker, emit):
         self.settings = settings
@@ -45,6 +56,10 @@ class Controller:
         if shocker.uid not in self.states:
             self.states[shocker.uid] = OutputState()
         return self.states[shocker.uid]
+
+    def _report(self, shocker: Shocker, mode: str, text: str, ok: bool = True) -> None:
+        """Structured per-mode activity for the dashboard (in addition to the log)."""
+        self.emit("command", {"uid": shocker.uid, "mode": mode, "text": text, "ok": ok})
 
     def _suppressed(self, state: OutputState, dev: Shocker, mode: str, reason: str) -> None:
         now = time.monotonic()
@@ -115,6 +130,7 @@ class Controller:
             await self.broker.publish(shocker, "beep", 0, duration)
             self.emit("log", f"Test beep request -> hub:shocker {shocker.uid} "
                              f"for {duration}ms (broker ACK only, no hardware confirmation)")
+            self._report(shocker, "beep", f"Test beep {duration / 1000:g}s · ACK")
 
     async def disable(self, shocker: Shocker, mode: str) -> None:
         state = self._state(shocker)
@@ -209,6 +225,8 @@ class Controller:
             output = (f"beep duration {duration}ms" if mode == "beep" else
                       f"{intensity}% duration {duration}ms (PiShock V2 {('s' if mode == 'shock' else 'v')}, d={duration})")
             self.emit("log", f"{shocker.name} / {mode}: {output} (broker ACK only)")
+            self._report(shocker, mode, (f"Beep {duration / 1000:g}s · ACK" if mode == "beep" else
+                                         f"{intensity}% for {duration / 1000:g}s · ACK"))
 
     async def _vibration_input(self, shocker: Shocker, state: OutputState, level: int) -> None:
         """Coalesce OSC slider updates and ignore brief zero glitches.
@@ -299,9 +317,20 @@ class Controller:
                     state.active_mode = "vibration"
                     state.stop_task = asyncio.create_task(
                         self._deadline_stop(shocker, state, "vibration", duration))
-                    await self.broker.publish(shocker, "vibration", level * 5, duration)
+                    try:
+                        await self.broker.publish(shocker, "vibration", level * 5, duration)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        # Visible diagnostic only. No retry and no STOP is generated;
+                        # the next fresh Intiface sample may produce a new command.
+                        reason = describe_publish_error(exc)
+                        self.emit("log", f"{shocker.name} / vibration: PiShock command failed ({reason})")
+                        self._report(shocker, "vibration", f"Failed: {reason}", ok=False)
+                        continue
                     self.emit("log", f"{shocker.name} / vibration: {level*5}% for {duration}ms "
                                      f"(coalesced {absorbed} samples; broker ACK only)")
+                    self._report(shocker, "vibration", f"{level * 5}% for {duration / 1000:g}s · ACK")
                 # Only repeat if fresh samples keep arriving; stale input
                 # never causes a later automatic cloud stimulation.
                 await asyncio.sleep(0.05)
@@ -338,6 +367,7 @@ class Controller:
             await self.broker.publish(shocker, "vibration", 50, duration)
             self.emit("log", f"TEST VIBRATION -> {shocker.uid}: 50% for {duration}ms "
                              "(broker ACK only, no hardware confirmation)")
+            self._report(shocker, "vibration", f"Test 50% for {duration / 1000:g}s · ACK")
 
     async def _deadline_stop(self, shocker: Shocker, state: OutputState, mode: str, duration: int):
         try:

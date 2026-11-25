@@ -23,7 +23,7 @@ def _crypt(data: bytes, decrypt: bool) -> bytes:
 
     input_blob, backing = blob(data)
     output_blob = DATA_BLOB()
-    crypt32 = ctypes.windll.crypt32
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
     crypt32.CryptProtectData.argtypes = [ctypes.POINTER(DATA_BLOB), wintypes.LPCWSTR,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
         ctypes.POINTER(DATA_BLOB)]

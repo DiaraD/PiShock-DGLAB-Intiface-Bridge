@@ -5,7 +5,7 @@ import queue
 import pytest
 
 from pishock_bridge.dglab_patterns import ChannelProfile, samples_for_frame, preview_samples
-from pishock_bridge.dglab_output import (
+from pishock_bridge.dglab_output import (opossum_b3,
     OPOSSUM, COYOTE3, OutputOptions, DGOutputDriver, coyote3_b0_channel_profiles,
     opossum_b0, CHAR_WRITE)
 from pishock_bridge.models import Settings, save_settings, load_settings
@@ -96,7 +96,10 @@ async def test_opossum_pattern_stream_changes_packets_over_time():
     assert frames[0][8:12] == bytes([100]*4)
     assert frames[1][8:12] == bytes([100]*4)
     assert frames[2][8:12] == bytes([0]*4)
-    assert all(fr[16:20] == bytes([20]*4) for fr in frames)
+    # v0.3.0: the input level is carried by B3 only (B=10/20 -> 100/200); the
+    # 25 ms slots carry the pattern shape (Steady at 40%), so level is applied once.
+    assert [w for w in ble.writes if w[0] == 0xB3][0] == opossum_b3(200, 100)
+    assert all(fr[16:20] == bytes([40]*4) for fr in frames)
 
 
 def test_profiles_persist_by_bluetooth_device_and_channel(tmp_path):

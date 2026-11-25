@@ -61,6 +61,8 @@ class Settings:
     dglab_coyote_frequency: int = 80  # V3 frequency encoding 10..240
     dglab_coyote_waveform: int = 30  # waveform amplitude 0..100
     dglab_patterns: dict = field(default_factory=dict)  # address -> A/B individual waveform profiles
+    ui_geometry: str = ""  # last window size/position (cosmetic only)
+    ui_dark: bool = True   # dark or light window theme (cosmetic only)
 
     def validate(self) -> None:
         if not (1 <= self.max_shock_percent <= 100):
@@ -120,6 +122,10 @@ class Settings:
         from .dglab_output import OutputOptions
         OutputOptions(self.dglab_coyote_strength, self.dglab_coyote_frequency,
                       self.dglab_coyote_waveform).validate()
+        if not isinstance(self.ui_geometry, str) or len(self.ui_geometry) > 40:
+            raise ValueError("Invalid window geometry")
+        if not isinstance(self.ui_dark, bool):
+            raise ValueError("Invalid theme setting")
 
     def is_enabled(self, uid: str, mode: str) -> bool:
         return bool(self.enabled.get(uid, {}).get(mode, False))
@@ -145,6 +151,28 @@ def load_settings(path: Path | None = None) -> Settings:
     # Exposure preferences survive restarts; command submission depends only on new input.
     s.validate()
     return s
+
+
+def load_settings_or_default(path: Path | None = None) -> tuple[Settings, str | None]:
+    """Load settings; if the file is unreadable, keep a backup and use defaults.
+
+    Returns (settings, warning). The broken file is renamed rather than being
+    silently overwritten by the next save, so nothing the user set is lost.
+    """
+    path = path or config_directory() / "settings.json"
+    try:
+        return load_settings(path), None
+    except Exception as exc:  # corrupt JSON, invalid values, unreadable file
+        backup = None
+        try:
+            import time
+            backup = path.with_name(f"settings.invalid-{time.strftime('%Y%m%d-%H%M%S')}.json")
+            os.replace(path, backup)
+        except OSError:
+            backup = None
+        detail = str(exc)[:160] if isinstance(exc, ValueError) else type(exc).__name__
+        where = f" A copy was kept as {backup.name}." if backup else ""
+        return Settings(), f"Saved settings could not be loaded ({detail}); defaults are in use.{where}"
 
 
 def save_settings(settings: Settings, path: Path | None = None) -> None:

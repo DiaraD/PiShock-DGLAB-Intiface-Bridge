@@ -288,7 +288,7 @@ class DGConnectionManager:
         current = None
         active = None
         attempted = 0.0
-        from .dglab_output import DGOutputDriver, OPOSSUM, COYOTE3
+        from .dglab_output import DGOutputDriver, OPOSSUM, COYOTE3, TICK_SECONDS
         from .dglab_virtual import dg_virtual_session
         driver = None
         output_task = None
@@ -306,6 +306,17 @@ class DGConnectionManager:
                 await asyncio.gather(*virtual_tasks.values(), return_exceptions=True)
             virtual_tasks.clear()
             if output_task is not None:
+                # Let the regular 100 ms stream carry one zero-level frame before the
+                # writer stops, so the controller is not left on its last level.
+                # (Same packets as an Intiface 0; no extra command type.)
+                try:
+                    if (driver is not None and not output_task.done()
+                            and output_client is not None and output_client.is_connected
+                            and driver._last_levels and any(driver._last_levels)):
+                        driver.levels = {'A': 0, 'B': 0}
+                        await asyncio.sleep(TICK_SECONDS * 2.5)
+                except Exception:
+                    pass
                 output_task.cancel()
                 await asyncio.gather(output_task, return_exceptions=True)
                 output_task = None
@@ -418,9 +429,10 @@ class DGConnectionManager:
                     unwritable_logged_client = current
                 if wanted and current is not failed_output_client and (driver is None or output_client is not current):
                     await stop_output()
+                    addr = active.address
                     driver = DGOutputDriver(current, active.kind, lambda msg: self.events.put(('status', msg)),
                                             cfg['options'],
-                                            on_frame=lambda frame: self.events.put(('output-frame', (active.address, frame))))
+                                            on_frame=lambda frame, a=addr: self.events.put(('output-frame', (a, frame))))
                     output_client = current
                     output_task = asyncio.create_task(driver.run())
                     self.events.put(('output-state', (active.address, 'BLE writer starting')))
@@ -450,7 +462,9 @@ class DGConnectionManager:
                             if key in wanted and key not in virtual_tasks:
                                 virtual_tasks[key] = asyncio.create_task(dg_virtual_session(
                                     cfg['url'], active.address, active.kind, key, driver.update,
-                                    lambda msg: self.events.put(('status', msg))))
+                                    lambda msg: self.events.put(('status', msg)),
+                                    on_state=lambda ch, st, a=active.address:
+                                        self.events.put(('intiface-state', (a, ch, st)))))
                         if not wanted:
                             await stop_output()
                 await asyncio.sleep(0.1)
@@ -484,13 +498,23 @@ class DGMultiConnectionManager:
         for item in remembered or []:
             self._ensure(item)
 
-    def _ensure(self, device: RememberedDevice):
+    def _ensure(self, device: RememberedDevice, remembered: bool = True):
+        """Return the device's manager, creating it if needed.
+
+        ``remembered=False`` is used for a first pairing attempt: the manager
+        is created idle (no auto-reconnect) and the device only becomes
+        remembered once pairing succeeds (see :meth:`confirm`). A failed
+        pairing therefore never leaves a phantom device retrying forever.
+        """
         key = device.address.upper().replace('-', ':')
         if key in self.managers:
-            self.devices[key] = device
+            if remembered or key in self.devices:
+                self.devices[key] = device
             return self.managers[key]
-        manager = self.manager_factory(self.events, remembered=device, auto_connect=self.auto_connect)
-        self.devices[key] = device
+        manager = self.manager_factory(self.events, remembered=device if remembered else None,
+                                       auto_connect=self.auto_connect)
+        if remembered:
+            self.devices[key] = device
         self.managers[key] = manager
         if hasattr(manager, 'configure_outputs'):
             manager.configure_outputs(self.output_enabled.get(key, {}), self.output_url,
@@ -505,7 +529,18 @@ class DGMultiConnectionManager:
             manager.start()
 
     def pair(self, device: RememberedDevice):
-        self._ensure(device).pair(device)
+        self._ensure(device, remembered=False).pair(device)
+
+    def confirm(self, device: RememberedDevice):
+        """Record a successfully paired device as remembered."""
+        key = device.address.upper().replace('-', ':')
+        if key in self.managers:
+            self.devices[key] = device
+        else:
+            self._ensure(device)
+
+    def is_remembered(self, address: str) -> bool:
+        return address.upper().replace('-', ':') in self.devices
 
     def reconnect(self, address: str | None = None):
         if address is None:
@@ -537,6 +572,15 @@ class DGMultiConnectionManager:
                 manager.configure_outputs(self.output_enabled.get(address, {}), url,
                                           options.get(address) if isinstance(options, dict) else options)
 
-    def shutdown(self):
+    def shutdown(self, wait: float = 0.0):
+        """Stop every worker; with ``wait`` > 0, give each a chance to close its
+        Bluetooth link cleanly (so the controller can advertise again at once)."""
+        import time as _time
         for manager in self.managers.values():
             manager.shutdown()
+        deadline = _time.monotonic() + wait
+        for manager in self.managers.values():
+            thread = getattr(manager, 'thread', None)
+            remaining = deadline - _time.monotonic()
+            if thread is not None and remaining > 0:
+                thread.join(timeout=remaining)

@@ -8,6 +8,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from typing import Callable, Awaitable
 import websockets
+from . import __version__
 from .models import Shocker
 
 BROKER = "wss://broker.pishock.com/v2"
@@ -47,7 +48,7 @@ def _json_get(base: str, query: dict, api_key: str) -> object:
     url = base + "?" + urlencode(query)
     req = Request(url, headers={
         "Accept": "application/json",
-        "User-Agent": "PiShock-Intiface-Bridge/0.1.1",
+        "User-Agent": f"PiShock-Intiface-Bridge/{__version__}",
         "X-PiShock-Api-Key": api_key,
     })
     with urlopen(req, timeout=8, context=ssl.create_default_context()) as r:
@@ -108,6 +109,10 @@ class Broker:
         self._publish_lock = asyncio.Lock()
         self._stop = False
         self.on_connection: Callable[[bool], Awaitable[None]] | None = None
+        # Reconnect delay grows on repeated failures so an offline PC or a
+        # rejected key does not hammer the PiShock cloud every few seconds.
+        self.retry_initial = 4.0
+        self.retry_max = 30.0
 
     @staticmethod
     def make_command(user_id: int, shocker: Shocker, mode: str, intensity: int, duration_ms: int) -> dict:
@@ -122,8 +127,10 @@ class Broker:
 
     async def run(self) -> None:
         self._stop = False
+        delay = self.retry_initial
         # Do not automatically reconnect and re-arm anything on reconnect.
         while not self._stop:
+            was_online = False
             try:
                 q = urlencode({"Username": self.username, "ApiKey": self._key})
                 async with websockets.connect(BROKER + "?" + q, open_timeout=8,
@@ -136,7 +143,10 @@ class Broker:
                     try:
                         await asyncio.wait_for(self._ping_future, timeout=8)
                         self.connected = True
-                        self.emit("broker", "Connected (broker PONG received)")
+                        was_online = True
+                        delay = self.retry_initial
+                        self.emit("broker", "Connected")
+                        self.emit("log", "PiShock broker connected (PONG received)")
                         if self.on_connection:
                             await self.on_connection(True)
                         await listener
@@ -147,27 +157,38 @@ class Broker:
                 raise
             except Exception as exc:
                 # Never log raw exceptions: the WebSocket URL contains the API key.
-                response = getattr(exc, "response", None)
-                status = getattr(response, "status_code", getattr(response, "status", None))
-                if isinstance(status, int):
-                    detail = f"HTTP {status}"
-                elif isinstance(exc, TimeoutError):
-                    detail = "timeout"
-                elif isinstance(exc, OSError):
-                    detail = f"network error ({type(exc).__name__})"
-                else:
-                    detail = type(exc).__name__
-                self.emit("log", f"PiShock WebSocket connection failed: {detail}; retry in 4 seconds")
+                self.emit("log", f"PiShock WebSocket connection failed: {self.describe_failure(exc)}; "
+                                 f"retry in {delay:g} seconds")
             finally:
                 self.connected = False
                 self.ws = None
                 if self._publish_future and not self._publish_future.done():
                     self._publish_future.set_exception(ConnectionError("broker disconnected"))
-                if self.on_connection:
+                # Only an established session can be "lost". Repeated failed
+                # attempts must not re-run teardown (and log it) every retry.
+                if was_online and self.on_connection:
                     await self.on_connection(False)
-                self.emit("broker", "Disconnected")
             if not self._stop:
-                await asyncio.sleep(4)
+                self.emit("broker", f"Reconnecting in {delay:g}s" if not was_online else "Reconnecting")
+                await asyncio.sleep(delay if not was_online else self.retry_initial)
+                if not was_online:
+                    delay = min(self.retry_max, delay * 2)
+        self.emit("broker", "Disconnected")
+
+    @staticmethod
+    def describe_failure(exc: BaseException) -> str:
+        """Credential-free one-line reason for a failed broker connection."""
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", getattr(response, "status", None))
+        if isinstance(status, int):
+            if status in (401, 403):
+                return f"HTTP {status} (check PiShock username and API key)"
+            return f"HTTP {status}"
+        if isinstance(exc, TimeoutError):
+            return "timeout"
+        if isinstance(exc, OSError):
+            return f"network error ({type(exc).__name__})"
+        return type(exc).__name__
 
     @staticmethod
     def _command_identity(payload: object) -> tuple | None:

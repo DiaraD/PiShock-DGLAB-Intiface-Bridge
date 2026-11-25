@@ -192,3 +192,22 @@ def make_editable(profile: ChannelProfile) -> ChannelProfile:
               'Linear' if profile.pattern == 'Ramp' else 'Step')
     return replace(profile, pattern='Custom', custom=','.join(map(str, points)),
                    interpolation=interp)
+
+
+def replace_pattern(profile: ChannelProfile, name: str) -> ChannelProfile:
+    """Switch preset, picking the interpolation that matches the preset's shape.
+
+    Used by both the waveform editor and the dashboard quick selector.
+    """
+    if name not in PATTERNS:
+        raise ValueError('Unknown waveform pattern')
+    interpolation = profile.interpolation
+    if name in ('Sine', 'Breathing', 'Triangle'):
+        interpolation = 'Sine'
+    elif name == 'Ramp':
+        interpolation = 'Linear'
+    result = replace(profile, pattern=name, interpolation=interpolation)
+    if name == 'Audio Clip' and not profile.audio_data:
+        raise ValueError('Import an audio file first')
+    result.validate()
+    return result

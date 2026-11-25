@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.3.0 — 2026-11-25
+
+### Interface overhaul
+- New window: dark and light themes, a sidebar with six pages (Dashboard, PiShock, DG-LAB devices, Waveforms, Intiface, Activity log), status pills in the header (PiShock, Intiface registrations, DG-LAB connections), and a dismissible error banner instead of the "Last error" line.
+- Dashboard: per-shocker output tiles (expose switch, Intiface registration state, last command) and per-channel DG-LAB tiles (expose switch, mini waveform with live playhead, quick pattern selector, live level, stream state); recent activity; first-run checklist.
+- PiShock page: inline "add by ID" form (replaces pop-up dialogs), show/hide API key, saved-key badge, timing settings grouped with hover help, red highlighting for invalid values, and an "Unsaved changes" marker.
+- DG-LAB devices page: tables for remembered and discovered controllers, rename, scan progress, and scan comparison folded into a troubleshooting section.
+- Waveforms page: larger editor with axes, a filled curve, hover/drag value readout and a smooth playhead; A and B side by side per controller with a device selector.
+- Intiface page: connection test, setup checklist and a live table of every virtual device (copyable).
+- Activity log: colour-coded and filterable.
+- Crisp text on high-DPI Windows displays; theme and window size are remembered; the mouse wheel scrolls whichever area is under the pointer.
+- Code split into `pishock_bridge/ui/` (theme, widgets, waveform canvas, one module per page). `gui.py` remains the entry point.
+
+### Fixes
+- **Toggles were silently not applied** when any timing field held a half-typed or invalid value: every toggle re-validated the whole form. Toggles now save and apply on their own.
+- **A slow or failed PiShock acknowledgement disconnected the Intiface device** (the exception ended the virtual device session, so it vanished and re-registered). It is now reported ("PiShock command failed (…)") and the session continues. Still no retry and no STOP.
+- Vibration publish failures were lost inside a background task; they are now logged and shown on the Dashboard.
+- While PiShock was unreachable, connection-loss cleanup ran and logged every 4 s; it now runs only after a real disconnect, and retries back off from 4 s to 30 s. HTTP 401/403 now say to check username and API key.
+- DG-LAB writer: notification subscription can no longer block output (4 s timeout, non-fatal); a hung GATT write is reported after 3 s instead of waiting forever. These are likely contributors to the intermittent Coyote "waiting for first BLE write" state (not verified on hardware).
+- **Opossum intensity was applied twice** (B3 level and the pattern slots were both scaled by the Intiface level, giving a squared response). The level is now applied once, as on the Coyote.
+- When a DG-LAB channel's Intiface connection ended, the last level kept streaming indefinitely. Buffered input is now cleared to 0 (as on the PiShock side). Un-exposing a channel lets one zero-level frame go out before its writer stops.
+- Bluetooth links are now closed cleanly when the app exits (they were abandoned with the process). This may help controllers that needed a reset before they would reconnect (not verified on hardware).
+- A failed first pairing no longer leaves a phantom "remembered" device retrying in the background.
+- A corrupt `settings.json` is kept as `settings.invalid-<date>.json` instead of being overwritten by defaults on the next save.
+- WAV import works even if the `soundfile` library cannot load (standard-library fallback).
+- The DPAPI error code is now reported correctly; the HTTP User-Agent reports the real version.
+- Errors from "Test beep" / "Test vibration" are now logged.
+
+### Tests
+- 114 automated tests: the original 93 (two Opossum expectations updated for the scaling fix), 15 regression tests for the fixes above, and 6 GUI smoke tests (`tests/test_gui_smoke.py`, which replaces the old manual `gui_v024_smoke.py` script).
+- Developed and tested on Linux with headless stand-ins for Tk and `websockets`, because neither was installable there. `build_windows.bat` re-runs everything with the real libraries. Not verified on a real screen or real hardware.
+
 ## 0.2.4 — 2026-11-23
 
 - Responsive DG-LAB dashboard: Channel 1 and Channel 2 display side by side on wide windows (dashboard width ≥ 780 px), or stack on smaller windows.
