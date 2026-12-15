@@ -11,7 +11,7 @@ import pytest
 import websockets
 
 from pishock_bridge.dglab_connection import RememberedDevice
-from pishock_bridge.dglab_pawprint import (PAWPRINT, PawprintSession, cmd_light, cmd_mode_raw, parse_notification,
+from pishock_bridge.dglab_pawprint import (PAWPRINT, PawprintSession, cmd_light, cmd_mode_raw, cmd_mode_trigger, parse_notification,
                                            voltage_from_byte)
 from pishock_bridge.hub import Hub, OutputId, percent_to_level
 from pishock_bridge.hub.osc import decode, encode_message
@@ -90,6 +90,7 @@ class FakeService:
         self.events = queue.Queue()
         self.forwarded = []
         self.pulses = []
+        self.stops = []
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
@@ -114,6 +115,13 @@ class FakeService:
 
         async def result():
             return True, f'{intensity}% for {duration_ms / 1000:g}s · ACK'
+        return self.dispatch(result())
+
+    def stop_pishock(self, uid=None, reason='stop'):
+        self.stops.append((uid, reason))
+
+        async def result():
+            return {uid or '11:22': True}
         return self.dispatch(result())
 
     def update_settings(self): pass
@@ -242,7 +250,7 @@ def test_pawprint_protocol_and_session_events():
     session = PawprintSession(None, lambda k, d: events.append((k, d)), motion_threshold=40)
     for pressed, accel in ((0, 0), (1, 10), (1, 60), (0, 5)):
         session.on_notify(None, bytes((0xD0, 1, 0, pressed, accel, 0, 0, 0, 0)))
-    summary = [(k, d.get('pressed', d.get('moving'))) for k, d in events if k != 'raw']
+    summary = [(k, d.get('pressed', d.get('moving'))) for k, d in events if k not in ('raw', 'heartbeat')]
     assert summary == [('button', True), ('motion', True), ('button', False), ('motion', False)]
 
 
@@ -479,8 +487,10 @@ def test_pawprint_session_through_the_connection_manager():
     manager, events = _manager(device, client, pawprint={'color': 3})
     try:
         assert wait_until(lambda: client.handler is not None)
-        assert client.writes[0] == cmd_mode_raw(3)          # 50 command first, before notifications
-        client.handler(None, bytearray((0xD0, 3, 1, 1, 10, 0, 0, 0, 0)))
+        assert client.writes[0] == cmd_mode_trigger(3, 40)  # 50 command first (exact presses by default)
+        client.handler(None, bytearray((0x5A, 3, 1, 0)))     # phantom press right after the mode change
+        time.sleep(0.35)
+        client.handler(None, bytearray((0x5A, 3, 1, 0)))     # a real press
         assert manager.sensor_command(cmd_light(6))
         assert wait_until(lambda: cmd_light(6) in client.writes)
         seen = []
@@ -879,3 +889,144 @@ async def test_scene_calibrates_then_waits_for_a_level(hub):
     names = [d['name'] for t, d in iter(lambda: events.get_nowait() if not events.empty() else (None, None),
                                         (None, None)) if t == 'scene.event']
     assert names == ['clenched']
+
+
+
+# ---------------------------------------------------------------- hardware-test fixes (2026-12-16)
+def test_trigger_mode_command_layout():
+    # 0x05, press id 1, on press, no debounce, no parameters, motion id 2 above 40, mapping 0
+    assert cmd_mode_trigger(1, 40) == bytes.fromhex('5001' '050100' '00000000' '0201' '0028' '000000' '00')
+    assert cmd_mode_trigger(3, None) == bytes.fromhex('5003' '050100') + bytes(12)
+    assert len(cmd_mode_trigger()) == 17
+
+
+def _trigger_session(events, **kw):
+    client = PawBLE()
+    session = PawprintSession(client, lambda k, d: events.append((k, d)), detection='trigger', **kw)
+    return client, session
+
+
+def _buttons(events):
+    return [d['pressed'] for k, d in events if k == 'button']
+
+
+def test_trigger_mode_phantom_quick_taps_and_ping_splits():
+    events = []
+
+    async def scenario():
+        client, session = _trigger_session(events, long_press_ms=2000)
+        task = asyncio.create_task(session.run())
+        await asyncio.sleep(0.02)
+        first = client.writes[0]
+        assert first == cmd_mode_trigger(1, 40)
+        client.handler(None, bytes((0x5A, 1, 1, 0)))       # phantom after the mode change
+        await asyncio.sleep(0.05)
+        client.handler(None, bytes((0x5B, 1, 1)))          # and its release ~1 s later in reality
+        await asyncio.sleep(0.4)
+        assert _buttons(events) == []
+        client.handler(None, bytes((0x5A, 1, 1, 0)))       # a 20 ms quick tap
+        await asyncio.sleep(0.02)
+        client.handler(None, bytes((0x5B, 1, 1)))
+        await asyncio.sleep(0.15)
+        assert _buttons(events) == [True, False]
+        client.handler(None, bytes((0x5A, 1, 1, 0)))       # a held press...
+        await asyncio.sleep(0.05)
+        writes_while_held = len(client.writes)
+        client.handler(None, bytes((0x5B, 1, 1)))          # ...split by a 50 command: release + press 30 ms
+        await asyncio.sleep(0.03)
+        client.handler(None, bytes((0x5A, 1, 1, 0)))
+        await asyncio.sleep(1.3)
+        assert _buttons(events) == [True, False, True]      # still one press
+        assert len(client.writes) == writes_while_held      # no heartbeat ping while held
+        client.handler(None, bytes((0x5B, 1, 1)))
+        await asyncio.sleep(1.2)
+        assert _buttons(events) == [True, False, True, False]
+        assert client.writes.count(first) >= 2              # pings resumed: the same 50 command
+        client.is_connected = False
+        await asyncio.wait_for(task, 2)
+    asyncio.run(scenario())
+    assert ('gesture', {'gesture': 'double'}) in events     # the tap and the held press came 0.15 s apart
+
+
+def test_trigger_mode_heartbeat_battery_once_motion_and_silence(monkeypatch):
+    monkeypatch.setattr('pishock_bridge.dglab_pawprint.SILENT_AFTER', 0.4)
+    events = []
+
+    async def scenario():
+        client, session = _trigger_session(events)
+        task = asyncio.create_task(session.run())
+        await asyncio.sleep(0.02)
+        for _ in range(2):
+            client.handler(None, bytes((0x51, 1, 3, 80)))
+        client.handler(None, bytes((0x5A, 1, 2, 0)))       # motion trigger
+        client.handler(None, bytes((0x5B, 1, 2)))
+        await asyncio.sleep(0.7)                            # no replies: silent
+        client.handler(None, bytes((0x51, 1, 3, 80)))
+        await asyncio.sleep(0.05)
+        client.is_connected = False
+        await asyncio.wait_for(task, 2)
+    asyncio.run(scenario())
+    kinds = [k for k, _ in events]
+    assert kinds.count('status') == 1 and kinds.count('heartbeat') == 3
+    assert [d['moving'] for k, d in events if k == 'motion'] == [True, False]
+    assert [d['silent'] for k, d in events if k == 'link'] == [True, False]
+
+
+def test_switching_detection_live_rewrites_the_mode():
+    events = []
+
+    async def scenario():
+        client, session = _trigger_session(events)
+        task = asyncio.create_task(session.run())
+        await asyncio.sleep(0.02)
+        session.configure({'detection': 'raw'})
+        await asyncio.sleep(0.2)
+        assert cmd_mode_raw(1) in client.writes
+        client.is_connected = False
+        await asyncio.wait_for(task, 2)
+    asyncio.run(scenario())
+
+
+def test_pishock_stop_requests_need_no_permission(hub):
+    url = enable_api(hub)
+
+    async def scenario():
+        ws, _ = await hello(url)
+        reply = await request(ws, type='pishock.stop', output=SHOCK)
+        assert reply['ok'] and reply['stopped'] == {'11:22': True}
+        reply = await request(ws, type='pishock.stop')
+        assert reply['ok']
+        reply = await request(ws, type='pishock.stop', output=DG_A)
+        assert not reply['ok'] and 'Only PiShock' in reply['error']
+        reply = await request(ws, type='stop.all')
+        assert reply['ok']
+        await ws.close()
+    asyncio.run(scenario())
+    assert [uid for uid, _ in hub.service.stops] == ['11:22', None, None]
+
+
+def test_release_all_external_sends_a_stop(hub):
+    hub.release_all_external()
+    assert hub.service.stops and hub.service.stops[-1][0] is None
+    time.sleep(0.2)    # let the dispatched work finish before the fixture stops the loop
+
+
+def test_controller_stop_cancels_locally_and_sends_m_e():
+    from pishock_bridge.controller import Controller
+
+    class Broker:
+        connected = True
+
+        def __init__(self):
+            self.stops = []
+
+        async def send_stop(self, shocker):
+            self.stops.append(shocker.uid)
+            return True
+    settings = Settings(devices=[Shocker(1, 2, 'One'), Shocker(3, 4, 'Two')])
+    broker, logs = Broker(), []
+    controller = Controller(settings, broker, lambda k, m: logs.append(m))
+    assert asyncio.run(controller.stop_all('test')) == {'1:2': True, '3:4': True}
+    assert broker.stops == ['1:2', '3:4'] and any('STOP sent' in line for line in logs)
+    broker.connected = False
+    assert asyncio.run(controller.stop(settings.devices[0], 'test')) is False

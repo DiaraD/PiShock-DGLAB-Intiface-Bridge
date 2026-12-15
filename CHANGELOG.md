@@ -14,6 +14,22 @@
 - `python -m relay check-chat` and `python -m relay demo` (mock bridge).
 - 35 tests, including a fake Open WebUI for both write modes.
 
+## Unreleased — fixes from the hardware tests
+
+- **Pawprint presses are exact now.**
+  - The new default *Presses: Exact* lets the button report each press and release itself (trigger mode). In the hardware tests that caught 20 of 20 quick taps; the old raw readout caught 12 of 20.
+  - *Motion & angles* keeps the old raw mode, for the angle readout and scenes that follow acceleration.
+  - Motion events work in both modes.
+  - Handled automatically: the phantom press a button reports after a mode change, and the split a command causes while a button is held.
+- **Pawprint heartbeat.**
+  - `pawprint.heartbeat` (only if asked) about once a second while a button answers. In Exact mode it comes from a ping that re-sends the same mode, skipped while the button is held.
+  - `pawprint.link` reports a button that has gone silent.
+  - `pawprint.status` is now sent only when the battery changes.
+- **PiShock STOP on request.**
+  - New API requests `pishock.stop` (one shocker or all; needs no *Allow external control*) and `stop.all`, and OSC `/bridge/stop`.
+  - **Release all external** now also sends a STOP to every shocker. The hardware test showed a STOP cuts a running pulse.
+  - Nothing sends a STOP on its own.
+
 ## 0.5.0 — 2026-12-15
 
 ### A hub, not only an Intiface bridge

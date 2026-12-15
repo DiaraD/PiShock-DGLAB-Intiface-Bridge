@@ -194,7 +194,8 @@ class Settings:
         if not isinstance(self.pawprint, dict) or any(
                 not isinstance(v, dict) or v.get("color", 1) not in range(1, 7)
                 or v.get("motion_threshold", 40) not in range(5, 256)
-                or v.get("long_press_ms", 800) not in range(300, 5001) for v in self.pawprint.values()):
+                or v.get("long_press_ms", 800) not in range(300, 5001)
+                or v.get("detection", "trigger") not in ("trigger", "raw") for v in self.pawprint.values()):
             raise ValueError("Invalid Pawprint settings")
 
     def model_letter(self, key: str, default: str) -> str:

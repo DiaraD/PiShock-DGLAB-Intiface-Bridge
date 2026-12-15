@@ -524,7 +524,8 @@ class DGConnectionManager:
                                 current, lambda kind, data, a=addr: self.events.put(('pawprint', (a, kind, data))),
                                 color=int(opts.get('color', 1)),
                                 motion_threshold=int(opts.get('motion_threshold', 40)),
-                                long_press_ms=int(opts.get('long_press_ms', 800)))
+                                long_press_ms=int(opts.get('long_press_ms', 800)),
+                                detection=opts.get('detection', 'trigger'))
                         else:
                             sensor = CivetSession(
                                 current, lambda kind, data, a=addr: self.events.put(('civet', (a, kind, data))),

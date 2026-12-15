@@ -312,6 +312,17 @@ class DashboardPage(Page):
                                                              {'low': 80, 'medium': 40, 'high': 20}[v]),
                   bg=C.surface2).pack(side='left', padx=(S(8), S(16)))
         tk.Label(row, text='Long press', bg=C.surface2, fg=C.faint, font=F.small).pack(side='left')
+        detect_row = tk.Frame(tile, bg=C.surface2)
+        detect_row.pack(fill='x', pady=(S(8), 0))
+        tk.Label(detect_row, text='Presses', bg=C.surface2, fg=C.faint, font=F.small).pack(side='left')
+        Segmented(detect_row, [('trigger', 'Exact'), ('raw', 'Motion & angles')],
+                  options.get('detection', 'trigger'),
+                  lambda v, a=address: app.set_sensor_option('pawprint', a, 'detection', v),
+                  bg=C.surface2).pack(side='left', padx=(S(8), S(8)))
+        tk.Label(detect_row, text='Exact catches every quick tap. Motion & angles adds the angle readout and '
+                                  'acceleration following, but can miss taps shorter than 0.1 s.',
+                 bg=C.surface2, fg=C.faint, font=F.small, justify='left', anchor='w',
+                 wraplength=S(360)).pack(side='left', fill='x', expand=True)
         long_var = tk.StringVar(value=f'{options.get("long_press_ms", 800) / 1000:g}')
 
         def set_long(*_args, a=address, v=long_var):

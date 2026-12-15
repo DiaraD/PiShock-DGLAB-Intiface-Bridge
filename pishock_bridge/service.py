@@ -191,6 +191,20 @@ class BridgeService:
             return None
         return self.dispatch(self.mixer.release_source(source), "Release")
 
+    def stop_pishock(self, uid: str | None = None, reason: str = "stop"):
+        """STOP one shocker, or all. Concurrent future with {uid: sent}, or None if not running."""
+        if not self.controller:
+            return None
+        if uid is None:
+            return self.dispatch(self.controller.stop_all(reason))
+        shocker = self.shocker(uid)
+        if shocker is None:
+            return None
+
+        async def one():
+            return {uid: await self.controller.stop(shocker, reason)}
+        return self.dispatch(one())
+
     def pulse(self, uid: str, mode: str, intensity: int, duration_ms: int):
         """Returns a concurrent future with (sent, text), or None if not connected."""
         shocker = self.shocker(uid)

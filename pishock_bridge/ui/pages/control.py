@@ -31,7 +31,8 @@ class ControlPage(Page):
                    command=app.release_all_external).pack()
         wrap_label(intro.body, 'Everything is off until you allow an output below. The same PiShock rules apply as '
                                'for Intiface (max shock, durations, cooldowns, 0.8 s spacing, no automatic STOP). '
-                               'Levels from a program are released when it disconnects or a scene ends.',
+                               'Levels from a program are released when it disconnects or a scene ends. '
+                               '“Release all external” also sends a PiShock STOP, which cuts a running pulse.',
                    fill='x')
         self.gap()
 
