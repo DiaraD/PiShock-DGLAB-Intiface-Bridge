@@ -16,7 +16,7 @@ import asyncio
 import time
 from typing import Callable
 
-from .dglab_output import CHAR_WRITE, CHAR_NOTIFY
+from .dglab_output import CHAR_WRITE, CHAR_NOTIFY, gatt_write, write_with_response
 
 CIVET = 'DG-LAB Civet edging sensor'
 CHAR_BATTERY = '00001500-0000-1000-8000-00805f9b34fb'
@@ -66,6 +66,7 @@ class CivetSession:
         self.peak = 0.0
         self.squeezing = False
         self.battery: int | None = None
+        self.response: bool | None = None   # write with response? (decided on first write)
 
     def configure(self, options: dict):
         self.squeeze_kpa = float(options.get('squeeze_kpa', self.squeeze_kpa))
@@ -88,7 +89,9 @@ class CivetSession:
         self.commands.put_nowait(bytes(packet))
 
     async def _write(self, packet: bytes):
-        await asyncio.wait_for(self.client.write_gatt_char(CHAR_WRITE, packet, response=True), timeout=3.0)
+        if self.response is None:
+            self.response = write_with_response(self.client)
+        self.response = await gatt_write(self.client, CHAR_WRITE, packet, self.response)
 
     async def _battery(self):
         if not hasattr(self.client, 'read_gatt_char'):

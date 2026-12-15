@@ -2,7 +2,7 @@ PiShock · DG-LAB → Intiface Bridge v0.5.0
 Date: 2026-12-15
 
 Local verification (Linux, Python 3.13):
-- 175 automated tests pass with `python -m pytest -q` (v0.5.0), stable over repeated runs.
+- 178 automated tests pass with `python -m pytest -q` (v0.5.0), stable over repeated runs.
   New in v0.5.0: tests/test_hub.py (WebSocket and HTTP APIs end to end, OSC over UDP, scene player
   with Pawprint/Civet waits, gestures, follow, timeouts and signals, permissions, release on
   disconnect, Pawprint and Coyote 2.0 through the Bluetooth manager with a fake link, Civet protocol

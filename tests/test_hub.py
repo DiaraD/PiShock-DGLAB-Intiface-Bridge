@@ -666,3 +666,79 @@ def test_coyote2_through_the_connection_manager_with_swap():
     finally:
         manager.shutdown()
         manager.thread.join(timeout=3)
+
+
+# ---------------------------------------------------------------- write mode (real Pawprint V1.1, 2026-12-15)
+class RefusesAckBLE(PawBLE):
+    """Like the real Pawprint on Windows: an acknowledged write to 0x150A is refused."""
+    def __init__(self):
+        super().__init__()
+        self.modes = []
+
+    async def write_gatt_char(self, char, data, response=True):
+        self.modes.append(response)
+        if response:
+            class BleakGATTProtocolError(Exception):
+                pass
+            raise BleakGATTProtocolError(3, 'GATT Protocol Error: Write Not Permitted')
+        await super().write_gatt_char(char, data, response)
+
+
+def test_pawprint_and_civet_fall_back_to_write_without_response():
+    from pishock_bridge.dglab_civet import CivetSession, cmd_report
+
+    async def run(session, client):
+        task = asyncio.create_task(session.run())
+        await asyncio.sleep(0.05)
+        session.send(cmd_light(2))
+        await asyncio.sleep(1.2)
+        client.is_connected = False
+        await asyncio.wait_for(task, 3)
+
+    paw = RefusesAckBLE()
+    session = PawprintSession(paw, lambda k, d: None)
+    asyncio.run(run(session, paw))
+    assert paw.writes[0] == cmd_mode_raw(1) and cmd_light(2) in paw.writes   # nothing lost
+    assert paw.modes[:3] == [True, False, False] and session.response is False
+
+    civ = RefusesAckBLE()
+    civet = CivetSession(civ, lambda k, d: None)
+    asyncio.run(run(civet, civ))
+    assert civ.writes[0] == cmd_report(True) and civet.response is False
+
+
+def test_write_mode_comes_from_gatt_properties_when_known():
+    from pishock_bridge.dglab_output import write_with_response, CHAR_WRITE
+
+    class Services:
+        def __init__(self, props):
+            self.props = props
+
+        def get_characteristic(self, uuid):
+            assert uuid == CHAR_WRITE
+            return type('C', (), {'properties': self.props})()
+
+    client = type('Client', (), {})()
+    client.services = Services(['write-without-response'])
+    assert write_with_response(client) is False
+    client.services = Services(['write'])
+    assert write_with_response(client) is True
+    assert write_with_response(object()) is True
+
+
+def test_output_driver_switches_to_write_without_response_when_refused():
+    from pishock_bridge.dglab_output import DGOutputDriver, OPOSSUM
+
+    class Limited(RefusesAckBLE):
+        async def write_gatt_char(self, char, data, response=True):
+            await super().write_gatt_char(char, data, response)
+            if len(self.writes) >= 4:
+                self.is_connected = False
+
+    client = Limited()
+    messages = []
+    driver = DGOutputDriver(client, OPOSSUM, messages.append)
+    driver.update('A', 10)
+    asyncio.run(asyncio.wait_for(driver.run(), 5))
+    assert client.writes and client.modes.count(True) == 1     # refused once, never asked again
+    assert any('without response' in m for m in messages)

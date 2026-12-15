@@ -37,12 +37,13 @@
 - After a lost Bluetooth link only Intiface input is cleared (its session re-sends); levels held by a connected API client, OSC or a playing scene resume. *Reconnect*, *Forget*, pairing and closing the app still clear everything.
 - A scene reports "stopped" only after its levels have been released (before, a status check right at the end could still see its output on).
 - Pawprint gestures: a second press that comes after the double-press window still reports the first press as a single.
+- **Found on real hardware:** a Pawprint V1.1 on Windows refuses acknowledged writes ("Write Not Permitted"). Pawprint, Civet and the controller output driver now pick the write mode from the device's GATT properties, and switch to write-without-response if a write is refused.
 
 ### Interface
 - New **Control** page (permissions, API, HTTP, OSC, network) and **Scenes** page with editor; the Activity log has an *API · OSC · Scenes* filter.
 
 ### Tests
-- 175 automated tests (was 152): the WebSocket and HTTP APIs end to end, OSC in and out over UDP, scenes with Pawprint/Civet waits, gestures, follow, timeouts and signals, the Pawprint, Civet and Coyote 2.0 protocols (Coyote 2.0 and Pawprint also through the Bluetooth manager), external-only channels, the mixer, and GUI tests for the new pages, the scene editor and the sensor tiles.
+- 178 automated tests (was 152): the WebSocket and HTTP APIs end to end, OSC in and out over UDP, scenes with Pawprint/Civet waits, gestures, follow, timeouts and signals, the Pawprint, Civet and Coyote 2.0 protocols (Coyote 2.0 and Pawprint also through the Bluetooth manager), external-only channels, the mixer, and GUI tests for the new pages, the scene editor and the sensor tiles.
 
 ## 0.4.0 — 2026-11-25
 

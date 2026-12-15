@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from .dglab_output import CHAR_WRITE, CHAR_NOTIFY
+from .dglab_output import CHAR_WRITE, CHAR_NOTIFY, gatt_write, write_with_response
 
 PAWPRINT = 'DG-LAB Pawprint button sensor'
 COLORS = {'off': 0, 'yellow': 1, 'red': 2, 'purple': 3, 'blue': 4, 'cyan': 5, 'green': 6, 'white': 7}
@@ -121,6 +121,7 @@ class PawprintSession:
         self.last: RawReading | None = None
         self.moving = False
         self.battery: int | None = None
+        self.response: bool | None = None   # write with response? (V1.1 accepts only without)
         self._press_at = 0.0
         self._release_at = 0.0
         self._long_sent = False
@@ -186,7 +187,9 @@ class PawprintSession:
         self.commands.put_nowait(bytes(packet))
 
     async def _write(self, packet: bytes):
-        await asyncio.wait_for(self.client.write_gatt_char(CHAR_WRITE, packet, response=True), timeout=3.0)
+        if self.response is None:
+            self.response = write_with_response(self.client)
+        self.response = await gatt_write(self.client, CHAR_WRITE, packet, self.response)
 
     async def run(self):
         # The 50 command must come first, then notifications.

@@ -112,6 +112,42 @@ def coyote3_b0_channel_profiles(a: int, b: int, *, profile_a: ChannelProfile,
             bytes(freq_b) + bytes(amplitude_b))
 
 
+def write_not_permitted(exc: BaseException) -> bool:
+    """The device refused an acknowledged write (ATT error 3 "Write Not Permitted";
+    PROTOCOL_ERROR from the Windows paired-device path)."""
+    args = getattr(exc, 'args', ())
+    text = str(exc).lower()
+    return ('not permitted' in text or 'protocol_error' in text
+            or (type(exc).__name__ == 'BleakGATTProtocolError' and bool(args) and args[0] == 3))
+
+
+def write_with_response(client, char: str = CHAR_WRITE) -> bool:
+    """Which write a characteristic accepts, from its GATT properties: False when it
+    offers Write Without Response, True otherwise (also when unknown)."""
+    services = getattr(client, 'services', None)
+    try:
+        characteristic = services.get_characteristic(char) if hasattr(services, 'get_characteristic') else None
+    except Exception:
+        characteristic = None
+    return 'write-without-response' not in set(getattr(characteristic, 'properties', ()) or ())
+
+
+async def gatt_write(client, char: str, packet: bytes, response: bool, timeout: float = 3.0) -> bool:
+    """Write; if an acknowledged write is refused, send it without response instead.
+
+    Returns the mode that worked, so callers can keep using it. Seen on a real
+    Pawprint V1.1 (Windows): 0x150A refuses Write With Response.
+    """
+    try:
+        await asyncio.wait_for(client.write_gatt_char(char, bytes(packet), response=response), timeout=timeout)
+        return response
+    except Exception as exc:
+        if not (response and write_not_permitted(exc)):
+            raise
+    await asyncio.wait_for(client.write_gatt_char(char, bytes(packet), response=False), timeout=timeout)
+    return False
+
+
 def decode_v3_frequency(code: int) -> int:
     """V3 wire frequency code (10..240) back to the period value 10..1000."""
     code = max(10, min(240, int(code)))
@@ -254,9 +290,11 @@ class DGOutputDriver:
         return (100, 100, 100, 100)
 
     async def _write(self, packet: bytes, char: str = CHAR_WRITE, response: bool | None = None):
-        await asyncio.wait_for(
-            self.client.write_gatt_char(char, packet, response=self._response if response is None else response),
-            timeout=WRITE_TIMEOUT)
+        used = await gatt_write(self.client, char, packet, self._response if response is None else response,
+                                WRITE_TIMEOUT)
+        if response is None and used != self._response:
+            self._response = used
+            self.emit(f'{self.kind}: device refused acknowledged writes; using write without response')
 
     def _profiles(self) -> tuple[ChannelProfile, ChannelProfile]:
         default = ChannelProfile(amplitude=self.options.coyote_waveform,

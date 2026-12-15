@@ -6,7 +6,7 @@ Everything below has passed the automated tests with stand-in devices. None of i
 
 ## 0. Build
 
-- [ ] Run `build_windows.bat`. All 175 tests should pass with the real libraries; the EXE appears in `dist\`.
+- [ ] Run `build_windows.bat`. All 178 tests should pass with the real libraries; the EXE appears in `dist\`.
 - [ ] Start the EXE. All pages open (Dashboard, PiShock, DG-LAB devices, Waveforms, Intiface, Control, Scenes, Activity log, Settings) in both themes without errors.
 
 ## 1. Nothing old broke

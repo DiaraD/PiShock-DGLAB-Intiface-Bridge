@@ -133,7 +133,7 @@ The official waveforms reproduce DG-LAB's frames exactly: the same frequency and
 
 ## Verification status
 
-- **Automated tests: 175 passed.** They cover the WebSocket and HTTP APIs end to end (token, permissions, levels, pulses, vibration freshness, release on disconnect), OSC in and out, scenes (Pawprint and Civet waits, gestures, follow, timeouts, signals, loops, permission checks), the Pawprint, Civet and Coyote 2.0 protocols (the latter through the Bluetooth manager with a fake link), all 24 official Coyote waveforms byte-for-byte, the zero rules, "Shows as" re-registration, and 9 GUI tests driving the real window (including the scene editor).
+- **Automated tests: 178 passed.** They cover the WebSocket and HTTP APIs end to end (token, permissions, levels, pulses, vibration freshness, release on disconnect), OSC in and out, scenes (Pawprint and Civet waits, gestures, follow, timeouts, signals, loops, permission checks), the Pawprint, Civet and Coyote 2.0 protocols (the latter through the Bluetooth manager with a fake link), all 24 official Coyote waveforms byte-for-byte, the zero rules, "Shows as" re-registration, and 9 GUI tests driving the real window (including the scene editor).
 - Developed on Linux with headless stand-ins for Tk and `websockets`. Your Windows build has since passed the 0.3.0 suite with real Tk; `build_windows.bat` re-runs everything with the real libraries.
 - Not verified on real PiShock or DG-LAB hardware (including the Pawprint, Civet and Coyote 2.0) or a real Intiface installation — see [docs/TEST_CHECKLIST.md](docs/TEST_CHECKLIST.md).
 
