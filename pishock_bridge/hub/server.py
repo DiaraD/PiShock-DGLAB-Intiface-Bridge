@@ -20,7 +20,7 @@ import time
 import websockets
 
 from .. import __version__
-from .ids import OutputId, norm_address, sensor_id
+from .ids import OutputId, norm_address, parse_sensor, sensor_id
 from .osc import OSCError, decode, encode_message
 from .scenes import SceneError, ScenePlayer, list_scene_files, load_scene_file
 
@@ -347,6 +347,21 @@ class ExternalServer:
                                     str(message.get('speed', 'slow')))
         if kind == 'sensor.zero':
             return hub.sensor_zero(message.get('sensor'))
+        if kind in ('sensor.calibrate', 'sensor.test'):
+            address = parse_sensor(message.get('sensor'))
+            action = message.get('action', 'start')
+            if action == 'start':
+                run = 'calibrate' if kind == 'sensor.calibrate' else {'prompted': 'test', 'leak': 'leak'}.get(
+                    message.get('test', 'prompted'))
+                if run is None:
+                    raise ValueError('"test" must be "prompted" or "leak"')
+                return hub.civet_start(address, run, float(message.get('minutes', 0) or 0))
+            if action in ('stop', 'cancel'):
+                return hub.civet_stop(address, cancel=action == 'cancel')
+            raise ValueError('"action" must be start, stop or cancel')
+        if kind == 'sensor.settings':
+            return hub.civet_apply(parse_sensor(message.get('sensor')), str(message.get('sensitivity', 'medium')),
+                                   bool(message.get('adaptive', True)))
         if kind == 'scene.list':
             return {'scenes': list_scene_files()}
         if kind == 'scene.play':
@@ -630,6 +645,9 @@ class ExternalServer:
                                       str(args[1]) if len(args) > 1 and args[1] else None)
             elif parts[1:3] == ['sensor', 'zero'] and len(parts) == 4:
                 self.hub.sensor_zero(sensor_id(self._osc_address(parts[3]), 'civet'))
+            elif parts[1:3] == ['sensor', 'calibrate'] and len(parts) == 4:
+                if not args or args[0] not in (False, 0, 0.0):
+                    self.hub.civet_start(self._osc_address(parts[3]), 'calibrate')
         except (ValueError, LookupError, PermissionError, ConnectionError, SceneError, TimeoutError, IndexError) as exc:
             self._osc_complaint(address, exc)
 
@@ -663,6 +681,12 @@ class ExternalServer:
                     base = '/bridge/civet/' + data['sensor'].split(':', 1)[1].replace(':', '')
                     if topic == 'civet.pressure' and data.get('kpa') is not None:
                         self._osc_send(target, base + '/pressure', float(data['kpa']))
+                        if data.get('level') is not None:
+                            self._osc_send(target, base + '/level', max(0.0, min(1.0, float(data['level']) / 100)))
+                    elif topic in ('civet.calibrate', 'civet.test', 'civet.leak'):
+                        text = data.get('prompt') or {'done': 'Done', 'failed': 'Failed'}.get(data.get('phase'), '')
+                        if text:
+                            self._osc_send(target, base + '/prompt', str(text))
                     elif topic in ('civet.squeeze', 'civet.relax'):
                         self._osc_send(target, base + '/squeeze', topic == 'civet.squeeze')
                     elif topic == 'civet.status' and data.get('battery') is not None:

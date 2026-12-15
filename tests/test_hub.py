@@ -575,13 +575,14 @@ def test_civet_protocol_and_session():
     assert parse_pressure(frame('1603')) == 7.9 and parse_pressure(frame('a806')) == 17.04   # protocol examples
     assert parse_pressure(frame('ffff')) == -0.01 and parse_pressure(b'\x51\x00') is None
     events = []
-    session = CivetSession(None, lambda k, d: events.append((k, d)), squeeze_kpa=10)
-    for raw in ('e803', '1004', 'ee02', '2003'):     # 10.00, 10.40, 7.50 (still > 8), 8.00 → 8.00 is not < 8
+    clock = iter(range(100))
+    session = CivetSession(None, lambda k, d: events.append((k, d)), clock=lambda: next(clock) / 10)
+    for raw in ('e803', '1004', 'ee02', '2003', '0a03'):
         session.on_notify(None, frame(raw))
-    session.on_notify(None, frame('0a03'))             # 7.78 < 8: relax
-    kinds = [k for k, _ in events if k != 'pressure']
-    assert kinds == ['squeeze', 'relax']
-    assert [d['kpa'] for k, d in events if k == 'pressure'] == [10.0, 10.4, 7.5, 8.0, 7.78]
+    session.on_notify(None, b'\x51\x00')               # not a pressure report: ignored
+    # The session only reports time-stamped pressure; detection runs in the hub (civet_detect).
+    assert [k for k, _ in events] == ['pressure'] * 5
+    assert [(d['kpa'], d['t']) for _k, d in events] == [(10.0, 0.0), (10.4, 0.1), (7.5, 0.2), (8.0, 0.3), (7.78, 0.4)]
 
 
 def test_pawprint_gestures_reach_scenes_and_osc_ids(hub):
@@ -742,3 +743,139 @@ def test_output_driver_switches_to_write_without_response_when_refused():
     asyncio.run(asyncio.wait_for(driver.run(), 5))
     assert client.writes and client.modes.count(True) == 1     # refused once, never asked again
     assert any('without response' in m for m in messages)
+
+
+# ---------------------------------------------------------------- Civet: calibration, prolonged test, leak test
+def _add_civet(hub):
+    hub.ble_manager.devices[CIVET_ADDR] = RememberedDevice(CIVET_ADDR, 'DG-LAB Civet edging sensor', 'Civet')
+    hub.ble_manager.managers[CIVET_ADDR] = FakeDevice()
+    hub.dg_events.put(('device-status', (CIVET_ADDR, 'Connected')))
+    hub.pump()
+
+
+def _feed(hub, samples):
+    for t, kpa in samples:
+        hub.dg_events.put(('civet', (CIVET_ADDR, 'pressure', {'kpa': kpa, 't': t})))
+        if hub.dg_events.qsize() >= 300:
+            hub.pump()
+    hub.pump()
+
+
+def _calibration_samples(run, rest=12.0, clench=8.0, seed=5):
+    import random as _r
+    rng = _r.Random(seed)
+    out, t = [], run.start
+    while t <= run.start + run.total_s + 0.5:
+        phase = run.prompt(t)['phase']
+        out.append((t, rest + rng.gauss(0, 0.05) + (clench if phase.startswith('clench') else 0)))
+        t += 0.1
+    return out
+
+
+def test_civet_calibration_makes_detection_relative(hub):
+    from pishock_bridge.models import load_settings
+    _add_civet(hub)
+    with pytest.raises(ValueError, match='Calibrate'):
+        hub.civet_start(CIVET_ADDR, 'test', 10)
+    events = hub.bus.subscribe()
+    hub.civet_start(CIVET_ADDR, 'calibrate')
+    with pytest.raises(ValueError, match='already running'):
+        hub.civet_start(CIVET_ADDR, 'leak', 10)
+    run = hub.civet_runs[CIVET_ADDR][1]
+    _feed(hub, _calibration_samples(run))
+    seen = []
+    while not events.empty():
+        topic, data = events.get_nowait()
+        if topic == 'civet.calibrate':
+            seen.append(data['phase'])
+    assert seen[0] == 'rest' and seen[-1] == 'done' and seen.count('rest') == 1
+    saved = load_settings(hub.settings_path).civet[CIVET_ADDR]['calibration']
+    assert abs(saved['amplitude'] - 8.0) < 0.3 and CIVET_ADDR not in hub.civet_runs
+    # Now a 4.5 kPa rise (56 % of the calibrated 8 kPa clench) counts as a squeeze; the fixed
+    # 'Squeeze at' threshold no longer applies.
+    t0 = run.start + run.total_s + 1
+    events = hub.bus.subscribe()
+    _feed(hub, [(t0 + i / 10, 12.0 + (4.5 if 20 <= i < 30 else 0)) for i in range(60)])
+    topics = [t for t, _ in iter(lambda: events.get_nowait() if not events.empty() else (None, None), (None, None))]
+    assert 'civet.squeeze' in topics and 'civet.relax' in topics
+    [sensor] = [s for s in hub.describe_sensors() if s['id'] == f'civet:{CIVET_ADDR}']
+    assert sensor['calibrated'] and sensor['strength'] is not None and sensor['level'] is not None
+    assert hub.sensor_value(f'civet:{CIVET_ADDR}', 'level') is not None
+
+
+def test_civet_prolonged_test_records_and_recommends(hub, tmp_path):
+    from pishock_bridge.civet_detect import load_recording
+    _add_civet(hub)
+    hub.settings.civet[CIVET_ADDR] = {'calibration': {'rest': 12.0, 'amplitude': 8.0, 'noise': 0.05}}
+    hub.save()
+    hub.civet_start(CIVET_ADDR, 'test', 5)
+    run = hub.civet_runs[CIVET_ADDR][1]
+    windows = [(p.t + 0.4, p.t + p.seconds) for p in run.prompts]
+    samples = [(run.start + i / 10, 12.0 - i * 0.0005 + (8.0 if any(a <= run.start + i / 10 <= b for a, b in windows)
+                                                         else 0.0)) for i in range(5 * 600 + 5)]
+    events = hub.bus.subscribe()
+    _feed(hub, samples)
+    done = [d for t, d in iter(lambda: events.get_nowait() if not events.empty() else (None, None), (None, None))
+            if t == 'civet.test' and d.get('phase') == 'done']
+    assert done, 'prolonged test did not finish'
+    result = done[0]
+    assert len(result['rows']) == 6 and result['recommended']['recall'] == 1.0
+    loaded, prompts, calibration = load_recording(result['recording'])
+    assert len(prompts) == len(run.prompts) and calibration.amplitude == 8.0 and len(loaded) > 2900
+    hub.civet_apply(CIVET_ADDR, result['recommended']['sensitivity'], result['recommended']['adaptive'])
+    assert hub.settings.civet[CIVET_ADDR]['sensitivity'] == result['recommended']['sensitivity']
+
+
+def test_civet_leak_test_and_stop_early(hub):
+    _add_civet(hub)
+    hub.civet_start(CIVET_ADDR, 'leak', 60)
+    run = hub.civet_runs[CIVET_ADDR][1]
+    _feed(hub, [(run.start + i / 10, 10.0 - i / 10 * 0.002) for i in range(3 * 600)])   # -0.12 kPa/min
+    hub.civet_stop(CIVET_ADDR)
+    leak = hub.settings.civet[CIVET_ADDR]['leak']
+    assert -0.13 < leak['rate_per_min'] < -0.11 and hub.civet_results[CIVET_ADDR]['recording'].endswith('.csv')
+    [sensor] = [s for s in hub.describe_sensors() if s['id'] == f'civet:{CIVET_ADDR}']
+    assert sensor['idle_leak_per_min'] == leak['rate_per_min']
+
+
+def test_civet_run_fails_when_readings_stop_and_api_controls(hub):
+    _add_civet(hub)
+    server = hub.ensure_server(force=True)
+
+    def api(kind, **message):
+        return server.call(server.handle('api:9', kind, {'sensor': f'civet:{CIVET_ADDR}', **message})).result(3)
+
+    assert api('sensor.calibrate')['run'] == 'calibrate'
+    with pytest.raises(ValueError):
+        api('sensor.test', test='prompted', minutes=10)          # already running
+    run = hub.civet_runs[CIVET_ADDR][1]
+    run.last_sample -= 5                                         # no readings for 5 s
+    hub.tick()
+    assert CIVET_ADDR not in hub.civet_runs                      # failed and cleared
+    api('sensor.test', test='leak', minutes=30)
+    assert api('sensor.test', action='cancel')['run'] == 'leak' and CIVET_ADDR not in hub.civet_runs
+    assert api('sensor.settings', sensitivity='high', adaptive=False) == {'sensitivity': 'high', 'adaptive': False}
+
+
+@pytest.mark.asyncio
+async def test_scene_calibrates_then_waits_for_a_level(hub):
+    _add_civet(hub)
+    allow(hub, DG_A)
+    server = hub.ensure_server(force=True)
+    scene = {'name': 'Cal', 'steps': [
+        {'do': 'calibrate', 'sensor': f'civet:{CIVET_ADDR}', 'else': 'failed'},
+        {'do': 'wait_for', 'event': 'level', 'above': 60, 'timeout': 20, 'else': 'failed'},
+        {'do': 'emit', 'name': 'clenched'}, {'do': 'stop'},
+        {'label': 'failed'}, {'do': 'emit', 'name': 'failed'}]}
+    events = hub.bus.subscribe()
+    server.call(server.player.play(scene)).result(3)
+    assert wait_until(lambda: CIVET_ADDR in hub.civet_runs)
+    run = hub.civet_runs[CIVET_ADDR][1]
+    _feed(hub, _calibration_samples(run))
+    await asyncio.sleep(0.3)
+    t0 = run.start + run.total_s + 1
+    _feed(hub, [(t0 + i / 10, 12.0 + (6.0 if i >= 10 else 0)) for i in range(30)])     # 75 % of the clench
+    assert wait_until(lambda: not server.player.playing, 5)
+    names = [d['name'] for t, d in iter(lambda: events.get_nowait() if not events.empty() else (None, None),
+                                        (None, None)) if t == 'scene.event']
+    assert names == ['clenched']

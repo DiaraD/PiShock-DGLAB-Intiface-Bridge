@@ -310,6 +310,12 @@ class MainWindow:
     def on(self, topic: str, callback):
         self.listeners.setdefault(topic, []).append(callback)
 
+    def off(self, topic: str, callback):
+        try:
+            self.listeners.get(topic, []).remove(callback)
+        except ValueError:
+            pass
+
     def emit(self, topic: str, *args):
         for callback in list(self.listeners.get(topic, ())):
             try:
@@ -716,6 +722,25 @@ class MainWindow:
         except (ValueError, LookupError, ConnectionError) as exc:
             self.log(f'Pawprint light: {exc}', source='dglab', level='warn')
 
+    def civet_start(self, address: str, kind: str, minutes: float = 0) -> bool:
+        try:
+            self.hub.civet_start(address, kind, minutes)
+        except (ValueError, LookupError, ConnectionError) as exc:
+            self.set_error(str(exc))
+            return False
+        self.clear_error()
+        return True
+
+    def civet_stop(self, address: str, cancel: bool = False):
+        try:
+            self.hub.civet_stop(address, cancel=cancel)
+        except LookupError:
+            pass
+
+    def civet_apply(self, address: str, sensitivity: str, adaptive: bool):
+        self.hub.civet_apply(address, sensitivity, adaptive)
+        self.emit('dg-devices')
+
     def sensor_zero(self, address: str):
         from ..hub.ids import sensor_id
         try:
@@ -936,6 +961,7 @@ class MainWindow:
             self.root.after(120, self._poll_events)
 
     def _drain(self):
+        self.hub.tick()
         for _ in range(2000):   # hub bus: logs and state from the API, OSC and scenes
             try:
                 topic, data = self.bus_events.get_nowait()
@@ -946,6 +972,8 @@ class MainWindow:
             elif topic == 'hub.server':
                 self.server_status = data
                 self.emit('server')
+            elif topic in ('civet.calibrate', 'civet.test', 'civet.leak'):
+                self.emit('civet-run', topic, data)
             elif topic.startswith('scene.'):
                 if topic == 'scene.error':
                     self.log(f'Scene "{data["name"]}" step {data["step"]}: {data["error"]}', source='scene',

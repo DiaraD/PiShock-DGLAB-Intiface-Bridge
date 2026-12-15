@@ -351,15 +351,87 @@ def test_scene_editor_http_card_civet_and_coyote2_tiles(tmp_path, monkeypatch):
         app.ble_connection_events.put(('device-status', (civet.address, 'Connected')))
         pump(root, 200)
         app._drain()                      # the next batch has only pressure readings
-        for kpa in (2.0, 6.5, 12.25):
-            app.ble_connection_events.put(('civet', (civet.address, 'pressure', {'kpa': kpa, 'squeezing': kpa > 10})))
+        # Not calibrated yet: the fixed 'Squeeze at' threshold (10 kPa) applies, held for at least 0.2 s.
+        for i, kpa in enumerate((2.0, 6.5, 12.25, 12.25, 12.25)):
+            app.ble_connection_events.put(('civet', (civet.address, 'pressure', {'kpa': kpa, 't': 1000 + i / 10})))
         pump(root, 200)
         app._drain()
-        tile = dash.sensor_tiles[civet.address]
-        assert tile['value'].cget('text') == '12.2 kPa' or tile['value'].cget('text') == '12.3 kPa'
-        assert tile['state'].cget('text') == 'Squeeze'
+        tile = dash.sensor_tiles[civet.address]['tile']
+        assert tile.value.cget('text') in ('12.2 kPa', '12.3 kPa')
+        assert tile.state.cget('text') == 'Squeeze' and 'Not calibrated' in tile.status.cget('text')
         app.set_sensor_option('civet', civet.address, 'squeeze_kpa', 15.0)
         assert load_settings().civet == {civet.address: {'squeeze_kpa': 15.0}}
+
+        # Guided calibration through the dialog
+        from pishock_bridge.ui.civet import CivetRunDialog
+        dialog = CivetRunDialog.open(app, civet.address, 'calibrate')
+        dialog.start()
+        run = app.hub.civet_runs[civet.address][1]
+        t = run.start
+        while t <= run.start + run.total_s + 0.5:
+            clench = run.prompt(t)['phase'].startswith('clench')
+            app.ble_connection_events.put(('civet', (civet.address, 'pressure',
+                                                     {'kpa': 6.0 + (5.0 if clench else 0) + (0.05 if int(t * 10) % 2 else 0),
+                                                      't': t})))
+            t += 0.1
+        for _ in range(3):
+            pump(root, 50)
+            app._drain()
+        assert dialog.prompt.cget('text') == 'Calibrated' and not dialog.running
+        assert abs(load_settings().civet[civet.address]['calibration']['amplitude'] - 5.0) < 0.3
+        dialog.close()
+        assert not dialog.alive
+        app._drain()
+        assert tile.status.cget('text').startswith('Calibrated')
+
+        # Idle leak test: start, record 3 minutes, stop early and keep the result
+        leak = CivetRunDialog.open(app, civet.address, 'leak')
+        leak.minutes.set('60')
+        leak.start()
+        run = app.hub.civet_runs[civet.address][1]
+        for i in range(1850):
+            app.ble_connection_events.put(('civet', (civet.address, 'pressure',
+                                                     {'kpa': 10.0 - i * 0.0002, 't': run.start + i / 10})))
+            if i % 300 == 0:
+                app._drain()
+        app._drain()
+        monkeypatch.setattr('pishock_bridge.ui.civet.messagebox.askyesnocancel', lambda *a, **k: True)
+        leak.close()                      # 'Stop early' → keep the results
+        app._drain()
+        assert leak.prompt.cget('text') == 'Leak measured' and leak.alive
+        assert load_settings().civet[civet.address]['leak']['rate_per_min'] < 0
+        leak.close()
+
+        # Prolonged test result: comparison table and 'Use recommended'
+        from pishock_bridge.civet_detect import VARIANTS
+        rows = [{'sensitivity': n, 'adaptive': a, 'prompts': 20, 'detected': 20 if a else 12, 'recall': 1.0 if a else 0.6,
+                 'extra': 0, 'extra_per_hour': 0.0, 'latency_s': 1.1, 'shifts': 0, 'end_strength': 70,
+                 'baseline_change': -1.0} for n, a in VARIANTS]
+        test = CivetRunDialog.open(app, civet.address, 'test')
+        test.running = True
+        bells = []
+        monkeypatch.setattr(app.root, 'bell', lambda: bells.append(1))
+        test.on_event('civet.test', {'sensor': f'civet:{civet.address}', 'phase': 'clench', 'prompt': 'Clench now and hold',
+                                     'prompt_number': 3, 'prompts': 20, 'seconds_left': 2.5, 'progress': 0.2})
+        assert test.prompt.cget('text') == 'Clench now and hold' and bells
+        test.on_event('civet.test', {'sensor': f'civet:{civet.address}', 'phase': 'done', 'rows': rows,
+                                     'recommended': rows[0], 'minutes': 30})
+
+        def widgets(w):
+            yield w
+            for child in w.winfo_children():
+                yield from widgets(child)
+
+        def text_of(w):
+            try:
+                return str(w.cget('text'))
+            except tk.TclError:   # frames have no text
+                return ''
+        texts = [text_of(w) for w in widgets(test.result)]
+        assert 'Use recommended: low, adapt on' in texts and test.prompt.cget('text') == 'Test finished'
+        next(w for w in widgets(test.result) if text_of(w).startswith('Use recommended')).invoke()
+        assert load_settings().civet[civet.address]['sensitivity'] == 'low'
+        test.close()
 
         # HTTP card: turning it on creates a token and listens
         with socket.socket() as probe:

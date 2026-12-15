@@ -25,6 +25,8 @@ from ..dglab_connection import DGMultiConnectionManager, RememberedDevice
 from ..dglab_output import OutputOptions, COYOTES, OUTPUT_KINDS
 from ..dglab_pawprint import PAWPRINT, cmd_light, COLORS
 from ..dglab_civet import CIVET, cmd_zero
+from ..civet_detect import (Calibration, CalibrationRun, Detector, DetectorSettings, LeakRun, PromptedTest,
+                            SENSITIVITY, save_recording)
 from ..dglab_patterns import ChannelProfile, replace_pattern
 from ..dglab_virtual import VIRTUAL_MODELS
 from ..models import MODES, MAX_DURATION_MS, Settings, config_directory, save_settings
@@ -87,6 +89,10 @@ class Hub:
         # Temporary waveform choices from API/scenes: (address, channel) -> (source, profile)
         self.pattern_overrides: dict[tuple[str, str], tuple[str, ChannelProfile]] = {}
         self.server = None   # ExternalServer, created by start()
+        # Civet: clench detection per sensor, and a running calibration / test per sensor
+        self.civet_detectors: dict[str, Detector] = {}
+        self.civet_runs: dict[str, tuple[str, object]] = {}      # address -> (kind, run)
+        self.civet_results: dict[str, dict] = {}                 # address -> last test outcome
         self.save_error: str | None = None
 
     # ------------------------------------------------------------------ lifecycle
@@ -285,6 +291,7 @@ class Hub:
                 self.shocker_sessions.clear()
                 self.set_pishock('Not connected', 'off')
                 self.bus.publish('pishock.stopped', {'reason': 'ended'})
+        self.tick()
 
     def _dg_event(self, kind, data, bookkeeping: bool = True):
         if kind == 'remembered' and bookkeeping:
@@ -334,12 +341,16 @@ class Hub:
                 info['reading'] = payload
                 info['reading_time'] = time.monotonic()
             elif sub == 'pressure':
-                info['kpa'] = payload.get('kpa')
-                info['squeezing'] = bool(payload.get('squeezing'))
-                info['reading_time'] = time.monotonic()
-                info.setdefault('history', deque(maxlen=150)).append(payload.get('kpa') or 0.0)
+                self._civet_pressure(address, info, payload)
+                return
             elif sub in ('squeeze', 'relax'):
                 info['squeezing'] = sub == 'squeeze'
+            elif sub == 'stopped':
+                detector = self.civet_detectors.get(address)
+                if detector is not None and detector.squeezing:
+                    detector.squeezing = info['squeezing'] = False
+                    self.bus.publish('civet.relax', {'sensor': sensor_id(address, kind), 'reason': 'disconnected'})
+                return
             self.bus.publish(f'{kind}.{sub}', {'sensor': sensor_id(address, kind), **payload})
             return
         self.bus.publish(f'dglab.{kind}', data)
@@ -412,19 +423,28 @@ class Hub:
                 entry.update(id=sensor_id(address), pressed=info.get('pressed', False),
                              moving=info.get('moving', False), reading=info.get('reading'))
             else:
+                run = self.civet_runs.get(address)
                 entry.update(id=sensor_id(address, 'civet'), kpa=info.get('kpa'),
-                             squeezing=info.get('squeezing', False))
+                             squeezing=info.get('squeezing', False), level=info.get('level'),
+                             calibrated=bool(self._civet_options(address).get('calibration')),
+                             strength=info.get('strength'), drift_per_min=info.get('drift_per_min'),
+                             recalibrate=info.get('recalibrate'), running=run[0] if run else None,
+                             idle_leak_per_min=(self._civet_options(address).get('leak') or {}).get('rate_per_min'))
             items.append(entry)
         return items
 
     def sensor_value(self, sensor_text: str, what: str | None = None) -> float | None:
-        """Current number from a sensor (Civet kPa; Pawprint acceleration 0..255), None if stale."""
+        """Current number from a sensor, None if stale.
+
+        Civet: kPa, or ``what='level'`` for the clench level in % of the calibrated
+        clench (follows drift; needs a calibration). Pawprint: acceleration 0..255.
+        """
         family, _, _ = str(sensor_text).partition(':')
         info = self.sensors.get(parse_sensor(sensor_text), {})
         if not info.get('connected') or time.monotonic() - info.get('reading_time', 0) > 1.5:
             return None
         if family == 'civet':
-            return info.get('kpa')
+            return info.get('level') if what == 'level' else info.get('kpa')
         reading = info.get('reading') or {}
         return reading.get(what or 'acceleration')
 
@@ -540,7 +560,152 @@ class Hub:
             raise LookupError(f'No such Civet: {sensor_text}')
         if not self.ble_manager.sensor_command(address, cmd_zero()):
             raise ConnectionError('Civet is not connected')
+        detector = self.civet_detectors.get(address)
+        if detector is not None:
+            detector.reset_reference()
         return {'sensor': sensor_id(address, 'civet')}
+
+    # ------------------------------------------------------------------ Civet detection, calibration, tests
+    def _civet_options(self, address: str) -> dict:
+        return self.settings.civet.get(address, {})
+
+    def civet_detector(self, address: str) -> Detector:
+        """The detector for one Civet, rebuilt when its calibration changes."""
+        options = self._civet_options(address)
+        calibration = None
+        if options.get('calibration'):
+            try:
+                calibration = Calibration.from_dict(options['calibration'])
+            except (ValueError, KeyError, TypeError):
+                calibration = None
+        settings = DetectorSettings.for_options(options)
+        detector = self.civet_detectors.get(address)
+        if detector is None or detector.calibration != calibration:
+            detector = self.civet_detectors[address] = Detector(calibration, settings)
+        elif detector.settings != settings:
+            detector.configure(settings)
+        return detector
+
+    def _civet_pressure(self, address: str, info: dict, payload: dict):
+        kpa = payload.get('kpa')
+        if kpa is None:
+            return
+        t = payload.get('t') or time.monotonic()
+        sid = sensor_id(address, 'civet')
+        detector = self.civet_detector(address)
+        for kind, data in detector.feed(t, kpa):
+            if kind == 'status':
+                if data.get('recalibrate'):
+                    info['recalibrate'] = data.get('reason')
+                    self.log(f'Civet: {data["reason"]}; consider calibrating again', source='dglab', level='warn')
+            self.bus.publish(f'civet.{kind}', {'sensor': sid, **data})
+        snap = detector.snapshot()
+        info.update(kpa=kpa, squeezing=snap['squeezing'], level=snap['level'], baseline=snap['baseline'],
+                    strength=snap['strength'], drift_per_min=snap['drift_per_min'],
+                    calibrated=snap['calibrated'], thresholds=snap['thresholds'], reading_time=time.monotonic())
+        info.setdefault('history', deque(maxlen=150)).append(kpa)
+        info.setdefault('baseline_history', deque(maxlen=150)).append(snap['baseline'])
+        self.bus.publish('civet.pressure', {'sensor': sid, 'kpa': kpa, 'level': snap['level'],
+                                            'baseline': snap['baseline'], 'squeezing': snap['squeezing']})
+        run = self.civet_runs.get(address)
+        if run is not None:
+            self._civet_run_events(address, run[0], run[1].feed(t, kpa))
+
+    def civet_start(self, address: str, kind: str, minutes: float = 0) -> dict:
+        """Start 'calibrate', 'test' (prompted, needs a calibration) or 'leak' on one Civet."""
+        address = norm_address(address)
+        device = self.ble_manager.devices.get(address)
+        if device is None or device.kind != CIVET:
+            raise LookupError(f'No such Civet: {address}')
+        if self.dg_status.get(address) != 'Connected':
+            raise ConnectionError('The Civet is not connected')
+        if address in self.civet_runs:
+            raise ValueError(f'A {self.civet_runs[address][0]} is already running on this Civet')
+        now = time.monotonic()
+        if kind == 'calibrate':
+            run = CalibrationRun(start=now)
+        elif kind == 'test':
+            detector = self.civet_detector(address)
+            if not detector.calibrated:
+                raise ValueError('Calibrate the Civet first')
+            if not 5 <= minutes <= 180:
+                raise ValueError('A prolonged test runs 5–180 minutes')
+            run = PromptedTest(start=now, minutes=float(minutes), calibration=detector.calibration)
+        elif kind == 'leak':
+            if not 2 <= minutes <= 24 * 60:
+                raise ValueError('A leak test runs 2 minutes to 24 hours')
+            run = LeakRun(start=now, minutes=float(minutes))
+        else:
+            raise ValueError(f'Unknown Civet run: {kind!r}')
+        self.civet_runs[address] = (kind, run)
+        self.log(f'Civet {kind} started', source='dglab')
+        first = run.begin(now)
+        self.bus.publish(f'civet.{kind}', {'sensor': sensor_id(address, 'civet'), **first})
+        return {'sensor': sensor_id(address, 'civet'), 'run': kind}
+
+    def civet_stop(self, address: str, cancel: bool = False) -> dict:
+        """Stop a running Civet run: cancel it, or (tests) finish early with what was recorded."""
+        address = norm_address(address)
+        run = self.civet_runs.get(address)
+        if run is None:
+            raise LookupError('Nothing is running on this Civet')
+        kind, obj = run
+        if cancel or kind == 'calibrate':
+            obj.cancel()
+            self._civet_run_events(address, kind, [obj.outcome()])
+        else:
+            self._civet_run_events(address, kind, obj.stop_early(time.monotonic()))
+        return {'sensor': sensor_id(address, 'civet'), 'run': kind}
+
+    def _civet_run_events(self, address: str, kind: str, items: list[dict]):
+        sid = sensor_id(address, 'civet')
+        for item in items:
+            if item.get('phase') in ('done', 'failed'):
+                self._civet_finished(address, kind, item)
+            self.bus.publish(f'civet.{kind}', {'sensor': sid, **item})
+
+    def _civet_finished(self, address: str, kind: str, outcome: dict):
+        _kind, run = self.civet_runs.pop(address, (kind, None))
+        options = self.settings.civet.setdefault(address, {})
+        if outcome['phase'] == 'failed':
+            self.log(f'Civet {kind} did not finish: {outcome["error"]}', source='dglab', level='warn')
+            return
+        if kind == 'calibrate':
+            options['calibration'] = outcome['calibration']
+            self.sensors.get(address, {}).pop('recalibrate', None)
+            self.log(f'Civet calibrated: clench {outcome["calibration"]["amplitude"]:.2f} kPa over rest, '
+                     f'noise {outcome["calibration"]["noise"]:.2f} kPa', source='dglab')
+        elif kind == 'leak':
+            options['leak'] = outcome['leak']
+            self.log(f'Civet idle leak: {outcome["leak"]["rate_per_min"]} kPa/min '
+                     f'({outcome["leak"]["drop_kpa"]} kPa over {outcome["leak"]["minutes"]} min)', source='dglab')
+        if run is not None and kind in ('test', 'leak'):
+            stamp = time.strftime('%Y%m%d-%H%M%S')
+            path = config_directory() / 'civet_logs' / f'{kind}-{address.replace(":", "")}-{stamp}.csv'
+            try:
+                prompts = run.prompts if kind == 'test' else []
+                save_recording(path, run.samples if kind == 'test' else run.seconds_avg, prompts,
+                               run.calibration if kind == 'test' else None, note=kind)
+                outcome['recording'] = str(path)
+            except OSError as exc:
+                self.log(f'Civet recording not saved: {exc}', source='dglab', level='warn')
+        self.civet_results[address] = {'kind': kind, **outcome}
+        self.save()
+
+    def civet_apply(self, address: str, sensitivity: str, adaptive: bool) -> dict:
+        """Use a sensitivity/adaptive choice (e.g. the prolonged test's recommendation)."""
+        if sensitivity not in SENSITIVITY:
+            raise ValueError(f'Sensitivity: {", ".join(SENSITIVITY)}')
+        options = self.settings.civet.setdefault(norm_address(address), {})
+        options['sensitivity'], options['adaptive'] = sensitivity, bool(adaptive)
+        self.save()
+        return {'sensitivity': sensitivity, 'adaptive': bool(adaptive)}
+
+    def tick(self):
+        """Time-outs for Civet runs (call regularly from the main thread)."""
+        now = time.monotonic()
+        for address, (kind, run) in list(self.civet_runs.items()):
+            self._civet_run_events(address, kind, run.tick(now))
 
     def snapshot(self) -> dict:
         return {'version': __version__, 'outputs': self.describe_outputs(), 'sensors': self.describe_sensors(),

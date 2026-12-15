@@ -8,6 +8,7 @@ from tkinter import ttk
 from ...dglab_output import OPOSSUM, COYOTE3, COYOTE2, OUTPUT_KINDS
 from ...dglab_pawprint import PAWPRINT, COLORS
 from ...dglab_civet import CIVET
+from ..civet import CivetTile
 from ...dglab_patterns import replace_pattern, pattern_label
 from ...dglab_virtual import VIRTUAL_MODELS, dg_virtual_address
 from ...intiface import model_for, virtual_address
@@ -331,77 +332,17 @@ class DashboardPage(Page):
                                       'bar': bar, 'reading': reading, 'gesture': gesture}
 
     def _civet_tile(self, parent, address):
-        app = self.app
-        tile = tk.Frame(parent, bg=C.surface2, padx=S(12), pady=S(10))
-        tile.pack(fill='x')
-        top = tk.Frame(tile, bg=C.surface2)
-        top.pack(fill='x')
-        value = tk.Label(top, text='— kPa', bg=C.surface2, fg=C.faint, font=F.title, width=10, anchor='w')
-        value.pack(side='left')
-        state = Chip(top, bg=C.surface2)
-        state.pack(side='left', padx=(S(8), 0))
-        battery = tk.Label(top, text='', bg=C.surface2, fg=C.muted, font=F.small)
-        battery.pack(side='left', padx=(S(8), 0))
-        ttk.Button(top, text='Zero', style='Small.TButton',
-                   command=lambda a=address: app.sensor_zero(a)).pack(side='right')
-        graph = tk.Canvas(tile, height=S(60), bg=C.graph_bg, highlightthickness=0)
-        graph.pack(fill='x', pady=(S(8), 0))
-        row = tk.Frame(tile, bg=C.surface2)
-        row.pack(fill='x', pady=(S(8), 0))
-        tk.Label(row, text='Squeeze at', bg=C.surface2, fg=C.faint, font=F.small).pack(side='left')
-        squeeze = tk.StringVar(value=f'{app.settings.civet.get(address, {}).get("squeeze_kpa", 10):g}')
-
-        def set_squeeze(*_args, a=address, v=squeeze):
-            try:
-                kpa = round(float(v.get().replace(',', '.')), 1)
-            except ValueError:
-                return
-            if 1 <= kpa <= 200:
-                app.set_sensor_option('civet', a, 'squeeze_kpa', kpa)
-        Stepper(row, squeeze, 1, 200, 1, onchange=set_squeeze, unit='kPa', width=5, bg=C.surface2).pack(
-            side='left', padx=(S(8), 0))
-        note = tk.Label(tile, text='Pressure, squeeze and relax go to scenes (e.g. “follow” to map pressure onto '
-                                   'an output), API clients and OSC.', bg=C.surface2, fg=C.faint, font=F.small,
-                        justify='left', anchor='w')
-        note.pack(fill='x', pady=(S(6), 0))
-        note.bind('<Configure>', lambda e: note.configure(wraplength=max(S(120), e.width - S(4))))
-        self.sensor_tiles[address] = {'kind': 'civet', 'value': value, 'state': state, 'battery': battery,
-                                      'graph': graph}
-
-    def _draw_civet(self, tile, info, live):
-        graph = tile['graph']
-        graph.delete('all')
-        w = max(graph.winfo_width(), S(200))
-        h = max(graph.winfo_height(), S(60))
-        threshold = self.app.settings.civet.get(self._address_of(tile), {}).get('squeeze_kpa', 10)
-        history = list(info.get('history', ())) if live else []
-        top = max([threshold * 1.5, 5.0, *history])
-        y = h - h * threshold / top
-        graph.create_line(0, y, w, y, fill=C.warning, dash=(3, 3))
-        if len(history) >= 2:
-            step = w / (len(history) - 1)
-            points = []
-            for i, kpa in enumerate(history):
-                points += [i * step, h - h * max(0.0, kpa) / top]
-            graph.create_line(*points, fill=C.accent, width=2)
-
-    def _address_of(self, tile):
-        return next((a for a, t in self.sensor_tiles.items() if t is tile), '')
+        self.sensor_tiles[address] = {'kind': 'civet', 'tile': CivetTile(self.app, parent, address)}
 
     def refresh_sensors(self):
         for address, tile in getattr(self, 'sensor_tiles', {}).items():
             info = self.app.sensors.get(address, {})
             live = info.get('connected') and self.app.dg_status.get(address) == 'Connected'
             battery = info.get('battery')
-            tile['battery'].configure(text=f'Battery {battery}%' if live and battery is not None else '')
             if tile['kind'] == 'civet':
-                fresh = live and info.get('kpa') is not None and time.monotonic() - info.get('reading_time', 0) <= 1.5
-                tile['value'].configure(text=f'{info["kpa"]:.1f} kPa' if fresh else '— kPa',
-                                        fg=C.text if fresh else C.faint)
-                tile['state'].set('Squeeze' if fresh and info.get('squeezing') else ('Relaxed' if fresh else 'Offline'),
-                                  'warn' if fresh and info.get('squeezing') else ('ok' if fresh else 'off'))
-                self._draw_civet(tile, info, fresh)
+                tile['tile'].refresh(info, live, battery)
                 continue
+            tile['battery'].configure(text=f'Battery {battery}%' if live and battery is not None else '')
             last = info.get('gesture')
             tile['gesture'].configure(text=f'{last[0]} press' if live and last and time.monotonic() - last[1] < 2.5
                                       else '')

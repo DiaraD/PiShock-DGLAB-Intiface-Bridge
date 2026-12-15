@@ -13,14 +13,14 @@ A **Windows 10/11 desktop app** that connects PiShock shockers (via the PiShock 
 | DG-LAB Coyote 3.0 e-stim | Bluetooth LE | Channel A + Channel B (Lovense Domi each) |
 | DG-LAB Coyote 2.0 e-stim | Bluetooth LE | Channel A + Channel B (Lovense Domi each) — new in 0.5.0, see *Coyote 2.0* below |
 | DG-LAB Pawprint button sensor (PPS) | Bluetooth LE | Not an output: button, gestures, motion and battery go to scenes, the API and OSC |
-| DG-LAB Civet edging sensor | Bluetooth LE | Not an output: pressure (kPa), squeeze/relax and battery go to scenes, the API and OSC |
+| DG-LAB Civet edging sensor | Bluetooth LE | Not an output: pressure, clench level, squeeze/relax and battery go to scenes, the API and OSC; guided calibration that follows pressure loss |
 
 The Lovense names are **compatibility labels only**. Each output has its own stable address, and on the **Intiface** page you can choose which Lovense model it shows as.
 
 **New in 0.5.0:**
 - The bridge is now a hub with Intiface as one way in: a **WebSocket API**, **HTTP** and **OSC** for other programs ([docs/API.md](docs/API.md)), with per-output *Allow external control* switches (off by default).
 - A **scene player** with ramps, pulses, waveform changes, random waits, loops, signals, Pawprint and Civet waits, and *follow* (a sensor steering an output) ([docs/SCENES.md](docs/SCENES.md)), plus a **scene editor** in the app.
-- New devices: **Coyote 2.0** output, **Pawprint** (press, single/double/long press, motion) and **Civet** (pressure).
+- New devices: **Coyote 2.0** output, **Pawprint** (press, single/double/long press, motion) and **Civet** (pressure, with guided calibration, drift-following clench detection, a prolonged test and an idle leak test).
 - New **Control** and **Scenes** pages, a *Connect at launch* option, and `--headless` mode.
 - A hands-on [test checklist](docs/TEST_CHECKLIST.md) for trying everything with real hardware.
 
@@ -68,7 +68,15 @@ How it fits together:
 - All PiShock rules still apply to every source, and the bridge still never sends an automatic STOP.
 - The API and OSC listen on this PC only unless you allow your network. The API needs a token (shown on the Control page; it is stored in `settings.json`). OSC has no password.
 - **Pawprint:** the bridge runs it in raw sensor mode (100 ms reports) and turns that into *press*, *release*, *single/double/long press*, *motion* and *battery* events. Motion sensitivity and long-press time are set on its Dashboard tile. Scenes can wait for the events; API clients and OSC receive them. Its shoulder light can be set from the Dashboard, a scene or the API.
-- **Civet:** pressure in kPa every 100 ms, with *squeeze* (at the *Squeeze at* threshold on its Dashboard tile) and *relax* events; *Zero* takes the current pressure as zero. Scenes can wait for squeezes or pressure levels, or let the pressure steer an output with *follow*.
+- **Civet:** pressure in kPa every 100 ms. The Civet only reports pressure, and it slowly loses some by itself while the resting point shifts with position, so the bridge does the clench detection:
+  - **Calibrate…** (Dashboard tile) walks you through relaxing, then clenching and releasing three times. It learns your resting level, clench strength and the sensor's noise. Without calibration a fixed *Squeeze at* kPa level is used.
+  - After calibration the **level** is measured against a resting **baseline** that follows falling pressure and slow shifts, pauses while you clench, and is measured in % of your calibrated clench. With *Adapt to weakening clenches* on, it also follows clenches that get weaker as the pressure drops, within safe limits. Short spikes are ignored, and a steady shift isn't taken for an endless clench. When the signal has faded too far, the tile says to calibrate again.
+  - **Sensitivity** (Low / Medium / High) sets where a clench starts: 65 / 50 / 35 % of your calibrated clench.
+  - **Prolonged test…** asks you to clench at random moments for 5–180 minutes, records everything, replays the recording with every sensitivity and adapt setting, and offers the best one.
+  - **Idle leak test…** records the pressure while the Civet lies inflated and untouched, and reports how fast it falls and whether that slows down.
+  - Recordings go to the `civet_logs` folder next to `settings.json`. `python -m pishock_bridge.civet_tune <file>` replays one and prints the comparison again.
+  - Events: *squeeze*, *relax*, *level*, *status*, plus calibration and test prompts, which reach scenes, API clients and OSC (e.g. to show prompts in VR). Scenes can calibrate, wait for a squeeze or a level, or let the level steer an output with *follow*.
+  - *Zero* takes the current pressure as zero.
 - **Coyote 2.0:** works like the Coyote 3.0 (Expose, waveforms including the official Coyote ones, *Strength at 100 %* in the same units as the DG-LAB app). It takes one pulse set per 100 ms, so each waveform's four 25 ms slots are averaged. DG-LAB's published documents disagree about which socket is A and which is B; if they come out reversed, turn on *Swap A/B* on its Dashboard card.
 - **Headless:** `python main.py --headless [--pishock] [--play <scene>]` runs the same hub without a window, with the app's settings. (The packaged `.exe` is a windowed program, so in headless mode it writes only to `bridge.log`; run it from Python to see the console.)
 
@@ -130,10 +138,12 @@ The official waveforms reproduce DG-LAB's frames exactly: the same frequency and
 | Coyote 2.0: channel A plays on the B socket | Turn on *Swap A/B* on its Dashboard card. |
 | Coyote 2.0: connects but nothing is felt | Raise *Strength at 100 %*; check the log for write errors. Please report it — the 2.0 driver follows the published protocol but hasn't been tried on hardware. |
 | Civet reads a constant offset | Click *Zero* on its Dashboard tile with no pressure applied. |
+| Civet triggers too easily / misses clenches | Calibrate again; then run a *Prolonged test…* and use its recommendation. |
+| Civet: "Calibrate again" warning | The pressure fell a lot or clenches read much weaker than at calibration. Re-inflate or re-seat it if needed, then calibrate again. |
 
 ## Verification status
 
-- **Automated tests: 178 passed.** They cover the WebSocket and HTTP APIs end to end (token, permissions, levels, pulses, vibration freshness, release on disconnect), OSC in and out, scenes (Pawprint and Civet waits, gestures, follow, timeouts, signals, loops, permission checks), the Pawprint, Civet and Coyote 2.0 protocols (the latter through the Bluetooth manager with a fake link), all 24 official Coyote waveforms byte-for-byte, the zero rules, "Shows as" re-registration, and 9 GUI tests driving the real window (including the scene editor).
+- **Automated tests: 199 passed.** They cover the WebSocket and HTTP APIs end to end (token, permissions, levels, pulses, vibration freshness, release on disconnect), OSC in and out, scenes (Pawprint and Civet waits, gestures, follow, calibration, timeouts, signals, loops, permission checks), simulated two-hour Civet sessions with pressure loss, position shifts and spikes, the Pawprint, Civet and Coyote 2.0 protocols (the latter through the Bluetooth manager with a fake link), all 24 official Coyote waveforms byte-for-byte, the zero rules, "Shows as" re-registration, and 9 GUI tests driving the real window (including the scene editor).
 - Developed on Linux with headless stand-ins for Tk and `websockets`. Your Windows build has since passed the 0.3.0 suite with real Tk; `build_windows.bat` re-runs everything with the real libraries.
 - Not verified on real PiShock or DG-LAB hardware (including the Pawprint, Civet and Coyote 2.0) or a real Intiface installation — see [docs/TEST_CHECKLIST.md](docs/TEST_CHECKLIST.md).
 
@@ -151,6 +161,7 @@ The official waveforms reproduce DG-LAB's frames exactly: the same frequency and
 | `pishock_bridge/hub/` | The hub: `core.py` (devices, live state, permissions), `server.py` (WebSocket API, HTTP, OSC), `scenes.py` (scene player and files), `osc.py`, `bus.py` (events), `ids.py` |
 | `pishock_bridge/mixer.py` | Highest-level-wins mixing of control sources for PiShock |
 | `pishock_bridge/dglab_pawprint.py`, `dglab_civet.py` | Pawprint and Civet protocols and sensor sessions |
+| `pishock_bridge/civet_detect.py`, `civet_tune.py` | Civet clench detection, calibration, prolonged and leak tests, recordings and the replay tool |
 | `pishock_bridge/headless.py` | `main.py --headless` |
 | `pishock_bridge/gui.py` | Entry point kept for `main.py` / PyInstaller |
 | `pishock_bridge/pishock.py`, `controller.py` | PiShock cloud broker and command policy |

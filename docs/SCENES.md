@@ -37,9 +37,10 @@ The **Scenes** page has an editor: *New*, or *Edit* / *Duplicate* / *Delete* on 
 | `pattern` | `output`, `pattern`, `amplitude`? | DG-LAB waveform for the rest of the scene; `null` = the saved one |
 | `release` | `output` or `"all"` | Drop the scene's level |
 | `wait` | `seconds`, or `min` and `max` | Random wait between `min` and `max` |
-| `wait_for` | `event`, `timeout`?, `else`?, `sensor`?, `name`?, `above`?/`below`? | Pawprint: `press`, `release`, `single`, `double`, `long`, `motion`, `still`. Civet: `squeeze`, `relax`, or `pressure` with `above` and/or `below` (kPa). Or `signal` with a `name`. `sensor` = an ID or `"any"`. Only events from the moment the step starts count. On timeout it jumps to the `else` label, or simply continues |
-| `follow` | `sensor`, `output`, `seconds`, `in_min`, `in_max`, `out_min`, `out_max`, `missing`? | For `seconds`, maps the sensor's live value onto the output (10 updates/s): `in_min`..`in_max` → `out_min`..`out_max` %, clamped. Civet gives kPa; Pawprint gives acceleration 0–255 (or `"value": "voltage"`). Swap `out_min`/`out_max` to invert, e.g. less stimulation the harder the squeeze. Without fresh readings the level holds (`"missing": "zero"` drops it to 0) |
+| `wait_for` | `event`, `timeout`?, `else`?, `sensor`?, `name`?, `above`?/`below`? | Pawprint: `press`, `release`, `single`, `double`, `long`, `motion`, `still`. Civet: `squeeze`, `relax`, `pressure` with `above` and/or `below` (kPa), or `level` with `above`/`below` (% of your calibrated clench; follows pressure loss, so prefer it over `pressure`). Or `signal` with a `name`. `sensor` = an ID or `"any"`. Only events from the moment the step starts count. On timeout it jumps to the `else` label, or simply continues |
+| `follow` | `sensor`, `output`, `seconds`, `in_min`, `in_max`, `out_min`, `out_max`, `missing`? | For `seconds`, maps the sensor's live value onto the output (10 updates/s): `in_min`..`in_max` → `out_min`..`out_max` %, clamped. Civet gives kPa, or with `"value": "level"` the clench level in % of your calibrated clench (recommended: it follows pressure loss); Pawprint gives acceleration 0–255 (or `"value": "voltage"`). Swap `out_min`/`out_max` to invert, e.g. less stimulation the harder the squeeze. Without fresh readings the level holds (`"missing": "zero"` drops it to 0) |
 | `zero` | `sensor` | Civet: take the current pressure as zero |
+| `calibrate` | `sensor`, `else`? | Civet: run the guided calibration (about 30 s). Its prompts go out as `civet.calibrate` events (API, and `/bridge/civet/<address>/prompt` over OSC), e.g. for a VR overlay. Jumps to `else` if it fails |
 | `goto` | `to`, `times`? | Jump to a label. With `times`, jumps that many times and then falls through (the counter resets afterwards, so nested loops work) |
 | `random` | `options` | Jump to one of the labels: `["a", "b"]` or `[{"label": "a", "weight": 3}, …]` |
 | `light` | `color`, `blink`?, `speed`?, `sensor`? | Pawprint shoulder light (all connected sensors unless `sensor` is given) |
@@ -76,23 +77,26 @@ The **Scenes** page has an editor: *New*, or *Edit* / *Duplicate* / *Delete* on 
 {
   "name": "Edge",
   "steps": [
-    {"do": "zero", "sensor": "civet:11:22:33:44:55:77"},
+    {"do": "calibrate", "sensor": "civet:11:22:33:44:55:77", "else": "no-sensor"},
     {"label": "build"},
     {"do": "ramp", "output": "dglab:AA:BB:CC:DD:EE:FF:A", "to": 60, "seconds": 30},
     {"do": "wait_for", "event": "squeeze", "timeout": 120},
     {"do": "release", "output": "dglab:AA:BB:CC:DD:EE:FF:A"},
     {"do": "wait_for", "event": "relax"},
     {"do": "wait", "seconds": 15},
-    {"do": "goto", "to": "build", "times": 4}
+    {"do": "goto", "to": "build", "times": 4},
+    {"do": "stop"},
+    {"label": "no-sensor"},
+    {"do": "log", "text": "Civet calibration failed"}
   ]
 }
 ```
 
-Or let the pressure steer the level directly for two minutes, high when relaxed and dropping to 0 at 30 kPa:
+Or let the clench level steer the output directly for two minutes: 60 % when relaxed, down to 0 at a full calibrated clench. Because it uses `level` rather than kPa, it keeps working as the Civet slowly loses pressure:
 
 ```json
 {"do": "follow", "sensor": "civet:11:22:33:44:55:77", "output": "dglab:AA:BB:CC:DD:EE:FF:A",
- "seconds": 120, "in_min": 5, "in_max": 30, "out_min": 60, "out_max": 0}
+ "value": "level", "seconds": 120, "in_min": 10, "in_max": 100, "out_min": 60, "out_max": 0}
 ```
 
 ## Driving a scene from another program

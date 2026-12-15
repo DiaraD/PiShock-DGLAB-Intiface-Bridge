@@ -6,7 +6,7 @@ Everything below has passed the automated tests with stand-in devices. None of i
 
 ## 0. Build
 
-- [ ] Run `build_windows.bat`. All 178 tests should pass with the real libraries; the EXE appears in `dist\`.
+- [ ] Run `build_windows.bat`. All 199 tests should pass with the real libraries; the EXE appears in `dist\`.
 - [ ] Start the EXE. All pages open (Dashboard, PiShock, DG-LAB devices, Waveforms, Intiface, Control, Scenes, Activity log, Settings) in both themes without errors.
 
 ## 1. Nothing old broke
@@ -38,7 +38,12 @@ Everything below has passed the automated tests with stand-in devices. None of i
 
 - [ ] Scan finds it (`47L124000`; press power five times if not); pair it.
 - [ ] With nothing applied, click *Zero*: reading goes to about 0 kPa.
-- [ ] Squeeze: kPa rises and the graph moves. At the *Squeeze at* threshold the chip shows *Squeeze*; easing off shows *Relaxed*. **Report** typical kPa values for a light and a firm squeeze, so the default threshold (10 kPa) can be tuned.
+- [ ] Squeeze: kPa rises and the graph moves.
+- [ ] **Idle leak test** (not worn): inflate it as usual, lay it down untouched, *Idle leak test…* → 60 minutes (or longer; *Stop early* keeps the results after 2 minutes). **Report** the numbers it shows; they tell us how fast it loses pressure by itself.
+- [ ] **Calibrate…**: follow the prompts (relax, then clench and release three times). It should say *Calibrated* with your clench size. If it refuses, **report** the message.
+- [ ] After calibrating: the tile shows *Level %*; a clench shows *Squeeze*, relaxing *Relaxed*. The dashed lines on the graph are the baseline and the trigger level; the baseline should drift down slowly with the pressure.
+- [ ] **Prolonged test…** → 30 minutes: clench only when asked. Afterwards look at the table; **report** it (or send the recording from `civet_logs`), and try *Use recommended*.
+- [ ] Over a longer session: does the tile ever say *Calibrate again*? Does detection stay reliable as the pressure falls? **Report** roughly when it started to miss clenches, if it did.
 - [ ] **Report** whether the battery shows (it depends on whether Windows lets the bridge read it).
 
 ## 5. External control (Control page)
@@ -58,7 +63,7 @@ Everything below has passed the automated tests with stand-in devices. None of i
 - [ ] Replace the example IDs using *Insert ID*, save: it says *ready to play*. *Save & play*: the Now playing card follows the steps.
 - [ ] *Stop* ends it and its levels drop.
 - [ ] With the Pawprint: the *Press the paw* example waits for presses and blinks the light.
-- [ ] With the Civet: build a scene from *follow sensor* (insert the Civet ID) and check the output follows your squeeze, then try *wait for squeeze*.
+- [ ] With the Civet (calibrated): build a scene from *follow sensor* with `"value": "level"` (insert the Civet ID) and check the output follows your clench, then try *wait for squeeze*.
 - [ ] A broken scene (delete a bracket) shows the JSON error and its line number, and cannot be saved.
 
 ## 7. Headless

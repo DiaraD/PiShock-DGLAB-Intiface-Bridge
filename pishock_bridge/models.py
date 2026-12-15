@@ -180,9 +180,17 @@ class Settings:
             raise ValueError("Invalid OSC avatar parameter map")
         if not isinstance(self.dglab_swap, dict) or any(not isinstance(v, bool) for v in self.dglab_swap.values()):
             raise ValueError("Invalid DG-LAB channel swap settings")
-        if not isinstance(self.civet, dict) or any(
-                not isinstance(v, dict) or not 1 <= v.get("squeeze_kpa", 10) <= 200 for v in self.civet.values()):
+        if not isinstance(self.civet, dict):
             raise ValueError("Invalid Civet settings")
+        for options in self.civet.values():
+            if (not isinstance(options, dict) or not 1 <= options.get("squeeze_kpa", 10) <= 200
+                    or options.get("sensitivity", "medium") not in ("low", "medium", "high")
+                    or not isinstance(options.get("adaptive", True), bool)
+                    or not isinstance(options.get("leak", {}), dict)):
+                raise ValueError("Invalid Civet settings")
+            if options.get("calibration"):
+                from .civet_detect import Calibration
+                Calibration.from_dict(options["calibration"])
         if not isinstance(self.pawprint, dict) or any(
                 not isinstance(v, dict) or v.get("color", 1) not in range(1, 7)
                 or v.get("motion_threshold", 40) not in range(5, 256)

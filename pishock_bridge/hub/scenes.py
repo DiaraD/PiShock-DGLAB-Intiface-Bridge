@@ -37,14 +37,14 @@ from .ids import OutputId, parse_sensor
 
 SOURCE = 'scene'
 STEP_TYPES = {'set', 'ramp', 'pulse', 'pattern', 'release', 'wait', 'wait_for', 'goto', 'random',
-              'light', 'emit', 'log', 'stop', 'follow', 'zero'}
+              'light', 'emit', 'log', 'stop', 'follow', 'zero', 'calibrate'}
 EVENTS = {'press', 'release', 'motion', 'still', 'signal',           # Pawprint button/motion, signals
           'single', 'double', 'long',                                 # Pawprint gestures
-          'squeeze', 'relax', 'pressure'}                             # Civet
+          'squeeze', 'relax', 'pressure', 'level'}                    # Civet
 EVENT_TOPICS = {'press': 'pawprint.button', 'release': 'pawprint.button', 'motion': 'pawprint.motion',
                 'still': 'pawprint.motion', 'single': 'pawprint.gesture', 'double': 'pawprint.gesture',
                 'long': 'pawprint.gesture', 'squeeze': 'civet.squeeze', 'relax': 'civet.relax',
-                'pressure': 'civet.pressure'}
+                'pressure': 'civet.pressure', 'level': 'civet.pressure'}
 MAX_STEPS = 2000
 MAX_SCENE_BYTES = 512_000
 NAME_RE = re.compile(r'^[\w\- .()]{1,80}$')
@@ -129,9 +129,10 @@ def validate_scene(scene) -> dict:
                 raise SceneError(f'Step {index + 1}: "event" must be one of {", ".join(sorted(EVENTS))}')
             if step.get('event') == 'signal' and not step.get('name'):
                 raise SceneError(f'Step {index + 1}: a signal wait needs a "name"')
-            if step.get('event') == 'pressure':
+            if step.get('event') in ('pressure', 'level'):
                 if 'above' not in step and 'below' not in step:
-                    raise SceneError(f'Step {index + 1}: a pressure wait needs "above" or "below" (kPa)')
+                    raise SceneError(f'Step {index + 1}: a {step["event"]} wait needs "above" or "below" '
+                                     f'({"kPa" if step["event"] == "pressure" else "% of your calibrated clench"})')
                 for key in ('above', 'below'):
                     if key in step:
                         _number(step, key, -100, 400, index=index)
@@ -153,7 +154,7 @@ def validate_scene(scene) -> dict:
                 raise SceneError(f'Step {index + 1}: "in_min" and "in_max" must differ')
             _number(step, 'out_min', 0, 100, 0, index=index)
             _number(step, 'out_max', 0, 100, 100, index=index)
-        elif kind == 'zero':
+        elif kind in ('zero', 'calibrate'):
             try:
                 address = parse_sensor(step.get('sensor'))
             except ValueError as exc:
@@ -427,6 +428,9 @@ class ScenePlayer:
                         self.hub.sensor_zero(step['sensor'])
                     except (ConnectionError, LookupError) as exc:
                         self.hub.log(f'Scene zero: {exc}', source='scene', level='warn')
+                elif kind == 'calibrate':
+                    if not await self._calibrate(step) and 'else' in step:
+                        next_index = labels[step['else']]
                 elif kind == 'light':
                     targets = ([s['id'] for s in self.hub.describe_sensors()
                                 if s['connected'] and s['id'].startswith('pawprint:')]
@@ -475,6 +479,24 @@ class ScenePlayer:
             self._set(output.public, intensity)
             await asyncio.sleep(seconds)
             self._set(output.public, previous)
+
+    async def _calibrate(self, step) -> bool:
+        """Run the Civet's guided calibration; prompts go out as civet.calibrate events (API/OSC)."""
+        q, sink = self.hub.bus.subscribe_async(asyncio.get_running_loop())
+        try:
+            self.hub.civet_start(parse_sensor(step['sensor']), 'calibrate')
+            while True:
+                topic, data = await asyncio.wait_for(q.get(), timeout=60)
+                if topic == 'civet.calibrate' and data.get('sensor', '').upper() == str(step['sensor']).upper():
+                    if data.get('phase') == 'done':
+                        return True
+                    if data.get('phase') == 'failed':
+                        return False
+        except (asyncio.TimeoutError, ValueError, LookupError, ConnectionError) as exc:
+            self.hub.log(f'Scene calibrate: {exc}', source='scene', level='warn')
+            return False
+        finally:
+            self.hub.bus.unsubscribe(sink)
 
     async def _follow(self, step):
         """Map a live sensor value onto an output for a while (10 updates/s)."""
@@ -536,10 +558,10 @@ class ScenePlayer:
                         return True
                     if event in ('squeeze', 'relax'):
                         return True
-                    if event == 'pressure' and data.get('kpa') is not None:
-                        kpa = float(data['kpa'])
-                        if ('above' in step and kpa >= float(step['above'])) or \
-                                ('below' in step and kpa <= float(step['below'])):
+                    if event in ('pressure', 'level'):
+                        value = data.get('kpa' if event == 'pressure' else 'level')
+                        if value is not None and (('above' in step and float(value) >= float(step['above'])) or
+                                                  ('below' in step and float(value) <= float(step['below']))):
                             return True
         finally:
             self.hub.bus.unsubscribe(sink)

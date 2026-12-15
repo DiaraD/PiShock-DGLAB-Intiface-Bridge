@@ -53,6 +53,9 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 | `patterns.list` | – | Waveform names for `output.pattern`: `basic`, and the official `coyote` / `opossum` ones |
 | `sensor.light` | `sensor`, `color`, `blink`?, `speed`? | Pawprint shoulder light: `off yellow red purple blue cyan green white`; with `blink`, flashes between `color` and `blink` (`speed`: `slow`, `fast`) |
 | `sensor.zero` | `sensor` | Civet: take the current pressure as zero |
+| `sensor.calibrate` | `sensor`, `action`? | Civet: start the guided calibration (`"action": "cancel"` stops it). Prompts arrive as `civet.calibrate` events |
+| `sensor.test` | `sensor`, `test` (`prompted` or `leak`), `minutes`, `action`? | Civet: start a prolonged test (5–180 min, needs a calibration) or an idle leak test (2 min – 24 h). `"action": "stop"` finishes early with the results so far; `"cancel"` discards |
+| `sensor.settings` | `sensor`, `sensitivity` (`low`/`medium`/`high`), `adaptive` | Civet: detection settings (e.g. a prolonged test's recommendation) |
 | `scene.play` | `scene` (object) **or** `name` | Play a scene (see [SCENES.md](SCENES.md)); `"stop_on_disconnect": false` keeps it running after you leave |
 | `scene.stop` / `scene.status` / `scene.list` | – | |
 | `scene.signal` | `name` | Wakes a `wait_for` step waiting for that signal |
@@ -73,9 +76,10 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 | `pawprint.motion` | `sensor`, `moving`, `acceleration` (0–255) |
 | `pawprint.status` | `sensor`, `battery` (%) |
 | `pawprint.raw` *(only if asked)* | `sensor`, `pressed`, `acceleration`, `angle` [x, y, z], `voltage`, `sequence` — every 100 ms |
-| `civet.squeeze` / `civet.relax` | `sensor`, `kpa` — pressure reached the *Squeeze at* threshold / fell below 80 % of it |
-| `civet.pressure` *(only if asked)* | `sensor`, `kpa`, `squeezing` — every 100 ms |
-| `civet.status` | `sensor`, `battery` (%) |
+| `civet.squeeze` / `civet.relax` | `sensor`, `kpa`, `level` (% of the calibrated clench); relax also `seconds`, `peak_level`, `reason` (`released`, `baseline shift`, `disconnected`). Uncalibrated: the fixed *Squeeze at* level |
+| `civet.pressure` *(only if asked)* | `sensor`, `kpa`, `level`, `baseline`, `squeezing`, every 100 ms |
+| `civet.status` | `sensor`, and `battery` (%), or `recalibrate` + `reason`, or `baseline_shift` (kPa) |
+| `civet.calibrate` / `civet.test` / `civet.leak` | `sensor`, `phase`, `prompt`, `seconds_left`, `progress`, …; finally `phase: done` with the result (`calibration`; `rows` + `recommended` + `recording`; `leak` + `recording`) or `phase: failed` with `error` |
 | `scene.state` | `playing`, `name`, `reason` |
 | `scene.step` | `name`, `step`, `do`, `label` |
 | `scene.event` | `name`, `scene`, `data` — from an `emit` step |
@@ -127,6 +131,7 @@ Values: a **float is 0–1**, an **int is 0–100**, `True`/`False` is 100/0 %. 
 | `/bridge/scene/signal` | signal name |
 | `/bridge/sensor/light/<address>` | colour, blink colour? (Pawprint) |
 | `/bridge/sensor/zero/<address>` | – (Civet: current pressure becomes zero) |
+| `/bridge/sensor/calibrate/<address>` | – (Civet: start the guided calibration) |
 | `/avatar/parameters/<Name>` | level — only for names mapped on the Control page (`Name = output id`) |
 
 The VRChat mapping lets avatar parameters drive outputs directly: map e.g. `TailTouch = dglab:AA:BB:CC:DD:EE:FF:A`, and point VRChat's OSC output at the bridge's listen port (VRChat sends to 9000 by default, so either set the bridge's *Listen port* to 9000 or use an OSC router).
@@ -141,6 +146,8 @@ The VRChat mapping lets avatar parameters drive outputs directly: map e.g. `Tail
 | `/bridge/pawprint/<address>/acceleration` | float 0–255, every 100 ms |
 | `/bridge/pawprint/<address>/gesture` | `single`, `double` or `long` |
 | `/bridge/civet/<address>/pressure` | float kPa, every 100 ms |
+| `/bridge/civet/<address>/level` | float 0–1: share of your calibrated clench, every 100 ms |
+| `/bridge/civet/<address>/prompt` | string: the current calibration/test prompt (e.g. for a VR overlay) |
 | `/bridge/civet/<address>/squeeze` | `True`/`False` |
 | `/bridge/civet/<address>/battery` | int % |
 | `/bridge/scene/playing` | `True`/`False` |

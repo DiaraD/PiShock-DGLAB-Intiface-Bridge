@@ -23,8 +23,17 @@
 
 ### DG-LAB Civet edging sensor
 - Recognised when scanning (`47L124000`), paired and remembered like the others. Starts the 100 ms pressure reports after subscribing, decodes kPa (checked against the protocol's examples) and reads the battery every minute where the connection allows.
-- Events: `civet.pressure`, `civet.squeeze` (at the *Squeeze at* threshold) and `civet.relax` (below 80 % of it); *Zero* button, `sensor.zero` request, OSC `/bridge/sensor/zero/…` and scene step `zero`.
-- Dashboard tile: live kPa, squeeze state, battery, a 15-second pressure graph with the threshold line.
+- **Clench detection that survives pressure loss and position changes** (`civet_detect.py`; the protocol itself has no trigger modes):
+  - **Guided calibration:** relax, then clench and release three times. Learns resting level, clench strength and noise. Refuses a clench it can't tell from noise, and tolerates the pressure falling during calibration.
+  - **Level** relative to a moving **baseline**, in % of the calibrated clench. The baseline follows falling pressure quickly and small rises slowly, is frozen while clenching and briefly after, and takes a steady plateau as the new resting point.
+  - **Adapts** to clenches getting weaker as the pressure drops, but never below 35 % of the calibrated strength, and the trigger never comes closer to the noise than 4×.
+  - Spikes under 0.2 s are ignored; a "clench" held steady over 45 s is treated as a shifted zone. A *Calibrate again* warning comes when the signal has faded too far.
+  - Sensitivity Low/Medium/High (clench starts at 65/50/35 %); without calibration the fixed *Squeeze at* kPa level applies.
+- **Prolonged test:** clench prompts at random moments over 5–180 minutes; the recording is replayed with every sensitivity × adapt setting, the results are shown side by side, and the best is offered (*Use recommended*).
+- **Idle leak test:** records an inflated, untouched Civet for 2 minutes to 24 hours and reports the drop, the rate at the start and end (does it slow down?) and any sudden jumps (touched). The rate is shown next to the live drift.
+- Recordings (CSV) go to `civet_logs`; `python -m pishock_bridge.civet_tune <file>` replays one.
+- Events: `civet.pressure` (kPa, level, baseline), `civet.squeeze`, `civet.relax`, `civet.status` (battery, recalibrate, baseline shift), `civet.calibrate` / `civet.test` / `civet.leak` (prompts and results). API `sensor.calibrate`, `sensor.test`, `sensor.settings`, `sensor.zero`; OSC `/bridge/civet/<addr>/level` and `/prompt`, `/bridge/sensor/calibrate/<addr>`; scene steps `calibrate`, `zero`, `wait_for` `level`, `follow` with `"value": "level"`.
+- Dashboard tile: kPa, level, squeeze state, battery, a 15-second graph with baseline and trigger lines, calibration/strength/drift/leak line, sensitivity, adapt switch, and the three guided dialogs.
 
 ### DG-LAB Coyote 2.0 output
 - The Coyote 2.0 is now a two-channel output like the 3.0: Intiface devices, waveforms (official Coyote waveforms included), *Strength at 100 %* (app units; the device value is ×7, capped at 2047), external control and scenes.
@@ -43,7 +52,7 @@
 - New **Control** page (permissions, API, HTTP, OSC, network) and **Scenes** page with editor; the Activity log has an *API · OSC · Scenes* filter.
 
 ### Tests
-- 178 automated tests (was 152): the WebSocket and HTTP APIs end to end, OSC in and out over UDP, scenes with Pawprint/Civet waits, gestures, follow, timeouts and signals, the Pawprint, Civet and Coyote 2.0 protocols (Coyote 2.0 and Pawprint also through the Bluetooth manager), external-only channels, the mixer, and GUI tests for the new pages, the scene editor and the sensor tiles.
+- 199 automated tests (was 152): the WebSocket and HTTP APIs end to end, OSC in and out over UDP, scenes with Pawprint/Civet waits, gestures, follow, timeouts and signals, simulated two-hour Civet sessions (pressure loss, position shifts, spikes) and its calibration, prolonged and leak tests, the Pawprint, Civet and Coyote 2.0 protocols (Coyote 2.0 and Pawprint also through the Bluetooth manager), external-only channels, the mixer, and GUI tests for the new pages, the scene editor and the sensor tiles.
 
 ## 0.4.0 — 2026-11-25
 

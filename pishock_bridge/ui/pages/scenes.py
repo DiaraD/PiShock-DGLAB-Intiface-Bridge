@@ -61,9 +61,11 @@ STEP_TEMPLATES = {
     'wait for double press': '{"do": "wait_for", "event": "double", "timeout": 10}',
     'wait for squeeze': '{"do": "wait_for", "event": "squeeze", "timeout": 30}',
     'wait for pressure': '{"do": "wait_for", "event": "pressure", "above": 20, "timeout": 30}',
+    'wait for clench level': '{"do": "wait_for", "event": "level", "above": 70, "timeout": 30}',
+    'calibrate Civet': '{"do": "calibrate", "sensor": "SENSOR", "else": "LABEL"}',
     'wait for signal': '{"do": "wait_for", "event": "signal", "name": "next"}',
-    'follow sensor': '{"do": "follow", "sensor": "SENSOR", "output": "OUTPUT", "seconds": 60, '
-                     '"in_min": 5, "in_max": 30, "out_min": 60, "out_max": 0}',
+    'follow sensor': '{"do": "follow", "sensor": "SENSOR", "output": "OUTPUT", "value": "level", '
+                     '"seconds": 60, "in_min": 10, "in_max": 100, "out_min": 60, "out_max": 0}',
     'label': '{"label": "LABEL"}',
     'goto': '{"do": "goto", "to": "LABEL", "times": 3}',
     'random branch': '{"do": "random", "options": ["LABEL", "LABEL2"]}',
@@ -116,8 +118,8 @@ class ScenesPage(Page):
                 'pattern {output, pattern} (DG-LAB waveform, null = back to saved) · release {output | "all"}',
                 'wait {seconds} or {min, max} · wait_for {event: press | release | single | double | long | '
                 'motion | still | squeeze | relax | pressure (above/below kPa) | signal, timeout?, else: label}',
-                'follow {sensor, output, seconds, in_min, in_max, out_min, out_max} maps a live sensor onto an '
-                'output · zero {sensor} (Civet)',
+                'follow {sensor, output, value?, seconds, in_min, in_max, out_min, out_max} maps a live sensor '
+                'onto an output · calibrate {sensor} / zero {sensor} (Civet)',
                 'label · goto {to, times?} · random {options: [labels]} · light {color, blink?} · emit {name} · '
                 'log {text} · stop',
                 'Top level: {"name": …, "loop": false, "steps": […]}. Full reference: docs/SCENES.md.'):

@@ -7,8 +7,9 @@ notify 0x150B; battery 0x180A/0x1500.
 
 After subscribing, the 50 command with D0 starts a pressure report every
 100 ms: bytes 8-9 are a little-endian signed int16, /100 = kPa (e.g. 16 03 →
-7.90 kPa). The hub turns the stream into 'pressure', 'squeeze' and 'relax'
-events. The 66 command zeroes the pressure or flips the display.
+7.90 kPa). This session only reports time-stamped pressure; clench detection
+(calibration, drift tracking) runs in the hub, see civet_detect.py. The 66
+command zeroes the pressure or flips the display.
 """
 from __future__ import annotations
 
@@ -21,7 +22,6 @@ from .dglab_output import CHAR_WRITE, CHAR_NOTIFY, gatt_write, write_with_respon
 CIVET = 'DG-LAB Civet edging sensor'
 CHAR_BATTERY = '00001500-0000-1000-8000-00805f9b34fb'
 BATTERY_SECONDS = 60.0
-HYSTERESIS = 0.8          # a squeeze ends below this fraction of the threshold
 
 
 def cmd_report(start: bool = True, color: int = 1) -> bytes:
@@ -50,40 +50,29 @@ def parse_pressure(frame: bytes) -> float | None:
 
 
 class CivetSession:
-    """Runs one connected Civet: start reports, decode, derive events.
+    """Runs one connected Civet: start reports, decode, publish.
 
-    ``publish(kind, data)`` receives 'pressure' ({kpa}, every report),
-    'squeeze' ({kpa}) when pressure rises to ``squeeze_kpa``, 'relax' when it
-    falls back below 80 % of it, and 'status' ({battery}) when readable.
+    ``publish(kind, data)`` receives 'pressure' ({kpa, t}: every report, ``t``
+    from ``clock``) and 'status' ({battery}) when readable.
     """
     def __init__(self, client, publish: Callable[[str, dict], None], squeeze_kpa: float = 10.0,
                  clock=time.monotonic):
         self.client, self.publish = client, publish
-        self.squeeze_kpa = float(squeeze_kpa)
         self.clock = clock
         self.commands: asyncio.Queue = asyncio.Queue()
         self.kpa: float | None = None
-        self.peak = 0.0
-        self.squeezing = False
         self.battery: int | None = None
         self.response: bool | None = None   # write with response? (decided on first write)
 
     def configure(self, options: dict):
-        self.squeeze_kpa = float(options.get('squeeze_kpa', self.squeeze_kpa))
+        """Nothing to configure on the device side (detection settings live in the hub)."""
 
     def on_notify(self, _sender, frame):
         kpa = parse_pressure(frame)
         if kpa is None:
             return
         self.kpa = kpa
-        self.peak = max(self.peak, kpa)
-        if not self.squeezing and kpa >= self.squeeze_kpa:
-            self.squeezing = True
-            self.publish('squeeze', {'kpa': kpa})
-        elif self.squeezing and kpa < self.squeeze_kpa * HYSTERESIS:
-            self.squeezing = False
-            self.publish('relax', {'kpa': kpa})
-        self.publish('pressure', {'kpa': kpa, 'squeezing': self.squeezing})
+        self.publish('pressure', {'kpa': kpa, 't': self.clock()})
 
     def send(self, packet: bytes):
         self.commands.put_nowait(bytes(packet))
@@ -120,8 +109,7 @@ class CivetSession:
                     next_battery = self.clock() + BATTERY_SECONDS
                     await self._battery()
         finally:
-            if self.squeezing:
-                self.publish('relax', {'kpa': self.kpa, 'reason': 'disconnected'})
+            self.publish('stopped', {'reason': 'disconnected'})
             try:
                 if self.client.is_connected:
                     await asyncio.wait_for(self._write(cmd_report(False)), timeout=2.0)
