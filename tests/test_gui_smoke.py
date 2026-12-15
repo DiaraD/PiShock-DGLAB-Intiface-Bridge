@@ -15,6 +15,7 @@ from pishock_bridge.dglab_output import OPOSSUM, COYOTE3
 
 OPO = RememberedDevice('AA:BB:CC:DD:EE:01', OPOSSUM, 'Opossum')
 COY = RememberedDevice('AA:BB:CC:DD:EE:02', COYOTE3, 'Coyote 3.0')
+PAW = RememberedDevice('AA:BB:CC:DD:EE:03', 'DG-LAB Pawprint button sensor', 'Paw')
 
 
 def pump(root, ms=0):
@@ -74,7 +75,7 @@ def window(tmp_path, monkeypatch):
                         functools.partial(DGMultiConnectionManager, manager_factory=FakeBluetooth))
     from pishock_bridge.models import save_settings
     s = Settings(dglab_auto_connect=False,
-                 dglab_remembered_devices=[OPO.serialize(), COY.serialize()])
+                 dglab_remembered_devices=[OPO.serialize(), COY.serialize(), PAW.serialize()])
     s.devices = [Shocker(11, 22, 'Collar')]
     s.set_enabled('11:22', 'shock', True)
     save_settings(s)
@@ -95,7 +96,8 @@ def window(tmp_path, monkeypatch):
 
 def test_pages_build_and_navigate(window):
     app = window
-    assert set(app.pages) == {'dashboard', 'pishock', 'dglab', 'waveforms', 'intiface', 'log', 'settings'}
+    assert set(app.pages) == {'dashboard', 'pishock', 'dglab', 'waveforms', 'intiface', 'control', 'scenes',
+                              'log', 'settings'}
     for name in app.pages:
         app.show_page(name)
         pump(app.root)
@@ -199,7 +201,7 @@ def test_live_dglab_and_pishock_events_reach_the_ui(window):
     assert app.channel_status(OPO.address, 'B')[1] == 'off'
     tile = app.pages['dashboard'].channel_tiles[(OPO.address, 'A')]
     assert tile['level'].cget('text') == '45%'
-    assert app.pill_dglab.value.cget('text') == '1/2 connected'
+    assert app.pill_dglab.value.cget('text') == '1/3 connected'
 
     service = FakeService()
     app.service = service
@@ -260,3 +262,55 @@ def test_theme_switch_rebuilds_and_close_saves(window, tmp_path):
     app.close()
     saved = load_settings(tmp_path / 'PiShockIntifaceBridge' / 'settings.json')
     assert saved.ui_geometry
+
+
+def test_control_and_scenes_pages_and_pawprint_tile(window, tmp_path):
+    import socket
+    from pishock_bridge.models import load_settings
+    app = window
+    # Allow external control for one output: saved, and shown on the Control page
+    app.show_page('control')
+    app.set_external('dglab:AA:BB:CC:DD:EE:01:A', True)
+    pump(app.root)
+    assert load_settings().external_allowed('dg:AA:BB:CC:DD:EE:01:A')
+    assert not load_settings().external_allowed('dg:AA:BB:CC:DD:EE:01:B')
+    # Bad values are refused without touching the saved settings
+    assert app.apply_control_settings(api_port=80) is False
+    assert 'api_port' in app.last_error and load_settings().api_port == 54830
+    # Turning the API on creates a token and starts listening
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+    assert app.apply_control_settings(api_enabled=True, api_port=port)
+    assert len(app.settings.api_token) >= 20 and load_settings().api_token == app.settings.api_token
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and app.pages['control'].api_chip.cget('text') != 'Listening':
+        pump(app.root, 50)
+        app._drain()
+        app.pages['control'].refresh_server()
+    assert app.pages['control'].api_chip.cget('text') == 'Listening'
+    assert app.settings.api_token not in app.pages['control'].token_label.cget('text')   # masked
+
+    # Scenes: examples, and a refused play (example IDs are placeholders)
+    app.show_page('scenes')
+    scenes = app.pages['scenes']
+    scenes.add_examples()
+    assert (tmp_path / 'PiShockIntifaceBridge' / 'scenes' / 'example-warm-up.json').exists()
+    app.play_scene_file('example-warm-up')
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and 'Scene not started' not in app.last_error:
+        pump(app.root, 50)
+        app._drain()
+    assert 'unknown output' in app.last_error
+
+    # Pawprint: live tile on the dashboard
+    app.show_page('dashboard')
+    dash = app.pages['dashboard']
+    assert PAW.address in dash.sensor_tiles and PAW.address not in {a for a, _c in dash.channel_tiles}
+    app.ble_connection_events.put(('device-status', (PAW.address, 'Connected')))
+    app.ble_connection_events.put(('pawprint', (PAW.address, 'button', {'pressed': True})))
+    app.ble_connection_events.put(('pawprint', (PAW.address, 'status', {'battery': 64})))
+    pump(app.root, 200)
+    app._drain()
+    tile = dash.sensor_tiles[PAW.address]
+    assert tile['button'].cget('text') == '● Pressed' and tile['battery'].cget('text') == 'Battery 64%'

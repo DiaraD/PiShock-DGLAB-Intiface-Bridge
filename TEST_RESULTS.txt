@@ -1,8 +1,14 @@
-PiShock · DG-LAB → Intiface Bridge v0.4.0
-Date: 2026-11-25
+PiShock · DG-LAB → Intiface Bridge v0.5.0
+Date: 2026-12-15
 
 Local verification (Linux, Python 3.13):
-- 152 automated tests pass with `python -m pytest -q` (v0.4.0), stable over repeated runs.
+- 168 automated tests pass with `python -m pytest -q` (v0.5.0), stable over repeated runs.
+  New in v0.5.0: tests/test_hub.py (WebSocket API end to end, OSC over UDP, scene player with
+  Pawprint waits/timeouts/signals, permissions, release on disconnect, Pawprint protocol and
+  session through the Bluetooth manager with a fake link, external-only DG-LAB channels, mixer)
+  and a GUI test for the Control and Scenes pages and the Pawprint tile.
+  examples/api_client.py was also run against a live hub (fake devices).
+- v0.4.0: 152 tests.
   New in v0.4.0: tests/test_dglab_official.py (all 24 official Coyote waveforms reproduced
   byte-for-byte, per-step frequencies, conversion to editable steps), zero/limit rules and
   "Shows as" re-registration in tests/test_v030_fixes.py, and GUI tests for the new Waveforms,
@@ -25,5 +31,6 @@ Environment limits (be aware):
   with the real libraries before building; please also look over the window once.
 
 Not hardware-verified:
-- Windows PyInstaller build, physical PiShock/DG-LAB output, real Intiface registration,
+- Windows PyInstaller build, physical PiShock/DG-LAB output, the Pawprint sensor, VRChat OSC,
+  real Intiface registration,
   WinRT paired-cache reconnection, and whether the clean-shutdown change helps the Coyote reconnect issue.

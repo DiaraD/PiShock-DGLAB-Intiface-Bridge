@@ -3,7 +3,10 @@ from .pishock import PiShockPage
 from .dglab import DGLabPage
 from .waveforms import WaveformsPage
 from .intiface import IntifacePage
+from .control import ControlPage
+from .scenes import ScenesPage
 from .log import LogPage
 from .settings import SettingsPage
 
-__all__ = ['DashboardPage', 'PiShockPage', 'DGLabPage', 'WaveformsPage', 'IntifacePage', 'LogPage', 'SettingsPage']
+__all__ = ['DashboardPage', 'PiShockPage', 'DGLabPage', 'WaveformsPage', 'IntifacePage', 'ControlPage',
+           'ScenesPage', 'LogPage', 'SettingsPage']

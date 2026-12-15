@@ -28,7 +28,7 @@ class RememberedDevice:
         if not ADDRESS_RE.fullmatch(self.address):
             raise ValueError("Invalid Bluetooth address")
         if self.kind not in {"Opossum vibration controller (V1)", "DG-LAB Coyote e-stim 3.0",
-                             "DG-LAB Coyote e-stim 2.0"}:
+                             "DG-LAB Coyote e-stim 2.0", "DG-LAB Pawprint button sensor"}:
             raise ValueError("Unrecognized DG-LAB device type")
         if not 1 <= len(self.label) <= 80:
             raise ValueError("Invalid device label")
@@ -248,9 +248,51 @@ class DGConnectionManager:
         self.pairer = pairer or pair_initial
         self.retry_seconds = retry_seconds
         self.output_config = {'enabled': {'A': False, 'B': False},
-                              'url': 'ws://127.0.0.1:54817', 'options': None}
+                              'url': 'ws://127.0.0.1:54817', 'options': None,
+                              'external': set(), 'pawprint': {}}
         self._stop = threading.Event()
         self.thread: threading.Thread | None = None
+        # Per-channel levels by control source ('intiface', 'api:3', 'osc', 'scene');
+        # the writer streams the highest. Written from any thread.
+        self._sources_lock = threading.Lock()
+        self.sources: dict[str, dict[str, int]] = {'A': {}, 'B': {}}
+        self._driver = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._sensor = None
+
+    # ---- levels from control sources (thread-safe) ---------------------------
+    def set_level(self, channel: str, source: str, level: int):
+        if channel not in ('A', 'B'):
+            raise ValueError('Channel must be A or B')
+        level = max(0, min(20, int(level)))
+        with self._sources_lock:
+            if level:
+                self.sources[channel][source] = level
+            else:
+                self.sources[channel].pop(source, None)
+            effective = max(self.sources[channel].values(), default=0)
+            driver = self._driver
+            if driver is not None:
+                driver.levels[channel] = effective
+
+    def release_source(self, source: str, channel: str | None = None):
+        for ch in ((channel,) if channel else ('A', 'B')):
+            self.set_level(ch, source, 0)
+
+    def _clear_sources(self, keep: str | None = None, channel: str | None = None):
+        with self._sources_lock:
+            for ch in ((channel,) if channel else ('A', 'B')):
+                self.sources[ch] = {k: v for k, v in self.sources[ch].items() if k == keep}
+                if self._driver is not None:
+                    self._driver.levels[ch] = max(self.sources[ch].values(), default=0)
+
+    def sensor_command(self, packet: bytes) -> bool:
+        """Send a command to a connected Pawprint (thread-safe). False if not connected."""
+        sensor, loop = self._sensor, self._loop
+        if sensor is None or loop is None:
+            return False
+        loop.call_soon_threadsafe(sensor.send, packet)
+        return True
 
     def start(self):
         if self.thread and self.thread.is_alive():
@@ -270,8 +312,9 @@ class DGConnectionManager:
     def set_auto_connect(self, value: bool):
         self.actions.put(("auto", bool(value)))
 
-    def configure_outputs(self, enabled: dict, url: str, options):
-        self.output_config = {'enabled': dict(enabled), 'url': url, 'options': options}
+    def configure_outputs(self, enabled: dict, url: str, options, external=(), pawprint=None):
+        self.output_config = {'enabled': dict(enabled), 'url': url, 'options': options,
+                              'external': set(external or ()), 'pawprint': dict(pawprint or {})}
         self.actions.put(('configure', None))
 
     def shutdown(self):
@@ -290,7 +333,20 @@ class DGConnectionManager:
         attempted = 0.0
         from .dglab_output import DGOutputDriver, OPOSSUM, COYOTE3, TICK_SECONDS
         from .dglab_virtual import dg_virtual_session, VIRTUAL_MODELS
+        from .dglab_pawprint import PAWPRINT, PawprintSession
+        self._loop = asyncio.get_running_loop()
         virtual_models: dict[str, str] = {}
+        sensor_task = None
+        sensor_client = None
+        failed_sensor_client = None
+
+        async def stop_sensor():
+            nonlocal sensor_task, sensor_client
+            if sensor_task is not None:
+                sensor_task.cancel()
+                await asyncio.gather(sensor_task, return_exceptions=True)
+            sensor_task = sensor_client = None
+            self._sensor = None
         driver = None
         output_task = None
         virtual_tasks = {}
@@ -299,7 +355,7 @@ class DGConnectionManager:
         failed_output_client = None
         unwritable_logged_client = None
 
-        async def stop_output():
+        async def stop_output(clear: str | None = 'intiface'):
             nonlocal driver, output_task, output_client, virtual_url
             for task in virtual_tasks.values():
                 task.cancel()
@@ -322,6 +378,16 @@ class DGConnectionManager:
                 await asyncio.gather(output_task, return_exceptions=True)
                 output_task = None
             driver = output_client = virtual_url = None
+            self._driver = None
+            # clear='all' (user action, shutdown): every source must send again.
+            # clear='intiface' (link lost, channel off): Intiface sessions restart
+            # and re-send; levels still held by a live API client, OSC or a running
+            # scene resume when the writer comes back (they are released when that
+            # client disconnects, the scene ends, or external control is turned off).
+            if clear == 'all':
+                self._clear_sources()
+            elif clear == 'intiface':
+                self.release_source('intiface')
 
         pending_request = None
         if self.remembered and self.auto_connect:
@@ -343,7 +409,8 @@ class DGConnectionManager:
                         break
                     if cmd == "forget":
                         failed_output_client = None
-                        await stop_output()
+                        await stop_output('all')
+                        await stop_sensor()
                         self.remembered = None
                         self.auto_connect = False
                         if current is not None:
@@ -354,7 +421,8 @@ class DGConnectionManager:
                         self.auto_connect = bool(arg)
                     elif cmd == "pair":
                         failed_output_client = None
-                        await stop_output()
+                        await stop_output('all')
+                        await stop_sensor()
                         if current is not None:
                             await current.disconnect()
                         current = active = None
@@ -380,7 +448,9 @@ class DGConnectionManager:
                             self.events.put(("status", f"{arg.label}: Initial connection failed: {type(exc).__name__}: {str(exc)[:165]}"))
                     elif cmd == "reconnect" and self.remembered:
                         failed_output_client = None
-                        await stop_output()
+                        failed_sensor_client = None
+                        await stop_output('all')
+                        await stop_sensor()
                         attempted = 0.0
                         if current is not None:
                             await current.disconnect()
@@ -388,6 +458,7 @@ class DGConnectionManager:
                 if current is not None and not current.is_connected:
                     failed_output_client = None
                     await stop_output()
+                    await stop_sensor()
                     try:
                         await current.disconnect()
                     except Exception:
@@ -423,17 +494,49 @@ class DGConnectionManager:
                 enabled = cfg['enabled']
                 supported = active is not None and active.kind in {OPOSSUM, COYOTE3}
                 writable = current is not None and hasattr(current, 'write_gatt_char')
+                # Intiface sessions for exposed channels; the BLE writer also runs
+                # for channels only allowed for external control (API/OSC/scenes).
                 wanted = set(ch for ch in ('A', 'B') if enabled.get(ch)) if supported and writable else set()
+                permitted = set(cfg.get('external', ())) & {'A', 'B'}
+                external = permitted if supported and writable else set()
+                for ch in ('A', 'B'):
+                    if ch not in permitted:   # permission off: drop API/OSC/scene levels (kept while reconnecting)
+                        self._clear_sources(keep='intiface', channel=ch)
+                writer_wanted = wanted | external
+                if (active is not None and active.kind == PAWPRINT and writable and current.is_connected
+                        and current is not failed_sensor_client):
+                    if sensor_task is None or sensor_client is not current:
+                        await stop_sensor()
+                        addr = active.address
+                        sensor = PawprintSession(
+                            current, lambda kind, data, a=addr: self.events.put(('pawprint', (a, kind, data))),
+                            color=int(cfg.get('pawprint', {}).get('color', 1)),
+                            motion_threshold=int(cfg.get('pawprint', {}).get('motion_threshold', 40)))
+                        sensor_task = asyncio.create_task(sensor.run())
+                        sensor_client = current
+                        self._sensor = sensor
+                        self.events.put(('output-state', (addr, 'Sensor stream starting')))
+                    elif sensor_task.done():
+                        err = sensor_task.exception() if not sensor_task.cancelled() else None
+                        self.events.put(('status', f'{active.label}: sensor stream ended: '
+                                                   f'{type(err).__name__}: {str(err)[:100]}'))
+                        self.events.put(('output-state', (active.address, f'Sensor stream ended: {type(err).__name__}')))
+                        failed_sensor_client = current
+                        await stop_sensor()
                 if current is not None and any(enabled.values()) and not writable and output_task is None and current is not unwritable_logged_client:
                     # Current GATT adapter must implement write_gatt_char.
                     self.events.put(('status', f'{active.label}: Paired cache connected, but writable BLE link unavailable'))
                     unwritable_logged_client = current
-                if wanted and current is not failed_output_client and (driver is None or output_client is not current):
-                    await stop_output()
+                if writer_wanted and current is not failed_output_client and (driver is None or output_client is not current):
+                    await stop_output(None)
                     addr = active.address
                     driver = DGOutputDriver(current, active.kind, lambda msg: self.events.put(('status', msg)),
                                             cfg['options'],
                                             on_frame=lambda frame, a=addr: self.events.put(('output-frame', (a, frame))))
+                    with self._sources_lock:   # a new writer (e.g. after a reconnect) resumes held levels
+                        for ch in ('A', 'B'):
+                            driver.levels[ch] = max(self.sources[ch].values(), default=0)
+                        self._driver = driver
                     output_client = current
                     output_task = asyncio.create_task(driver.run())
                     self.events.put(('output-state', (active.address, 'BLE writer starting')))
@@ -461,26 +564,28 @@ class DGConnectionManager:
                                       or VIRTUAL_MODELS[active.kind][key][0])
                             if key in virtual_tasks and virtual_models.get(key) != letter:
                                 # New "Shows as" model: re-register this channel only.
-                                driver.update(key, 0)
+                                self.set_level(key, 'intiface', 0)
                                 virtual_tasks[key].cancel()
                                 await asyncio.gather(virtual_tasks.pop(key), return_exceptions=True)
                             if key not in wanted and key in virtual_tasks:
-                                driver.update(key, 0)
+                                self.set_level(key, 'intiface', 0)
                                 virtual_tasks[key].cancel()
                                 await asyncio.gather(virtual_tasks.pop(key), return_exceptions=True)
                             if key in wanted and key not in virtual_tasks:
                                 virtual_models[key] = letter
                                 virtual_tasks[key] = asyncio.create_task(dg_virtual_session(
-                                    cfg['url'], active.address, active.kind, key, driver.update,
+                                    cfg['url'], active.address, active.kind, key,
+                                    lambda ch, lvl: self.set_level(ch, 'intiface', lvl),
                                     lambda msg: self.events.put(('status', msg)),
                                     on_state=lambda ch, st, a=active.address:
                                         self.events.put(('intiface-state', (a, ch, st))),
                                     model=letter))
-                        if not wanted:
+                        if not writer_wanted:
                             await stop_output()
                 await asyncio.sleep(0.1)
         finally:
-            await stop_output()
+            await stop_output('all')
+            await stop_sensor()
             if current is not None:
                 try:
                     await current.disconnect()
@@ -506,6 +611,8 @@ class DGMultiConnectionManager:
         self.output_enabled = {}
         self.output_url = 'ws://127.0.0.1:54817'
         self.output_options = None
+        self.output_external: dict = {}
+        self.pawprint_config: dict = {}
         for item in remembered or []:
             self._ensure(item)
 
@@ -527,9 +634,7 @@ class DGMultiConnectionManager:
         if remembered:
             self.devices[key] = device
         self.managers[key] = manager
-        if hasattr(manager, 'configure_outputs'):
-            manager.configure_outputs(self.output_enabled.get(key, {}), self.output_url,
-                                      self.output_options.get(key) if isinstance(self.output_options, dict) else self.output_options)
+        self._configure(key, manager)
         if self._started:
             manager.start()
         return manager
@@ -573,15 +678,45 @@ class DGMultiConnectionManager:
         for manager in self.managers.values():
             manager.set_auto_connect(value)
 
-    def configure_outputs(self, enabled: dict, url: str, options):
+    def configure_outputs(self, enabled: dict, url: str, options, external: dict | None = None,
+                          pawprint: dict | None = None):
+        """``external``: address -> channels allowed for API/OSC/scenes;
+        ``pawprint``: address -> sensor settings (colour, motion threshold)."""
         self.output_enabled = {address.upper().replace('-', ':'): dict(channels)
                                for address, channels in enabled.items()}
         self.output_url = url
         self.output_options = options
+        self.output_external = {a.upper().replace('-', ':'): set(c) for a, c in (external or {}).items()}
+        self.pawprint_config = {a.upper().replace('-', ':'): dict(c) for a, c in (pawprint or {}).items()}
         for address, manager in self.managers.items():
-            if hasattr(manager, 'configure_outputs'):
-                manager.configure_outputs(self.output_enabled.get(address, {}), url,
-                                          options.get(address) if isinstance(options, dict) else options)
+            self._configure(address, manager)
+
+    def _configure(self, address, manager):
+        if not hasattr(manager, 'configure_outputs'):
+            return
+        options = self.output_options.get(address) if isinstance(self.output_options, dict) else self.output_options
+        try:
+            manager.configure_outputs(self.output_enabled.get(address, {}), self.output_url, options,
+                                      external=self.output_external.get(address, set()),
+                                      pawprint=self.pawprint_config.get(address, {}))
+        except TypeError:  # older/fake managers without external control
+            manager.configure_outputs(self.output_enabled.get(address, {}), self.output_url, options)
+
+    def set_level(self, address: str, channel: str, source: str, level: int) -> bool:
+        manager = self.managers.get(address.upper().replace('-', ':'))
+        if manager is None or not hasattr(manager, 'set_level'):
+            return False
+        manager.set_level(channel, source, level)
+        return True
+
+    def release_source(self, source: str) -> None:
+        for manager in self.managers.values():
+            if hasattr(manager, 'release_source'):
+                manager.release_source(source)
+
+    def sensor_command(self, address: str, packet: bytes) -> bool:
+        manager = self.managers.get(address.upper().replace('-', ':'))
+        return bool(manager is not None and hasattr(manager, 'sensor_command') and manager.sensor_command(packet))
 
     def shutdown(self, wait: float = 0.0):
         """Stop every worker; with ``wait`` > 0, give each a chance to close its

@@ -7,7 +7,7 @@ from tkinter import ttk
 from ...models import config_directory
 from ..app import TIMING_FIELDS
 from ..theme import C, F, S
-from ..widgets import Card, Stepper, Tooltip, Segmented, section_label
+from ..widgets import Card, Stepper, Tooltip, Segmented, Switch, section_label
 from .base import Page, wrap_label
 
 
@@ -59,6 +59,19 @@ class SettingsPage(Page):
         self.save_button.pack(side='left')
         self.dirty_label = ttk.Label(bottom, text='', style='Warn.Card.TLabel')
         self.dirty_label.pack(side='left', padx=(S(10), 0))
+        self.gap()
+
+        start = Card(self.body, 'Startup')
+        start.pack(fill='x')
+        row = tk.Frame(start.body, bg=C.surface)
+        row.pack(fill='x')
+        self.autoconnect = tk.BooleanVar(value=app.settings.pishock_autoconnect)
+        Switch(row, self.autoconnect, command=lambda: app.set_autoconnect(self.autoconnect.get())).pack(side='left')
+        tk.Label(row, text='Connect to PiShock when the app starts', bg=C.surface, fg=C.text,
+                 font=F.base).pack(side='left', padx=(S(8), 0))
+        wrap_label(start.body, 'Uses the saved username and API key. DG-LAB controllers always reconnect by '
+                               'themselves. Also used by headless mode (python main.py --headless).',
+                   style='Faint.Card.TLabel', fill='x', pady=(S(6), 0))
         self.gap()
 
         look = Card(self.body, 'Appearance')

@@ -1,0 +1,504 @@
+"""The hub: owns devices, settings and live state, with or without a window.
+
+Threads:
+- main thread (Tk mainloop, or the headless runner) calls :meth:`Hub.pump`
+  every ~100 ms. Settings are only *changed* there.
+- PiShock service thread, one Bluetooth thread per DG-LAB device, and the
+  external-control thread (API, OSC, scenes; see ``server.py``).
+
+Control sources feed per-output mixers (highest level wins): ``intiface``,
+``api:<n>``, ``osc`` and ``scene``. External sources may only drive outputs
+the user allowed with "Allow external control"; Intiface keeps using "Expose".
+Nothing here ever sends a PiShock STOP.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import queue
+import threading
+import time
+from dataclasses import replace
+
+from .. import __version__
+from ..dglab_connection import DGMultiConnectionManager, RememberedDevice
+from ..dglab_output import OutputOptions, COYOTE3, OPOSSUM
+from ..dglab_pawprint import PAWPRINT, cmd_light, COLORS
+from ..dglab_patterns import ChannelProfile, replace_pattern
+from ..dglab_virtual import VIRTUAL_MODELS
+from ..models import MODES, MAX_DURATION_MS, Settings, config_directory, save_settings
+from ..service import BridgeService
+from .bus import EventBus
+from .ids import OutputId, dglab_output, norm_address, parse_sensor, pishock_output, sensor_id
+
+
+def append_log_file(message: str, source: str = 'app') -> None:
+    """Append to bridge.log (rotated at 1 MB). Never pass credentials here."""
+    try:
+        path = config_directory() / 'bridge.log'
+        path.parent.mkdir(exist_ok=True, parents=True)
+        if path.exists() and path.stat().st_size > 1_000_000:
+            path.replace(path.with_suffix('.old.log'))
+        with path.open('a', encoding='utf-8') as handle:
+            handle.write(f'[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] [{source}] {message}\n')
+    except OSError:
+        pass
+
+
+def percent_to_level(percent) -> int:
+    """API/OSC/scene percent (0..100) → Intiface-style step 0..20 (5 % steps)."""
+    value = float(percent)
+    if value != value:  # NaN
+        raise ValueError('Level must be a number')
+    return max(0, min(20, round(value / 5)))
+
+
+class Hub:
+    def __init__(self, settings: Settings, *, dg_factory=DGMultiConnectionManager, service_factory=BridgeService,
+                 settings_path=None):
+        self.settings = settings
+        self.settings_path = settings_path
+        self.service_factory = service_factory
+        self.bus = EventBus()
+        self.lock = threading.RLock()
+        self.dg_events: queue.Queue = queue.Queue()   # raw events from DG-LAB workers
+        self._internal: queue.Queue = queue.Queue()
+        remembered = []
+        for item in settings.dglab_remembered_devices:
+            try:
+                remembered.append(RememberedDevice.parse(item))
+            except (ValueError, KeyError, TypeError):
+                pass
+        self.ble_manager = dg_factory(self.dg_events, remembered, settings.dglab_auto_connect)
+        self.service: BridgeService | None = None
+        self.stopping_thread: threading.Thread | None = None
+        self.api_key = ''
+        # live state (read by the UI and the API)
+        self.pishock_text, self.pishock_kind = 'Not connected', 'off'
+        self.shocker_sessions: dict[tuple[str, str], str] = {}
+        self.shocker_activity: dict[tuple[str, str], tuple[str, bool, float]] = {}
+        self.dg_status: dict[str, str] = {}
+        self.dg_output_note: dict[str, str] = {}
+        self.dg_frame: dict[str, dict] = {}
+        self.dg_frame_time: dict[str, float] = {}
+        self.dg_intiface: dict[tuple[str, str], str] = {}
+        self.sensors: dict[str, dict] = {}
+        # Temporary waveform choices from API/scenes: (address, channel) -> (source, profile)
+        self.pattern_overrides: dict[tuple[str, str], tuple[str, ChannelProfile]] = {}
+        self.server = None   # ExternalServer, created by start()
+        self.save_error: str | None = None
+
+    # ------------------------------------------------------------------ lifecycle
+    def start(self):
+        self.push()
+        self.ble_manager.start()
+
+    def ensure_server(self, force: bool = False):
+        """Start the external-control thread when API/OSC is on (or a scene is played)."""
+        with self.lock:
+            if self.server is None and (force or self.settings.api_enabled or self.settings.osc_enabled):
+                from .server import ExternalServer
+                self.server = ExternalServer(self)
+                self.server.start()
+            return self.server
+
+    def play_scene(self, scene: dict):
+        """Start a scene from the UI / headless runner → concurrent future of the status."""
+        server = self.ensure_server(force=True)
+        return server.call(server.player.play(scene))
+
+    def stop_scene(self):
+        if self.server is not None and self.server.player is not None:
+            return self.server.call(self.server.player.stop('stopped'))
+        return None
+
+    def release_all_external(self):
+        """Panic button for external control: stop the scene, drop every API/OSC/scene level."""
+        self.stop_scene()
+        if self.server is not None:
+            for source in list(self.server.held):
+                self.server.held[source].levels.clear()
+        for source in ['scene', 'osc', *(self.server.clients if self.server else ())]:
+            self.release(source)
+            self.clear_patterns(source)
+        with self.lock:
+            self.pattern_overrides.clear()
+            self.push()
+        self.log('All external levels released (no PiShock STOP is sent)', source='hub')
+
+    def shutdown(self, wait: float = 2.5):
+        if self.server is not None:
+            self.server.stop()
+            self.server = None
+        self.ble_manager.shutdown(wait=wait)
+        if self.service:
+            self.service.stop()
+            self.service = None
+
+    def log(self, text: str, source: str = 'hub', level: str = 'info'):
+        self.bus.publish('hub.log', {'text': text, 'source': source, 'level': level})
+
+    # ------------------------------------------------------------------ settings
+    def save(self, push: bool = True) -> bool:
+        with self.lock:
+            try:
+                save_settings(self.settings, self.settings_path)
+            except (ValueError, OSError) as exc:
+                self.save_error = str(exc)
+                return False
+            self.save_error = None
+            if push:
+                self.push()
+            return True
+
+    def push(self):
+        """Apply settings + temporary overrides to running devices (any thread)."""
+        with self.lock:
+            if self.service:
+                self.service.update_settings()
+            external = {}
+            for address in self.ble_manager.devices:
+                channels = [ch for ch in ('A', 'B')
+                            if self.settings.external_allowed(dglab_output(address, ch).settings_key)]
+                if channels:
+                    external[address] = channels
+            self.ble_manager.configure_outputs(
+                self.settings.dglab_enabled, self.settings.intiface_url, self.dglab_options(),
+                external=external, pawprint=self.settings.pawprint)
+            if self.server is not None:
+                self.server.reconfigure()
+            elif self.settings.api_enabled or self.settings.osc_enabled:
+                self.ensure_server()
+
+    def saved_profile(self, address: str, channel: str) -> ChannelProfile:
+        saved = self.settings.dglab_patterns.get(address, {}).get(channel)
+        if saved:
+            try:
+                return ChannelProfile.parse(saved)
+            except (ValueError, TypeError):
+                pass
+        device = self.ble_manager.devices.get(address)
+        if device and device.kind == COYOTE3:
+            return ChannelProfile(amplitude=self.settings.dglab_coyote_waveform,
+                                  frequency=self.settings.dglab_coyote_frequency,
+                                  strength=self.settings.dglab_coyote_strength)
+        return ChannelProfile()
+
+    def active_profile(self, address: str, channel: str) -> ChannelProfile:
+        override = self.pattern_overrides.get((address, channel))
+        return override[1] if override else self.saved_profile(address, channel)
+
+    def dglab_options(self) -> dict:
+        options = {}
+        for address, device in list(self.ble_manager.devices.items()):
+            models = {}
+            if device.kind in VIRTUAL_MODELS:
+                models = {ch: self.settings.model_letter(f'dg:{address}:{ch}', VIRTUAL_MODELS[device.kind][ch][0])
+                          for ch in ('A', 'B')}
+            options[address] = OutputOptions(
+                self.settings.dglab_coyote_strength, self.settings.dglab_coyote_frequency,
+                self.settings.dglab_coyote_waveform,
+                profiles={ch: self.active_profile(address, ch) for ch in ('A', 'B')}, models=models)
+        return options
+
+    def set_external(self, output: OutputId, allowed: bool):
+        """User toggle: may API/OSC/scenes drive this output? (main thread)"""
+        self.settings.set_external(output.settings_key, allowed)
+        if not allowed:
+            self._release_output(output, keep='intiface')
+            self._clear_overrides(lambda key, src: key == (output.device, output.channel))
+        self.save()
+        self.log(f'External control {"allowed" if allowed else "turned off"} for {self.output_name(output)}',
+                 source='hub')
+
+    # ------------------------------------------------------------------ PiShock
+    @property
+    def pishock_running(self) -> bool:
+        return bool(self.service and self.service.running)
+
+    def connect_pishock(self, api_key: str) -> bool:
+        if self.pishock_running or (self.stopping_thread and self.stopping_thread.is_alive()):
+            return False
+        self.api_key = api_key
+        self.service = self.service_factory(self.settings, api_key)
+        self.service.start()
+        self.set_pishock('Connecting…', 'busy')
+        return True
+
+    def disconnect_pishock(self):
+        service = self.service
+        self.service = None
+        if service is None:
+            return
+        self.set_pishock('Disconnecting…', 'busy')
+
+        def work():
+            service.stop()
+            self._internal.put(('pishock-stopped', None))
+
+        self.stopping_thread = threading.Thread(target=work, daemon=True, name='PiShockStop')
+        self.stopping_thread.start()
+
+    def set_pishock(self, text: str, kind: str):
+        self.pishock_text, self.pishock_kind = text, kind
+        self.bus.publish('pishock.state', {'text': text, 'kind': kind})
+
+    # ------------------------------------------------------------------ event pump
+    # The window drains the queues itself (it has UI bookkeeping of its own) and
+    # hands each event to observe_*; the headless runner calls pump().
+    def observe_dg(self, kind, data):
+        self._dg_event(kind, data, bookkeeping=False)
+
+    def observe_pishock(self, kind, data):
+        self._pishock_event(kind, data, bookkeeping=False)
+
+    def pump(self, limit: int = 400):
+        """Drain worker queues, update state, publish on the bus. Main thread only."""
+        while True:
+            try:
+                kind, data = self._internal.get_nowait()
+            except queue.Empty:
+                break
+            if kind == 'pishock-stopped':
+                self.shocker_sessions.clear()
+                self.set_pishock('Not connected', 'off')
+                self.bus.publish('pishock.stopped', {'reason': 'disconnected'})
+        for _ in range(limit):
+            try:
+                kind, data = self.dg_events.get_nowait()
+            except queue.Empty:
+                break
+            self._dg_event(kind, data)
+        service = self.service
+        if service is not None:
+            for _ in range(limit):
+                try:
+                    kind, data = service.events.get_nowait()
+                except queue.Empty:
+                    break
+                self._pishock_event(kind, data)
+            if not service.running and service.events.empty() and self.service is service:
+                self.service = None   # ended by itself (e.g. wrong credentials)
+                self.shocker_sessions.clear()
+                self.set_pishock('Not connected', 'off')
+                self.bus.publish('pishock.stopped', {'reason': 'ended'})
+
+    def _dg_event(self, kind, data, bookkeeping: bool = True):
+        if kind == 'remembered' and bookkeeping:
+            self.ble_manager.confirm(data)
+            address = norm_address(data.address)
+            updated = {norm_address(r['address']): r for r in self.settings.dglab_remembered_devices}
+            updated[address] = data.serialize()
+            self.settings.dglab_remembered_devices = list(updated.values())
+            self.settings.dglab_remembered = {}
+            self.settings.dglab_auto_connect = True
+            self.ble_manager.set_auto_connect(True)
+            self.save()
+            self.log(f'Remembered {data.label}', source='dglab')
+        elif kind == 'device-status':
+            address, state = data
+            self.dg_status[norm_address(address)] = state
+            if state != 'Connected' and norm_address(address) in self.sensors:
+                self.sensors[norm_address(address)]['connected'] = False
+        elif kind == 'output-state':
+            address, note = data
+            self.dg_output_note[norm_address(address)] = note
+        elif kind == 'output-frame':
+            address, frame = data
+            address = norm_address(address)
+            self.dg_frame[address] = frame
+            self.dg_output_note.pop(address, None)
+            self.dg_frame_time[address] = time.monotonic()
+        elif kind == 'intiface-state':
+            address, channel, state = data
+            self.dg_intiface[(norm_address(address), channel)] = state
+        elif kind == 'pawprint':
+            address, sub, payload = data
+            address = norm_address(address)
+            info = self.sensors.setdefault(address, {'connected': True, 'pressed': False, 'battery': None,
+                                                     'reading': None, 'moving': False})
+            info['connected'] = True
+            if sub == 'status':
+                info['battery'] = payload.get('battery')
+            elif sub == 'button':
+                info['pressed'] = bool(payload.get('pressed'))
+            elif sub == 'motion':
+                info['moving'] = bool(payload.get('moving'))
+            elif sub == 'raw':
+                info['reading'] = payload
+                info['reading_time'] = time.monotonic()
+            self.bus.publish(f'pawprint.{sub}', {'sensor': sensor_id(address), **payload})
+            return
+        self.bus.publish(f'dglab.{kind}', data)
+
+    def _pishock_event(self, kind, data, bookkeeping: bool = True):
+        if kind == 'broker':
+            text = str(data)
+            state = ('ok' if text.startswith('Connected') else
+                     'busy' if text.startswith(('Authenticating', 'Reconnecting', 'Connecting')) else 'off')
+            self.pishock_text, self.pishock_kind = {'Disconnected': 'Not connected'}.get(text, text), state
+        elif kind == 'intiface-session':
+            self.shocker_sessions[(data['uid'], data['mode'])] = data['state']
+        elif kind == 'command':
+            self.shocker_activity[(data['uid'], data['mode'])] = (data['text'], data['ok'], time.monotonic())
+        elif kind == 'userid' and bookkeeping:
+            self.settings.user_id = int(data)
+            self.save(push=False)
+        elif kind == 'devices' and bookkeeping:
+            self.save(push=False)
+        self.bus.publish(f'pishock.{kind}', data)
+
+    # ------------------------------------------------------------------ catalogue
+    def output_name(self, output: OutputId) -> str:
+        if output.family == 'pishock':
+            device = next((d for d in self.settings.devices if d.uid == output.device), None)
+            return f'{device.name if device else output.device} / {output.channel}'
+        device = self.ble_manager.devices.get(output.device)
+        return f'{device.label if device else output.device} / channel {output.channel}'
+
+    def all_outputs(self) -> list[OutputId]:
+        result = [pishock_output(d.uid, mode) for d in self.settings.devices for mode in MODES]
+        for address, device in list(self.ble_manager.devices.items()):
+            if device.kind in (OPOSSUM, COYOTE3):
+                result += [dglab_output(address, ch) for ch in ('A', 'B')]
+        return result
+
+    def describe_outputs(self) -> list[dict]:
+        items = []
+        for output in self.all_outputs():
+            entry = {'id': output.public, 'family': output.family, 'name': self.output_name(output),
+                     'allowed': self.settings.external_allowed(output.settings_key)}
+            if output.family == 'pishock':
+                device = next(d for d in self.settings.devices if d.uid == output.device)
+                entry.update(kind=f'PiShock {output.channel}', paused=device.paused,
+                             ready=bool(self.service and self.service.broker and self.service.broker.connected),
+                             exposed_to_intiface=self.settings.is_enabled(output.device, output.channel),
+                             accepts=['set', 'pulse'] if output.channel == 'vibration' else ['pulse', 'set'])
+            else:
+                device = self.ble_manager.devices[output.device]
+                frame = self.dg_frame.get(output.device)
+                fresh = frame and time.monotonic() - self.dg_frame_time.get(output.device, 0) <= 2
+                entry.update(kind=device.kind, ready=self.dg_status.get(output.device) == 'Connected',
+                             exposed_to_intiface=bool(self.settings.dglab_enabled.get(output.device, {})
+                                                      .get(output.channel)),
+                             level=(frame[output.channel]['level'] if fresh else 0),
+                             pattern=self.active_profile(output.device, output.channel).pattern,
+                             accepts=['set', 'pulse', 'pattern'])
+            items.append(entry)
+        return items
+
+    def describe_sensors(self) -> list[dict]:
+        items = []
+        for address, device in list(self.ble_manager.devices.items()):
+            if device.kind != PAWPRINT:
+                continue
+            info = self.sensors.get(address, {})
+            items.append({'id': sensor_id(address), 'kind': device.kind, 'name': device.label,
+                          'connected': self.dg_status.get(address) == 'Connected',
+                          'battery': info.get('battery'), 'pressed': info.get('pressed', False),
+                          'moving': info.get('moving', False), 'reading': info.get('reading')})
+        return items
+
+    # ------------------------------------------------------------------ external control (any thread)
+    def check_output(self, text: str) -> OutputId:
+        output = OutputId.parse(text)
+        if output not in self.all_outputs():
+            raise LookupError(f'No such output: {output.public}')
+        if not self.settings.external_allowed(output.settings_key):
+            raise PermissionError(f'External control is off for {output.public} '
+                                  '(turn on "Allow external control" in the app)')
+        return output
+
+    def set_level(self, output_text: str, source: str, percent) -> dict:
+        output = self.check_output(output_text)
+        level = percent_to_level(percent)
+        if output.family == 'pishock':
+            if not self.service or not self.service.mixer:
+                raise ConnectionError('PiShock is not connected')
+            self.service.set_level(output.device, output.channel, source, level)
+        else:
+            if not self.ble_manager.set_level(output.device, output.channel, source, level):
+                raise ConnectionError('DG-LAB controller is not available')
+        return {'output': output.public, 'level': level * 5}
+
+    def pishock_pulse(self, output: OutputId, intensity, seconds):
+        """Returns a concurrent future resolving to (sent, text)."""
+        if not self.service or not self.service.mixer:
+            raise ConnectionError('PiShock is not connected')
+        duration_ms = round(float(seconds) * 1000)
+        if not 0 < duration_ms <= MAX_DURATION_MS:
+            raise ValueError(f'Pulse length must be 0–{MAX_DURATION_MS / 1000:g} s')
+        future = self.service.pulse(output.device, output.channel, int(round(float(intensity))), duration_ms)
+        if future is None:
+            raise ConnectionError('PiShock is not connected')
+        return future
+
+    def release(self, source: str, output_text: str | None = None):
+        if output_text:
+            self._release_output(OutputId.parse(output_text), only=source)
+            return
+        if self.service:
+            self.service.release_source(source)
+        self.ble_manager.release_source(source)
+
+    def _release_output(self, output: OutputId, keep: str | None = None, only: str | None = None):
+        if output.family == 'pishock':
+            if self.service and self.service.mixer:
+                mixer = self.service.mixer
+                target = (output.device, output.channel)
+
+                async def drop():
+                    for src in list(mixer.sources(target)):
+                        if (only is None or src == only) and src != keep:
+                            await mixer.set(target, src, 0)
+                self.service.dispatch(drop(), 'Release')
+        else:
+            manager = self.ble_manager.managers.get(output.device)
+            if manager is not None and hasattr(manager, 'sources'):
+                for src in list(manager.sources.get(output.channel, {})):
+                    if (only is None or src == only) and src != keep:
+                        manager.set_level(output.channel, src, 0)
+
+    def set_pattern(self, output_text: str, source: str, pattern: str | None, amplitude=None) -> dict:
+        """Temporarily switch a DG-LAB channel's waveform (not saved). None = back to saved."""
+        output = self.check_output(output_text)
+        if output.family != 'dglab':
+            raise ValueError('Waveforms apply to DG-LAB outputs only')
+        key = (output.device, output.channel)
+        with self.lock:
+            if pattern is None:
+                self.pattern_overrides.pop(key, None)
+            else:
+                profile = replace_pattern(self.saved_profile(*key), pattern)
+                if amplitude is not None:
+                    profile = replace(profile, amplitude=max(0, min(100, int(round(float(amplitude))))))
+                profile.validate()
+                self.pattern_overrides[key] = (source, profile)
+            self.push()
+        self.bus.publish('dglab.pattern', {'output': output.public, 'pattern': pattern, 'source': source})
+        return {'output': output.public, 'pattern': self.active_profile(*key).pattern}
+
+    def clear_patterns(self, source: str):
+        self._clear_overrides(lambda key, src: src == source)
+
+    def _clear_overrides(self, match):
+        with self.lock:
+            keys = [k for k, (src, _p) in self.pattern_overrides.items() if match(k, src)]
+            for key in keys:
+                self.pattern_overrides.pop(key, None)
+            if keys:
+                self.push()
+
+    def sensor_light(self, sensor_text: str, color: str, blink: str | None = None, speed: str = 'slow') -> dict:
+        address = parse_sensor(sensor_text)
+        if address not in self.ble_manager.devices:
+            raise LookupError(f'No such sensor: {sensor_text}')
+        if color not in COLORS or (blink is not None and blink not in COLORS):
+            raise ValueError(f'Colours: {", ".join(COLORS)}')
+        packet = cmd_light(COLORS[color], COLORS[blink] if blink else None, speed if blink else None)
+        if not self.ble_manager.sensor_command(address, packet):
+            raise ConnectionError('Pawprint is not connected')
+        return {'sensor': sensor_id(address), 'color': color}
+
+    def snapshot(self) -> dict:
+        return {'version': __version__, 'outputs': self.describe_outputs(), 'sensors': self.describe_sensors(),
+                'pishock': {'state': self.pishock_text, 'connected': self.pishock_kind == 'ok'}}

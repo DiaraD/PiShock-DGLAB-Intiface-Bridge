@@ -57,6 +57,10 @@ class Controller:
             self.states[shocker.uid] = OutputState()
         return self.states[shocker.uid]
 
+    def allowed(self, uid: str, mode: str) -> bool:
+        """Exposed to Intiface, or allowed for external control (API/OSC/scenes)."""
+        return self.settings.is_enabled(uid, mode) or self.settings.external_allowed(f"{uid}:{mode}")
+
     def _duration(self, ms: int) -> int:
         """Configured duration, capped by "Max duration" (0 = no extra cap)."""
         cap = int(self.settings.max_pulse_ms)
@@ -162,7 +166,7 @@ class Controller:
         if mode not in MODES or not (0 <= level <= 20):
             return
         state = self._state(shocker)
-        if not self.settings.is_enabled(shocker.uid, mode) or shocker.paused:
+        if not self.allowed(shocker.uid, mode) or shocker.paused:
             return
         if mode == "vibration":
             # Never preempt an already accepted fixed-duration shock merely
@@ -192,7 +196,7 @@ class Controller:
         async with state.lock:
             if not self.broker.connected:
                 return
-            if not self.settings.is_enabled(shocker.uid, mode):
+            if not self.allowed(shocker.uid, mode):
                 return
             # The three virtual devices share one physical shocker. A beep
             # must not abort a fixed-duration shock via a mode-switch STOP.
@@ -364,7 +368,7 @@ class Controller:
 
     def _vibration_is_fresh(self, shocker: Shocker, state: OutputState) -> bool:
         return (state.vib_desired > 0 and
-                self.settings.is_enabled(shocker.uid, "vibration") and not shocker.paused and
+                self.allowed(shocker.uid, "vibration") and not shocker.paused and
                 self.broker.connected and
                 time.monotonic() - state.vib_last_input <= 2.5)
 
@@ -393,6 +397,70 @@ class Controller:
             self.emit("log", f"TEST VIBRATION -> {shocker.uid}: 50% for {duration}ms "
                              "(broker ACK only, no hardware confirmation)")
             self._report(shocker, "vibration", f"Test 50% for {duration / 1000:g}s · ACK")
+
+    async def pulse(self, shocker: Shocker, mode: str, intensity: int, duration_ms: int) -> tuple[bool, str]:
+        """One explicit command from the API, OSC or a scene.
+
+        Same rules as Intiface input: authorisation, pause, max shock, duration
+        cap, cooldowns, the 0.8 s spacing between commands to one shocker, and a
+        running shock is never pre-empted. Never sends a STOP. Returns (sent, text).
+        """
+        from .models import MAX_DURATION_MS
+        if mode not in MODES:
+            return False, "unknown mode"
+        if not self.allowed(shocker.uid, mode):
+            return False, "external control is not allowed for this output"
+        if shocker.paused:
+            return False, "shocker is paused in PiShock"
+        if not self.broker.connected:
+            return False, "PiShock is not connected"
+        intensity = max(0, min(100, int(intensity)))
+        if mode == "shock":
+            intensity = min(intensity, self.settings.max_shock_percent)
+        elif mode == "beep":
+            intensity = 0
+        duration = self._duration(max(0, min(MAX_DURATION_MS, int(duration_ms))))
+        if duration <= 0:
+            self._not_sent(shocker, mode, "duration is 0 s")
+            return False, "duration is 0 s"
+        if mode != "beep" and intensity <= 0:
+            return False, "intensity is 0 %" + (" (max shock)" if mode == "shock" else "")
+        state = self._state(shocker)
+        self._cancel_vibration(state)
+        async with state.lock:
+            if not self.broker.connected:
+                return False, "PiShock is not connected"
+            now = time.monotonic()
+            reason = None
+            if state.active_mode == "shock":
+                reason = "fixed-duration shock in progress"
+            elif mode == "shock" and now - state.last_shock_at < self.settings.shock_cooldown_ms / 1000:
+                reason = "shock cooldown"
+            elif mode == "beep" and now - state.last_beep_at < self.settings.beep_cooldown_ms / 1000:
+                reason = "beep cooldown"
+            elif mode == "vibration" and now - state.vib_last_sent < self.settings.vibration_gap_ms / 1000:
+                reason = "vibration cooldown"
+            elif now - state.last_output_at < 0.8:
+                reason = "rate limit (0.8 s between commands)"
+            if reason:
+                self._suppressed(state, shocker, mode, reason)
+                return False, reason
+            self._cancel_timer(state)
+            state.active_mode = mode
+            state.last_output_at = now
+            if mode == "shock":
+                state.last_shock_at = now
+            elif mode == "beep":
+                state.last_beep_at = now
+            else:
+                state.vib_last_sent = now
+            state.stop_task = asyncio.create_task(self._deadline_stop(shocker, state, mode, duration))
+            await self.broker.publish(shocker, mode, intensity, duration)
+            text = (f"Beep {duration / 1000:g}s · ACK" if mode == "beep"
+                    else f"{intensity}% for {duration / 1000:g}s · ACK")
+            self.emit("log", f"{shocker.name} / {mode}: external pulse {text} (broker ACK only)")
+            self._report(shocker, mode, text)
+            return True, text
 
     async def _deadline_stop(self, shocker: Shocker, state: OutputState, mode: str, duration: int):
         try:

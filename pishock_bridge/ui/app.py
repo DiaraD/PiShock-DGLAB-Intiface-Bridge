@@ -24,14 +24,13 @@ from tkinter import ttk, messagebox
 
 from .. import __version__
 from ..models import MODES, LOVENSE_MODELS, Settings, Shocker, config_directory, load_settings_or_default, save_settings
-from ..dglab_virtual import VIRTUAL_MODELS
 from ..credentials import load_api_key, store_api_key, clear_api_key
 from ..service import BridgeService
 from ..intiface import probe_intiface
 from ..dglab_ble import diagnose_dglab, compare_scans, summarize_observation
 from ..dglab_connection import DGMultiConnectionManager, RememberedDevice
-from ..dglab_output import OutputOptions, COYOTE3
 from ..dglab_patterns import ChannelProfile
+from ..hub import Hub
 from . import theme
 from .theme import C, F, S
 from .widgets import NavButton, StatusPill
@@ -81,27 +80,34 @@ class MainWindow:
         theme.apply_theme(root, dark=self.settings.ui_dark)
         self._initial_geometry()
 
+        # The hub owns devices, settings and live state; this window is one of its
+        # clients (the API, OSC and scene player are the others).
+        self.hub = Hub(self.settings, dg_factory=DGMultiConnectionManager)
+        self.bus_events = self.hub.bus.subscribe()
+
         # ---- runtime state (survives a UI rebuild, e.g. theme switch) ----
-        self.service: BridgeService | None = None
         self.stopping_thread: threading.Thread | None = None
         self.listeners: dict[str, list] = {}
         self.log_entries: deque = deque(maxlen=1500)
         self.last_error = ''
         self.pishock_text, self.pishock_kind = 'Not connected', 'off'
         self.intiface_text = 'Idle'
-        self.shocker_activity: dict[tuple[str, str], tuple[str, bool, float]] = {}
-        self.shocker_sessions: dict[tuple[str, str], str] = {}
-        self.dg_status: dict[str, str] = {}
-        self.dg_output_note: dict[str, str] = {}
-        self.dg_frame: dict[str, dict] = {}
-        self.dg_frame_time: dict[str, float] = {}
-        self.dg_intiface: dict[tuple[str, str], str] = {}
+        hub = self.hub   # shared dicts: the hub and the window see the same live state
+        self.shocker_activity = hub.shocker_activity
+        self.shocker_sessions = hub.shocker_sessions
+        self.dg_status = hub.dg_status
+        self.dg_output_note = hub.dg_output_note
+        self.dg_frame = hub.dg_frame
+        self.dg_frame_time = hub.dg_frame_time
+        self.dg_intiface = hub.dg_intiface
+        self.sensors = hub.sensors
+        self.server_status: dict = {}
         self.dg_live_profiles: dict[tuple[str, str], ChannelProfile] = {}
         self.dg_commit_jobs: dict[tuple[str, str], str] = {}
         self.dg_selected: str | None = None
         self.dg_channel = 'A'
         self.ble_scan_events: queue.Queue = queue.Queue()
-        self.ble_connection_events: queue.Queue = queue.Queue()
+        self.ble_connection_events: queue.Queue = hub.dg_events
         self.probe_events: queue.Queue = queue.Queue()
         self.ui_events: queue.Queue = queue.Queue()
         self.ble_scan_running = False
@@ -134,17 +140,7 @@ class MainWindow:
             self.vars[key].trace_add('write', lambda *_: self._mark_dirty())
         self.form_dirty = False
 
-        remembered = []
-        for item in self.settings.dglab_remembered_devices:
-            try:
-                remembered.append(RememberedDevice.parse(item))
-            except (ValueError, KeyError, TypeError):
-                pass
-        self.ble_manager = DGMultiConnectionManager(
-            self.ble_connection_events, remembered, self.settings.dglab_auto_connect)
-        self.ble_manager.configure_outputs(
-            self.settings.dglab_enabled, self.settings.intiface_url, self.dglab_options())
-        self.ble_manager.start()
+        self.hub.start()
         if self.ble_manager.devices:
             self.dg_selected = next(iter(self.ble_manager.devices))
 
@@ -161,6 +157,8 @@ class MainWindow:
                      'installs does not overwrite saved settings).', source='pishock')
         self.root.after(100, self._poll_events)
         self.root.after(1000, self._tick)
+        if self.settings.pishock_autoconnect and self.saved_key and self.settings.username:
+            self.root.after(600, self.connect_pishock)
         self.root.after(100, self._animate)
         self.root.protocol('WM_DELETE_WINDOW', self.close)
 
@@ -183,7 +181,7 @@ class MainWindow:
 
     def build_ui(self):
         from .pages import (DashboardPage, PiShockPage, DGLabPage, WaveformsPage, IntifacePage, LogPage,
-                            SettingsPage)
+                            SettingsPage, ControlPage, ScenesPage)
         for child in self.root.winfo_children():
             child.destroy()
         self.listeners.clear()
@@ -205,12 +203,13 @@ class MainWindow:
         names = tk.Frame(brand, bg=C.sidebar)
         names.pack(side='left', padx=(S(10), 0))
         tk.Label(names, text='Bridge', bg=C.sidebar, fg=C.text, font=F.title).pack(anchor='w')
-        tk.Label(names, text='PiShock · DG-LAB → Intiface', bg=C.sidebar, fg=C.faint,
+        tk.Label(names, text='PiShock · DG-LAB · API · OSC', bg=C.sidebar, fg=C.faint,
                  font=F.tiny).pack(anchor='w')
         self.nav: dict[str, NavButton] = {}
         for name, icon, text in (('dashboard', '◉', 'Dashboard'), ('pishock', '⚡', 'PiShock'),
                                  ('dglab', '⦿', 'DG-LAB devices'), ('waveforms', '∿', 'Waveforms'),
-                                 ('intiface', '⇄', 'Intiface'), ('log', '☰', 'Activity log')):
+                                 ('intiface', '⇄', 'Intiface'), ('control', '⌘', 'Control'),
+                                 ('scenes', '▶', 'Scenes'), ('log', '☰', 'Activity log')):
             button = NavButton(side, icon, text, lambda n=name: self.show_page(n))
             button.pack(fill='x')
             self.nav[name] = button
@@ -263,6 +262,8 @@ class MainWindow:
             'dglab': DGLabPage(self, self.page_host),
             'waveforms': WaveformsPage(self, self.page_host),
             'intiface': IntifacePage(self, self.page_host),
+            'control': ControlPage(self, self.page_host),
+            'scenes': ScenesPage(self, self.page_host),
             'log': LogPage(self, self.page_host),
             'settings': SettingsPage(self, self.page_host),
         }
@@ -271,7 +272,8 @@ class MainWindow:
         self.refresh_header()
 
     TITLES = {'dashboard': 'Dashboard', 'pishock': 'PiShock', 'dglab': 'DG-LAB devices',
-              'waveforms': 'Waveforms', 'intiface': 'Intiface', 'log': 'Activity log', 'settings': 'Settings'}
+              'waveforms': 'Waveforms', 'intiface': 'Intiface', 'control': 'Control (API · OSC)',
+              'scenes': 'Scenes', 'log': 'Activity log', 'settings': 'Settings'}
 
     def show_page(self, name: str):
         self.page_name = name
@@ -380,6 +382,19 @@ class MainWindow:
             self.form_dirty = True
             self.emit('form-dirty', True)
 
+    # ---- hub-owned objects, kept as attributes for the pages (and tests) ----
+    @property
+    def service(self) -> BridgeService | None:
+        return self.hub.service
+
+    @service.setter
+    def service(self, value):
+        self.hub.service = value
+
+    @property
+    def ble_manager(self):
+        return self.hub.ble_manager
+
     def persist(self, push: bool = True) -> bool:
         """Save non-secret settings as they are now (no form parsing)."""
         try:
@@ -388,10 +403,7 @@ class MainWindow:
             self.set_error(f'Settings could not be saved: {exc}')
             return False
         if push:
-            if self.service:
-                self.service.update_settings()
-            self.ble_manager.configure_outputs(
-                self.settings.dglab_enabled, self.settings.intiface_url, self.dglab_options())
+            self.hub.push()
         return True
 
     def parse_form(self, quiet: bool = False) -> bool:
@@ -523,6 +535,7 @@ class MainWindow:
 
     def set_pishock(self, text: str, kind: str):
         self.pishock_text, self.pishock_kind = text, kind
+        self.hub.set_pishock(text, kind)
         self.refresh_header()
         self.emit('pishock')
 
@@ -597,32 +610,10 @@ class MainWindow:
 
     # ------------------------------------------------------------- DG-LAB
     def dglab_options(self):
-        options = {}
-        for address in self.ble_manager.devices if hasattr(self, 'ble_manager') else ():
-            device = self.ble_manager.devices[address]
-            models = {}
-            if device.kind in VIRTUAL_MODELS:
-                models = {ch: self.settings.model_letter(f'dg:{address}:{ch}', VIRTUAL_MODELS[device.kind][ch][0])
-                          for ch in ('A', 'B')}
-            options[address] = OutputOptions(
-                self.settings.dglab_coyote_strength, self.settings.dglab_coyote_frequency,
-                self.settings.dglab_coyote_waveform,
-                profiles={ch: self.saved_profile(address, ch) for ch in ('A', 'B')}, models=models)
-        return options
+        return self.hub.dglab_options()
 
     def saved_profile(self, address: str, channel: str) -> ChannelProfile:
-        saved = self.settings.dglab_patterns.get(address, {}).get(channel)
-        if saved:
-            try:
-                return ChannelProfile.parse(saved)
-            except (ValueError, TypeError):
-                pass
-        device = self.ble_manager.devices.get(address) if hasattr(self, 'ble_manager') else None
-        if device and device.kind == COYOTE3:
-            return ChannelProfile(amplitude=self.settings.dglab_coyote_waveform,
-                                  frequency=self.settings.dglab_coyote_frequency,
-                                  strength=self.settings.dglab_coyote_strength)
-        return ChannelProfile()
+        return self.hub.saved_profile(address, channel)
 
     def profile(self, address: str, channel: str) -> ChannelProfile:
         """Current profile including un-committed edits (for previews)."""
@@ -664,6 +655,79 @@ class MainWindow:
         self.persist()
         self.emit('dg-exposure', address, channel)
         self.emit('dg-live')
+
+    # ------------------------------------------------------------- external control (API / OSC / scenes)
+    def set_external(self, output_text: str, value: bool):
+        from ..hub.ids import OutputId
+        self.hub.set_external(OutputId.parse(output_text), bool(value))
+        self.emit('external')
+
+    def apply_control_settings(self, **changes) -> bool:
+        """Validate and save API/OSC settings in one go; the server follows at once."""
+        from ..hub.server import new_token
+        candidate = replace(self.settings)
+        for key, value in changes.items():
+            setattr(candidate, key, value)
+        if candidate.api_enabled and not candidate.api_token:
+            candidate.api_token = new_token()
+        try:
+            candidate.validate()
+        except ValueError as exc:
+            self.set_error(f'Not saved: {exc}')
+            return False
+        for key in (*changes, 'api_token'):
+            setattr(self.settings, key, getattr(candidate, key))
+        self.clear_error()
+        ok = self.persist()
+        self.emit('server')
+        return ok
+
+    def new_api_token(self):
+        from ..hub.server import new_token
+        self.apply_control_settings(api_token=new_token())
+        self.log('New API token created; clients using the old one were disconnected', source='api')
+
+    def set_autoconnect(self, value: bool):
+        self.settings.pishock_autoconnect = bool(value)
+        self.persist(push=False)
+
+    def release_all_external(self):
+        self.hub.release_all_external()
+        self.emit('scene', 'scene.state', {'playing': False})
+
+    def sensor_light(self, address: str, colour: str):
+        from ..hub.ids import sensor_id
+        try:
+            self.hub.sensor_light(sensor_id(address), colour)
+        except (ValueError, LookupError, ConnectionError) as exc:
+            self.log(f'Pawprint light: {exc}', source='dglab', level='warn')
+
+    def play_scene_file(self, name: str):
+        from ..hub.scenes import load_scene_file, SceneError
+        try:
+            scene = load_scene_file(name)
+            future = self.hub.play_scene(scene)
+        except (SceneError, ConnectionError) as exc:
+            self.set_error(f'Scene not started: {exc}')
+            return
+
+        def done(f):
+            exc = f.exception()
+            if exc is not None:
+                self.ui_events.put(('scene-error', f'Scene not started: {exc}'))
+        future.add_done_callback(done)
+
+    def stop_scene(self):
+        self.hub.stop_scene()
+
+    def signal_scene(self, name: str):
+        server = self.hub.server
+        if server is not None and server.player is not None and server.loop is not None:
+            server.loop.call_soon_threadsafe(server.player.signal, name)
+
+    def scene_status(self) -> dict:
+        server = self.hub.server
+        return server.player.status() if server is not None and server.player is not None else {'playing': False}
 
     def dg_connected(self, address: str) -> bool:
         return self.dg_status.get(address) == 'Connected'
@@ -850,12 +914,30 @@ class MainWindow:
             self.root.after(120, self._poll_events)
 
     def _drain(self):
+        for _ in range(2000):   # hub bus: logs and state from the API, OSC and scenes
+            try:
+                topic, data = self.bus_events.get_nowait()
+            except queue.Empty:
+                break
+            if topic == 'hub.log':
+                self.log(data['text'], source=data.get('source', 'hub'), level=data.get('level', 'info'))
+            elif topic == 'hub.server':
+                self.server_status = data
+                self.emit('server')
+            elif topic.startswith('scene.'):
+                if topic == 'scene.error':
+                    self.log(f'Scene "{data["name"]}" step {data["step"]}: {data["error"]}', source='scene',
+                             level='error')
+                self.emit('scene', topic, data)
         while True:
             try:
                 kind, data = self.ui_events.get_nowait()
             except queue.Empty:
                 break
-            if kind == 'pishock-stopped':
+            if kind == 'scene-error':
+                self.set_error(data)
+                self.log(data, source='scene', level='error')
+            elif kind == 'pishock-stopped':
                 self.shocker_sessions.clear()
                 self.set_pishock('Not connected', 'off')
                 self.emit('shockers')
@@ -882,6 +964,7 @@ class MainWindow:
                 kind, data = self.ble_connection_events.get_nowait()
             except queue.Empty:
                 break
+            self.hub.observe_dg(kind, data)
             if kind == 'remembered':
                 self.ble_manager.confirm(data)
                 address = norm(data.address)
@@ -913,6 +996,8 @@ class MainWindow:
             elif kind == 'intiface-state':
                 address, channel, state = data
                 self.dg_intiface[(norm(address), channel)] = state
+                changed_live = True
+            elif kind == 'pawprint':
                 changed_live = True
             elif kind == 'status':
                 self.log(data, source='dglab', level=self._classify(data))
@@ -947,6 +1032,7 @@ class MainWindow:
                 self.emit('shockers')
 
     def _service_event(self, kind: str, data):
+        self.hub.observe_pishock(kind, data)
         if kind == 'broker':
             text = str(data)
             state = ('ok' if text.startswith('Connected') else
@@ -1013,10 +1099,7 @@ class MainWindow:
         except tk.TclError:
             pass
         # Close Bluetooth links cleanly so controllers can advertise again at once.
-        self.ble_manager.shutdown(wait=2.5)
-        if self.service:
-            self.service.stop()
-            self.service = None
+        self.hub.shutdown(wait=2.5)
         self.root.destroy()
 
 

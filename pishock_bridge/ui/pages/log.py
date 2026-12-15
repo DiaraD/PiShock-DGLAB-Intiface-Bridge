@@ -8,7 +8,8 @@ from ..theme import C, F, S
 from .base import Page
 
 FILTERS = (('all', 'All'), ('problems', 'Problems'), ('pishock', 'PiShock'), ('dglab', 'DG-LAB'),
-           ('intiface', 'Intiface'))
+           ('intiface', 'Intiface'), ('external', 'API · OSC · Scenes'))
+EXTERNAL = {'api', 'osc', 'scene', 'hub'}
 
 
 class LogPage(Page):
@@ -41,7 +42,8 @@ class LogPage(Page):
         indent = F.mono.measure('00:00:00  ') + F.mono.measure('PISHOCK   ')
         self.text.tag_configure('line', lmargin2=indent)
         self.text.tag_configure('time', foreground=C.faint)
-        for source, colour in (('pishock', C.accent), ('dglab', C.violet), ('intiface', C.blue), ('app', C.faint)):
+        for source, colour in (('pishock', C.accent), ('dglab', C.violet), ('intiface', C.blue), ('app', C.faint),
+                               ('api', C.warning), ('osc', C.warning), ('scene', C.success), ('hub', C.muted)):
             self.text.tag_configure(source, foreground=colour)
         self.text.tag_configure('warn', foreground=C.warning)
         self.text.tag_configure('error', foreground=C.danger)
@@ -56,6 +58,8 @@ class LogPage(Page):
             return True
         if self.filter == 'problems':
             return level in ('warn', 'error')
+        if self.filter == 'external':
+            return source in EXTERNAL
         return source == self.filter
 
     def _insert(self, entry):

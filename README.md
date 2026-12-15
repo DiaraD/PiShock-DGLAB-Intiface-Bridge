@@ -1,6 +1,10 @@
-# PiShock · DG-LAB → Intiface Bridge v0.4.0
+# PiShock · DG-LAB → Intiface Bridge v0.5.0
 
-A **Windows 10/11 desktop app** that makes PiShock shockers (via the PiShock cloud API) and DG-LAB controllers (via Bluetooth LE) show up in **Intiface Central** as independent devices. Apps such as **OSC Goes Brrr** can then select and drive each output separately.
+A **Windows 10/11 desktop app** that connects PiShock shockers (via the PiShock cloud API) and DG-LAB controllers and sensors (via Bluetooth LE) to the programs that drive them:
+
+- **Intiface Central** — every output shows up as its own device, so apps such as **OSC Goes Brrr** can select and drive each one separately.
+- **Anything else** — a local **WebSocket API** and **OSC** let a scene player, a game, TouchDesigner, VRChat or your own script set levels, send pulses, switch waveforms and receive events.
+- **Scenes** — the bridge can play a written sequence of steps itself, including waiting for the DG-LAB **Pawprint** button.
 
 | Hardware | How it connects | Appears in Intiface as (default) |
 |---|---|---|
@@ -8,17 +12,15 @@ A **Windows 10/11 desktop app** that makes PiShock shockers (via the PiShock clo
 | DG-LAB Opossum vibration controller (V1) | Bluetooth LE | Channel A + Channel B (Lovense Ambi each) |
 | DG-LAB Coyote 3.0 e-stim | Bluetooth LE | Channel A + Channel B (Lovense Domi each) |
 | DG-LAB Coyote 2.0 | Bluetooth LE (connect only) | Not exposed — output protocol not implemented |
+| DG-LAB Pawprint button sensor (PPS) | Bluetooth LE | Not an output: button, motion and battery go to scenes, the API and OSC |
 
 The Lovense names are **compatibility labels only**. Each output has its own stable address, and on the **Intiface** page you can choose which Lovense model it shows as.
 
-**New in 0.4.0:**
-- The Waveforms page is rebuilt in the style of the DG-LAB app.
-- All of DG-LAB's official waveforms are included: 24 for the Coyote and 20 for the Opossum.
-- A new step editor where you paint your own waveforms.
-- A **Settings** page in the sidebar.
-- A selectable "Shows as" model for every output.
-- New defaults: vibration 2 s, beep 2 s, beep cooldown 2 s.
-- Every timing value may now be 0.
+**New in 0.5.0:**
+- The bridge is now a hub with Intiface as one way in: a **WebSocket API** and **OSC** for other programs ([docs/API.md](docs/API.md)), with per-output *Allow external control* switches (off by default).
+- A **scene player** with ramps, pulses, waveform changes, random waits, loops, signals and Pawprint waits ([docs/SCENES.md](docs/SCENES.md)).
+- **DG-LAB Pawprint** support: pair it like a controller; the Dashboard shows the button, motion and battery, and scenes, API clients and OSC receive the events.
+- New **Control** and **Scenes** pages, a *Connect at launch* option, and `--headless` mode.
 
 See [CHANGELOG.md](CHANGELOG.md).
 
@@ -39,8 +41,9 @@ The Dashboard shows a three-step checklist until something is configured.
 
 1. **Intiface page** — in Intiface Central, enable the Device WebSocket Server. Under *Manage Websocket Devices*, add protocol `lovense` with Device Address **`LVSDevice`** (exactly that). Click **Test connection**; it registers a temporary, non-physical device for a few seconds and never sends output.
 2. **PiShock page** (optional) — enter your username and API key, then **Save** and **Connect**. The key is encrypted with Windows DPAPI and never logged. Select a shocker and switch on the outputs to expose; **Test beep** confirms you have the right ID.
-3. **DG-LAB devices page** (optional) — put the controller in pairing mode (Opossum: press power five times; Coyote 3.0: switch it on) and close the DG-LAB phone app. Click **Scan**, select it, then **Remember & connect**. Remembered controllers reconnect by themselves later.
-4. Switch on **Expose** for each DG-LAB channel you want.
+3. **DG-LAB devices page** (optional) — put the controller in pairing mode (Opossum: press power five times; Coyote 3.0: switch it on; Pawprint: switch it on) and close the DG-LAB phone app. Click **Scan**, select it, then **Remember & connect**. Remembered devices reconnect by themselves later. A Pawprint named `47L120100` has old firmware; update it in the DG-LAB app first.
+4. Switch on **Expose** for each DG-LAB channel you want in Intiface.
+5. **Control page** (optional) — to let other programs in, switch on *Allow external control* for the outputs they may use, then turn on the WebSocket API and/or OSC.
 
 ## The pages
 
@@ -49,8 +52,23 @@ The Dashboard shows a three-step checklist until something is configured.
 - **DG-LAB devices** — remembered controllers (reconnect, rename, forget, auto-reconnect), pairing and scan comparison.
 - **Waveforms** — laid out like the DG-LAB app (details below).
 - **Intiface** — the Device WebSocket address, connection test, setup checklist, and every virtual device with its address, live state and a **Shows as** drop-down.
-- **Activity log** — filter by *Problems*, *PiShock*, *DG-LAB* or *Intiface*. Credentials are never logged.
-- **Settings** (bottom of the sidebar) — PiShock timing & limits with *Reset to defaults*, the theme (dark/light), and the folder holding `settings.json` and `bridge.log`.
+- **Control** — *Allow external control* per output, the WebSocket API (port, token, connected clients), OSC (ports, hold time, VRChat avatar-parameter map), LAN access, and *Release all external*.
+- **Scenes** — play, stop and signal scene files; *Add examples*; a short step reference.
+- **Activity log** — filter by *Problems*, *PiShock*, *DG-LAB*, *Intiface* or *API · OSC · Scenes*. Credentials are never logged.
+- **Settings** (bottom of the sidebar) — PiShock timing & limits with *Reset to defaults*, *Connect to PiShock when the app starts*, the theme (dark/light), and the folder holding `settings.json` and `bridge.log`.
+
+## External control, scenes and the Pawprint
+
+How it fits together:
+- Every output can be driven by several **sources** at once: Intiface, each API client, OSC, and the scene player. The output follows the **highest** level any of them holds.
+- A source's levels are **released** when it goes away (API client disconnects, scene ends). Nothing resumes by itself after you turn a permission off.
+- **Allow external control** (Control page) is separate from **Expose** (Intiface). Both are off by default.
+- All PiShock rules still apply to every source, and the bridge still never sends an automatic STOP.
+- The API and OSC listen on this PC only unless you allow your network. The API needs a token (shown on the Control page; it is stored in `settings.json`). OSC has no password.
+- **Pawprint:** the bridge runs it in raw sensor mode (100 ms reports) and turns that into *press*, *release*, *motion* and *battery* events. Scenes can wait for them; API clients and OSC receive them. Its shoulder light can be set from the Dashboard, a scene or the API.
+- **Headless:** `python main.py --headless [--pishock] [--play <scene>]` runs the same hub without a window, with the app's settings. (The packaged `.exe` is a windowed program, so in headless mode it writes only to `bridge.log`; run it from Python to see the console.)
+
+Full reference: [docs/API.md](docs/API.md) (WebSocket API and OSC) and [docs/SCENES.md](docs/SCENES.md). Examples: [`examples/api_client.py`](examples/api_client.py) and [`examples/scenes/`](examples/scenes).
 
 ## Waveforms
 
@@ -86,6 +104,7 @@ The official waveforms reproduce DG-LAB's frames exactly: the same frequency and
 **DG-LAB (100 ms Bluetooth frames, four 25 ms slots per channel):**
 - Intiface 0–20 maps to 0–100 %. The level sets the channel intensity: Opossum B3 0–200, or Coyote strength scaled by *Strength at 100 %*. The waveform fills the 25 ms slots, scaled by *Amplitude*. On the Coyote each slot also carries a frequency code.
 - When a channel's Intiface connection ends, its input is cleared to 0. Switching *Expose* off lets one zero-level frame go out before the stream stops.
+- If the Bluetooth link drops, Intiface input is cleared (its session re-sends). Levels still held by a connected API client, OSC or a playing scene come back when the controller reconnects. *Reconnect*, *Forget* and pairing clear everything.
 - The Coyote's own soft limit still applies; the bridge never changes it.
 - "Streaming" or a PiShock "ACK" means the write or acknowledgement succeeded. **Neither proves what the hardware physically did.** Test off-body first.
 
@@ -100,16 +119,20 @@ The official waveforms reproduce DG-LAB's frames exactly: the same frequency and
 | PiShock: log says "not sent (… is 0 s)" | That duration or max shock is set to 0 on the Settings page. |
 | DG-LAB: "waiting for first BLE write" / "writer ended" | Click **Reconnect**; make sure the DG-LAB phone app is closed. |
 | Settings reset to defaults | An unreadable `settings.json` is kept as `settings.invalid-<date>.json` next to it. |
+| API/OSC: "External control is off for …" | Switch on *Allow external control* for that output on the Control page. |
+| API/OSC: "Could not listen on port …" | Another program uses that port; pick another on the Control page. |
+| Scene: "unknown output" | The scene's output IDs don't match your devices; use *Copy IDs* on the Control page. |
+| Pawprint pairs but shows no presses | Check its firmware (`47L120300` is V1.1); close the DG-LAB phone app; click *Reconnect*. |
 
 ## Verification status
 
-- **Automated tests: 152 passed.** They cover all 24 official Coyote waveforms reproduced byte-for-byte, Custom per-step frequencies, the zero rules, "Shows as" re-registration, and 7 GUI tests driving the real window.
+- **Automated tests: 168 passed.** They cover the WebSocket API end to end (token, permissions, levels, pulses, vibration freshness, release on disconnect), OSC in and out, scenes (Pawprint waits, timeouts, signals, loops, permission checks), the Pawprint protocol through the Bluetooth manager with a fake link, all 24 official Coyote waveforms byte-for-byte, the zero rules, "Shows as" re-registration, and 8 GUI tests driving the real window.
 - Developed on Linux with headless stand-ins for Tk and `websockets`. Your Windows build has since passed the 0.3.0 suite with real Tk; `build_windows.bat` re-runs everything with the real libraries.
-- Not verified on real PiShock or DG-LAB hardware or a real Intiface installation.
+- Not verified on real PiShock or DG-LAB hardware (including the Pawprint) or a real Intiface installation.
 
 ## Protocol and data sources
 
-- [DG-LAB Opossum protocol](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/opossum-vibrate-controller/README.md) · [Coyote 3.0](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/coyote/v3/README.md) · [Coyote 2.0](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/coyote/v2/README.md)
+- [DG-LAB Pawprint protocol](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/paw-prints/README.md) · [Opossum](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/opossum-vibrate-controller/README.md) · [Coyote 3.0](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/coyote/v3/README.md) · [Coyote 2.0](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/coyote/v2/README.md)
 - [DG-LAB official waveform data (dglab-kit-python, GPL-3.0)](https://github.com/dungeonlab-open/dglab-kit-python)
 - [Buttplug Lovense protocol](https://buttplug.io/stpihkal/protocols/lovense/) · Buttplug device config (single-vibrator Lovense models)
 
@@ -118,10 +141,15 @@ The official waveforms reproduce DG-LAB's frames exactly: the same frequency and
 | Path | Purpose |
 |---|---|
 | `pishock_bridge/ui/` | Interface: `app.py` (window, events, persistence), `pages/` (one module per page), `widgets.py`, `waveform.py` (tiles, preview, step editor), `theme.py` |
+| `pishock_bridge/hub/` | The hub: `core.py` (devices, live state, permissions), `server.py` (WebSocket API, OSC), `scenes.py` (scene player), `osc.py`, `bus.py` (events), `ids.py` |
+| `pishock_bridge/mixer.py` | Highest-level-wins mixing of control sources for PiShock |
+| `pishock_bridge/dglab_pawprint.py` | Pawprint protocol and sensor session |
+| `pishock_bridge/headless.py` | `main.py --headless` |
 | `pishock_bridge/gui.py` | Entry point kept for `main.py` / PyInstaller |
 | `pishock_bridge/pishock.py`, `controller.py` | PiShock cloud broker and command policy |
 | `pishock_bridge/intiface.py`, `service.py` | Virtual Intiface devices for PiShock, worker thread |
 | `pishock_bridge/dglab_patterns.py`, `dglab_official.py` | Waveform engine; official DG-LAB waveform data |
 | `pishock_bridge/dglab_*.py` | DG-LAB scanning, connection, packets, audio import, virtual channels |
 | `pishock_bridge/models.py`, `credentials.py` | Settings (`%APPDATA%\PiShockIntifaceBridge\settings.json`) and DPAPI key storage |
+| `docs/`, `examples/` | API, OSC and scene reference; example client and scenes |
 | `tests/` | Automated tests (`pytest`) |

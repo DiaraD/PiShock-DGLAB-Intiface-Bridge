@@ -153,8 +153,12 @@ async def probe_intiface(url: str) -> str:
 
 
 class VirtualDeviceManager:
-    def __init__(self, settings: Settings, controller, emit):
+    def __init__(self, settings: Settings, controller, emit, submit=None, on_end=None):
         self.settings, self.controller, self.emit = settings, controller, emit
+        # submit(device, mode, level): where Intiface levels go (the hub's mixer);
+        # on_end(device, mode): the session's input is gone.
+        self.submit = submit or controller.command
+        self.on_end = on_end
         self.tasks: dict[tuple[str, str], asyncio.Task] = {}
         self.connected: set[tuple[str, str]] = set()  # DeviceType answered, NOT confirmed registered
         self.session_models: dict[tuple[str, str], str] = {}
@@ -247,7 +251,7 @@ class VirtualDeviceManager:
                             # Preserve the original single-intensity-command limit.
                             for level in levels[:1]:
                                 try:
-                                    await self.controller.command(device, mode, level)
+                                    await self.submit(device, mode, level)
                                 except asyncio.CancelledError:
                                     raise
                                 except Exception as exc:
@@ -270,6 +274,8 @@ class VirtualDeviceManager:
                 finally:
                     self.connected.discard(key)
                     # Clear only local buffered input on disconnect. No PiShock STOP.
+                    if self.on_end is not None:
+                        self.on_end(device, mode)
                     await self.controller.disable(device, mode)
                     state = self.controller._state(device)
                     state.last_level[mode] = 0

@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 KNOWN_NAMES = {
     "47L127": "Opossum vibration controller (V1)",
     "47L121": "DG-LAB Coyote e-stim 3.0",
+    "47L1203": "DG-LAB Pawprint button sensor",   # V1.1
+    "47L1201": "DG-LAB Pawprint button sensor",   # V1.0 (update firmware in the DG-LAB app)
     "D-LAB ESTIM01": "DG-LAB Coyote e-stim 2.0",
     "D-LAB ": "DG-LAB Coyote e-stim 2.0",
     "DG-LAB ESTIM01": "DG-LAB Coyote e-stim 2.0",

@@ -73,6 +73,22 @@ class Settings:
     # Lovense model letter each virtual device announces to Intiface ("Shows as").
     # Keys: "<hub>:<shocker>:<mode>" for PiShock, "dg:<ADDRESS>:<A|B>" for DG-LAB.
     intiface_models: dict = field(default_factory=dict)
+    # v0.5 standalone hub. Everything is off by default.
+    # Outputs external tools may drive (local API, OSC, scenes). Same keys as
+    # intiface_models. Separate from "Expose to Intiface" on purpose.
+    external_enabled: dict = field(default_factory=dict)
+    api_enabled: bool = False
+    api_port: int = 54830
+    api_token: str = ""          # generated when the API is first enabled
+    allow_lan: bool = False      # API/OSC listen on all interfaces instead of 127.0.0.1
+    osc_enabled: bool = False
+    osc_listen_port: int = 9420
+    osc_send_host: str = "127.0.0.1"
+    osc_send_port: int = 9421
+    osc_hold_seconds: float = 0.0  # 0 = an OSC level holds until changed
+    osc_avatar_map: dict = field(default_factory=dict)  # VRChat parameter name -> output id
+    pawprint: dict = field(default_factory=dict)  # address -> {"color": 1..6}
+    pishock_autoconnect: bool = False  # connect PiShock at launch (needs a saved key)
 
     def validate(self) -> None:
         # v0.3.1: every value may be 0. A duration of 0 (or max shock 0 %) means
@@ -137,6 +153,30 @@ class Settings:
             raise ValueError("Invalid window geometry")
         if not isinstance(self.ui_dark, bool):
             raise ValueError("Invalid theme setting")
+        if not isinstance(self.external_enabled, dict) or len(self.external_enabled) > 500 or any(
+                not isinstance(k, str) or not isinstance(v, bool) for k, v in self.external_enabled.items()):
+            raise ValueError("Invalid external control settings")
+        for name in ("api_enabled", "allow_lan", "osc_enabled", "pishock_autoconnect"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"Invalid {name} setting")
+        for name in ("api_port", "osc_listen_port", "osc_send_port"):
+            value = getattr(self, name)
+            if type(value) is not int or not (1024 <= value <= 65535 or (name == "osc_send_port" and value == 0)):
+                raise ValueError(f"{name} must be 1024–65535" + (" (or 0)" if name == "osc_send_port" else ""))
+        if not isinstance(self.api_token, str) or len(self.api_token) > 128:
+            raise ValueError("Invalid API token")
+        if not isinstance(self.osc_send_host, str) or not 1 <= len(self.osc_send_host) <= 253 \
+                or any(c.isspace() for c in self.osc_send_host):
+            raise ValueError("Invalid OSC send host")
+        if not isinstance(self.osc_hold_seconds, (int, float)) or not 0 <= self.osc_hold_seconds <= 3600:
+            raise ValueError("OSC hold time must be 0–3600 s")
+        if not isinstance(self.osc_avatar_map, dict) or len(self.osc_avatar_map) > 200 or any(
+                not isinstance(k, str) or not isinstance(v, str) or not 1 <= len(k) <= 128 or len(v) > 64
+                for k, v in self.osc_avatar_map.items()):
+            raise ValueError("Invalid OSC avatar parameter map")
+        if not isinstance(self.pawprint, dict) or any(
+                not isinstance(v, dict) or v.get("color", 1) not in range(1, 7) for v in self.pawprint.values()):
+            raise ValueError("Invalid Pawprint settings")
 
     def model_letter(self, key: str, default: str) -> str:
         """Lovense model letter for a virtual device ("Shows as" in the app)."""
@@ -150,6 +190,16 @@ class Settings:
             self.intiface_models.pop(key, None)
         else:
             self.intiface_models[key] = letter
+
+    def external_allowed(self, key: str) -> bool:
+        """May the API / OSC / scenes drive this output? (see hub.ids for keys)"""
+        return bool(self.external_enabled.get(key, False))
+
+    def set_external(self, key: str, value: bool) -> None:
+        if value:
+            self.external_enabled[key] = True
+        else:
+            self.external_enabled.pop(key, None)
 
     def is_enabled(self, uid: str, mode: str) -> bool:
         return bool(self.enabled.get(uid, {}).get(mode, False))

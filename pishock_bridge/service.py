@@ -8,6 +8,7 @@ from .models import Settings, Shocker
 from .pishock import Broker, PiShockRequestError, discover_devices, resolve_user_id
 from .controller import Controller, describe_publish_error
 from .intiface import VirtualDeviceManager
+from .mixer import LevelMixer
 
 
 class BridgeStartupError(RuntimeError):
@@ -15,10 +16,11 @@ class BridgeStartupError(RuntimeError):
 
 
 class BridgeService:
-    def __init__(self, settings: Settings, api_key: str):
+    def __init__(self, settings: Settings, api_key: str, events: queue.Queue | None = None):
         self.settings = settings
         self.api_key = api_key
-        self.events: queue.Queue[tuple[str, str]] = queue.Queue()
+        self.events: queue.Queue[tuple[str, str]] = events if events is not None else queue.Queue()
+        self.mixer: LevelMixer | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.thread: threading.Thread | None = None
         self.broker: Broker | None = None
@@ -63,7 +65,11 @@ class BridgeService:
         self.emit("log", "PiShock HTTP stage complete; connecting to V2 WebSocket broker")
         self.broker = Broker(self.settings.username, self.api_key, self.settings.user_id, self.emit)
         self.controller = Controller(self.settings, self.broker, self.emit)
-        self.manager = VirtualDeviceManager(self.settings, self.controller, self.emit)
+        self.mixer = LevelMixer(self._forward)
+        self.manager = VirtualDeviceManager(
+            self.settings, self.controller, self.emit,
+            submit=lambda device, mode, level: self.mixer.set((device.uid, mode), "intiface", level),
+            on_end=lambda device, mode: self.mixer.drop((device.uid, mode), "intiface"))
 
         async def connection_change(online: bool):
             if online:
@@ -160,9 +166,37 @@ class BridgeService:
         # Disabled mode cancels future queued updates; no implicit cloud stop.
         for d in self.settings.devices:
             for mode in ("vibration", "beep", "shock"):
-                if not self.settings.is_enabled(d.uid, mode):
+                if not self.controller.allowed(d.uid, mode):
                     await self.controller.disable(d, mode)
         await self.manager.reconcile()
+
+    async def _forward(self, target, level: int) -> None:
+        uid, mode = target
+        shocker = next((d for d in self.settings.devices if d.uid == uid), None)
+        if shocker is not None:
+            await self.controller.command(shocker, mode, level)
+
+    def shocker(self, uid: str) -> Shocker | None:
+        return next((d for d in self.settings.devices if d.uid == uid), None)
+
+    # ---- thread-safe entry points for the hub (API, OSC, scenes) ----------
+    def set_level(self, uid: str, mode: str, source: str, level: int):
+        """Feed a 0..20 level from ``source`` through the mixer (like Intiface)."""
+        if not self.mixer:
+            return None
+        return self.dispatch(self.mixer.set((uid, mode), source, level), f"{mode} level")
+
+    def release_source(self, source: str):
+        if not self.mixer:
+            return None
+        return self.dispatch(self.mixer.release_source(source), "Release")
+
+    def pulse(self, uid: str, mode: str, intensity: int, duration_ms: int):
+        """Returns a concurrent future with (sent, text), or None if not connected."""
+        shocker = self.shocker(uid)
+        if not self.controller or shocker is None:
+            return None
+        return self.dispatch(self.controller.pulse(shocker, mode, intensity, duration_ms))
 
     def update_settings(self) -> None:
         if self.loop and self.manager:

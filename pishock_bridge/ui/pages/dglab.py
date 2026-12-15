@@ -5,11 +5,13 @@ import tkinter as tk
 from tkinter import ttk
 
 from ...dglab_output import OPOSSUM, COYOTE3, COYOTE2
+from ...dglab_pawprint import PAWPRINT
 from ..theme import C, F, S
 from ..widgets import Card, Switch, Dot, Collapsible
 from .base import Page, wrap_label
 
-SHORT_KIND = {OPOSSUM: 'Opossum (vibration)', COYOTE3: 'Coyote 3.0 (e-stim)', COYOTE2: 'Coyote 2.0 (no output)'}
+SHORT_KIND = {OPOSSUM: 'Opossum (vibration)', COYOTE3: 'Coyote 3.0 (e-stim)', COYOTE2: 'Coyote 2.0 (no output)',
+              PAWPRINT: 'Pawprint (button sensor)'}
 
 
 class DGLabPage(Page):

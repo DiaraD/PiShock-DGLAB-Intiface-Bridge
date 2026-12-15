@@ -1,0 +1,522 @@
+"""Hub, WebSocket API, OSC, scene player and Pawprint (v0.5.0)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import threading
+import time
+
+import pytest
+import websockets
+
+from pishock_bridge.dglab_connection import RememberedDevice
+from pishock_bridge.dglab_pawprint import (PAWPRINT, PawprintSession, cmd_light, cmd_mode_raw, parse_notification,
+                                           voltage_from_byte)
+from pishock_bridge.hub import Hub, OutputId, percent_to_level
+from pishock_bridge.hub.osc import decode, encode_message
+from pishock_bridge.hub.scenes import SceneError, validate_scene
+from pishock_bridge.hub.server import jsonable
+from pishock_bridge.mixer import LevelMixer
+from pishock_bridge.models import Settings, Shocker
+
+OPOSSUM_ADDR = 'AA:BB:CC:DD:EE:01'
+PAW_ADDR = 'AA:BB:CC:DD:EE:02'
+DG_A = f'dglab:{OPOSSUM_ADDR}:A'
+DG_B = f'dglab:{OPOSSUM_ADDR}:B'
+VIB = 'pishock:11:22:vibration'
+SHOCK = 'pishock:11:22:shock'
+
+
+# ---------------------------------------------------------------- fakes
+class FakeDevice:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sources = {'A': {}, 'B': {}}
+        self.sent = []
+        self.config = None
+
+    def set_level(self, channel, source, level):
+        with self.lock:
+            if level:
+                self.sources[channel][source] = level
+            else:
+                self.sources[channel].pop(source, None)
+
+    def release_source(self, source):
+        for ch in 'AB':
+            self.set_level(ch, source, 0)
+
+    def level(self, channel):
+        with self.lock:
+            return max(self.sources[channel].values(), default=0)
+
+    def sensor_command(self, packet):
+        self.sent.append(packet)
+        return True
+
+
+class FakeDG:
+    def __init__(self, events, remembered=None, auto_connect=True):
+        self.events = events
+        self.devices = {d.address: d for d in remembered or []}
+        self.managers = {a: FakeDevice() for a in self.devices}
+        self.configured = []
+
+    def start(self): pass
+    def confirm(self, device): self.devices[device.address] = device
+    def set_auto_connect(self, value): pass
+    def shutdown(self, wait=0): pass
+
+    def configure_outputs(self, enabled, url, options, external=None, pawprint=None):
+        self.configured.append({'options': options, 'external': external})
+
+    def set_level(self, address, channel, source, level):
+        self.managers[address].set_level(channel, source, level)
+        return True
+
+    def release_source(self, source):
+        for m in self.managers.values():
+            m.release_source(source)
+
+    def sensor_command(self, address, packet):
+        return self.managers[address].sensor_command(packet)
+
+
+class FakeService:
+    """A PiShock service with a real mixer on its own loop; records forwarded levels."""
+    def __init__(self):
+        import queue
+        self.events = queue.Queue()
+        self.forwarded = []
+        self.pulses = []
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+
+        async def forward(target, level):
+            self.forwarded.append((target, level))
+        self.mixer = LevelMixer(forward)
+        self.broker = type('B', (), {'connected': True})()
+        self.running = True
+
+    def dispatch(self, coroutine, label=None):
+        return asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+
+    def set_level(self, uid, mode, source, level):
+        return self.dispatch(self.mixer.set((uid, mode), source, level))
+
+    def release_source(self, source):
+        return self.dispatch(self.mixer.release_source(source))
+
+    def pulse(self, uid, mode, intensity, duration_ms):
+        self.pulses.append((uid, mode, intensity, duration_ms))
+
+        async def result():
+            return True, f'{intensity}% for {duration_ms / 1000:g}s · ACK'
+        return self.dispatch(result())
+
+    def update_settings(self): pass
+
+    def stop(self):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+
+
+def free_port(kind=socket.SOCK_STREAM):
+    with socket.socket(socket.AF_INET, kind) as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def wait_until(check, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.02)
+    return check()
+
+
+@pytest.fixture
+def hub(tmp_path, monkeypatch):
+    monkeypatch.setenv('APPDATA', str(tmp_path))
+    monkeypatch.setattr('pishock_bridge.models.config_directory', lambda: tmp_path)
+    monkeypatch.setattr('pishock_bridge.hub.scenes.config_directory', lambda: tmp_path)
+    settings = Settings(devices=[Shocker(11, 22, 'Collar')])
+    settings.dglab_remembered_devices = [
+        RememberedDevice(OPOSSUM_ADDR, 'Opossum vibration controller (V1)', 'Opossum').serialize(),
+        RememberedDevice(PAW_ADDR, PAWPRINT, 'Paw').serialize()]
+    settings.api_token = 'secret-token'
+    settings.api_port = free_port()
+    h = Hub(settings, dg_factory=FakeDG, settings_path=tmp_path / 'settings.json')
+    h.service = FakeService()
+    h.start()
+    yield h
+    service = h.service
+    h.shutdown(wait=1)
+    if service is not None:
+        service.stop()
+
+
+def allow(h, *outputs):
+    for text in outputs:
+        h.settings.set_external(OutputId.parse(text).settings_key, True)
+    h.save()
+
+
+def enable_api(h):
+    h.settings.api_enabled = True
+    h.save()
+    assert wait_until(lambda: h.server is not None and h.server.api_port is not None)
+    return f'ws://127.0.0.1:{h.server.api_port}'
+
+
+async def hello(url, token='secret-token', **extra):
+    ws = await websockets.connect(url)
+    await ws.send(json.dumps({'id': 0, 'type': 'hello', 'token': token, 'name': 'test', **extra}))
+    reply = json.loads(await ws.recv())
+    return ws, reply
+
+
+async def request(ws, **message):
+    message.setdefault('id', 7)
+    await ws.send(json.dumps(message))
+    while True:
+        reply = json.loads(await ws.recv())
+        if reply.get('type') != 'event':
+            return reply
+
+
+# ---------------------------------------------------------------- units
+def test_percent_and_ids():
+    assert [percent_to_level(p) for p in (0, 2, 3, 50, 100, 140, -5)] == [0, 0, 1, 10, 20, 20, 0]
+    with pytest.raises(ValueError):
+        percent_to_level(float('nan'))
+    o = OutputId.parse('dglab:aa-bb-cc-dd-ee-01:A')
+    assert o.public == DG_A and o.settings_key == f'dg:{OPOSSUM_ADDR}:A'
+    assert OutputId.parse(VIB).settings_key == '11:22:vibration'
+    for bad in ('pishock:1:2:zap', 'dglab:AA:A', 'other:x', 5):
+        with pytest.raises(ValueError):
+            OutputId.parse(bad)
+
+
+def test_osc_roundtrip_and_bundle():
+    packet = encode_message('/bridge/dglab/AABBCCDDEE01/A', 0.5, 3, 'tide', True, False)
+    [(address, args)] = decode(packet)
+    assert address == '/bridge/dglab/AABBCCDDEE01/A'
+    assert args == [0.5, 3, 'tide', True, False]
+    inner = [encode_message('/a', 1), encode_message('/b', 'x')]
+    bundle = b'#bundle\0' + bytes(8) + b''.join(len(m).to_bytes(4, 'big') + m for m in inner)
+    assert decode(bundle) == [('/a', [1]), ('/b', ['x'])]
+
+
+def test_mixer_highest_wins_and_refreshes():
+    sent = []
+
+    async def forward(target, level):
+        sent.append(level)
+
+    async def run():
+        m = LevelMixer(forward)
+        await m.set('t', 'intiface', 5)
+        await m.set('t', 'api:1', 10)
+        await m.set('t', 'intiface', 6)    # below the max: nothing new to forward
+        await m.set('t', 'api:1', 10)      # max holder re-sends: forwarded (keeps vibration fresh)
+        await m.release_source('api:1')    # falls back to intiface's 6
+        m.drop('t', 'intiface')            # silent
+        return m.effective['t']
+    assert asyncio.run(run()) == 0
+    assert sent == [5, 10, 10, 6]
+
+
+def test_pawprint_protocol_and_session_events():
+    assert cmd_mode_raw(2) == bytes((0x50, 2, 0xD0, 0x01)) + bytes(13) and len(cmd_mode_raw()) == 17
+    assert cmd_light(2) == b'\x70\x02' and cmd_light(1, 2, 'fast') == bytes((0x70, 1, 2, 2))
+    assert voltage_from_byte(80) == 0.7 and voltage_from_byte(250) == 2.1
+    kind, data = parse_notification(bytes((0xD0, 1, 9, 1, 50, 0xFF, 3, 0x80, 80)))
+    reading = data['reading']
+    assert kind == 'raw' and reading.pressed and (reading.x, reading.y, reading.z) == (-1, 3, -128)
+    assert parse_notification(bytes((0x51, 1, 3, 77))) == ('status', {'color': 1, 'device_type': 3, 'battery': 77})
+    assert parse_notification(b'\x99') is None
+    events = []
+    session = PawprintSession(None, lambda k, d: events.append((k, d)), motion_threshold=40)
+    for pressed, accel in ((0, 0), (1, 10), (1, 60), (0, 5)):
+        session.on_notify(None, bytes((0xD0, 1, 0, pressed, accel, 0, 0, 0, 0)))
+    summary = [(k, d.get('pressed', d.get('moving'))) for k, d in events if k != 'raw']
+    assert summary == [('button', True), ('motion', True), ('button', False), ('motion', False)]
+
+
+def test_scene_validation():
+    good = {'name': 'x', 'steps': [{'label': 'top'}, {'do': 'set', 'output': DG_A, 'level': 30},
+                                   {'do': 'wait_for', 'event': 'press', 'timeout': 2, 'else': 'top'},
+                                   {'do': 'goto', 'to': 'top', 'times': 2}]}
+    scene = validate_scene(good)
+    assert scene['labels'] == {'top': 0} and OutputId.parse(DG_A) in scene['outputs']
+    for bad, words in (({'steps': []}, 'non-empty'),
+                       ({'steps': [{'do': 'zap'}]}, 'unknown'),
+                       ({'steps': [{'do': 'set', 'output': DG_A, 'level': 150}]}, '0–100'),
+                       ({'steps': [{'do': 'goto', 'to': 'nowhere'}]}, 'unknown label'),
+                       ({'steps': [{'do': 'wait_for', 'event': 'press', 'else': 'nope'}]}, 'unknown label'),
+                       ({'steps': [{'do': 'pulse', 'output': SHOCK, 'intensity': 10, 'seconds': 30}]}, 'seconds')):
+        with pytest.raises(SceneError, match=words):
+            validate_scene(bad)
+
+
+def test_jsonable_event_payloads():
+    assert jsonable('dglab.device-status', (OPOSSUM_ADDR.lower(), 'Connected')) == {
+        'device': OPOSSUM_ADDR, 'state': 'Connected'}
+    frame = {'A': {'level': 4, 'x': 1}, 'B': {'level': 0}, 'packet_count': 3}
+    assert jsonable('dglab.output-frame', (OPOSSUM_ADDR, frame))['channels'] == {'A': {'level': 4}, 'B': {'level': 0}}
+
+
+# ---------------------------------------------------------------- hub
+def test_hub_permissions_and_levels(hub):
+    ids = {o['id'] for o in hub.describe_outputs()}
+    assert {VIB, SHOCK, DG_A, DG_B} <= ids
+    assert [s['id'] for s in hub.describe_sensors()] == [f'pawprint:{PAW_ADDR}']
+    with pytest.raises(PermissionError, match='Allow external control'):
+        hub.set_level(DG_A, 'api:1', 50)
+    allow(hub, DG_A, VIB)
+    assert hub.ble_manager.configured[-1]['external'] == {OPOSSUM_ADDR: ['A']}
+    hub.set_level(DG_A, 'api:1', 50)
+    assert hub.ble_manager.managers[OPOSSUM_ADDR].level('A') == 10
+    hub.set_level(VIB, 'api:1', 40)
+    assert wait_until(lambda: hub.service.forwarded[-1:] == [(('11:22', 'vibration'), 8)])
+    hub.release('api:1')
+    assert hub.ble_manager.managers[OPOSSUM_ADDR].level('A') == 0
+    assert wait_until(lambda: hub.service.forwarded[-1] == (('11:22', 'vibration'), 0))
+    with pytest.raises(LookupError):
+        hub.set_level('dglab:AA:BB:CC:DD:EE:99:A', 'api:1', 5)
+    # Turning permission off drops external levels at once
+    hub.set_level(DG_A, 'osc', 30)
+    hub.set_external(OutputId.parse(DG_A), False)
+    assert hub.ble_manager.managers[OPOSSUM_ADDR].level('A') == 0
+
+
+def test_pattern_override_is_temporary(hub):
+    allow(hub, DG_A)
+    hub.set_pattern(DG_A, 'api:1', 'dg:TIDE')
+    profile = hub.ble_manager.configured[-1]['options'][OPOSSUM_ADDR].profiles['A']
+    assert profile.pattern == 'dg:TIDE'
+    assert OPOSSUM_ADDR not in hub.settings.dglab_patterns   # nothing saved
+    hub.clear_patterns('api:1')
+    assert hub.ble_manager.configured[-1]['options'][OPOSSUM_ADDR].profiles['A'].pattern != 'dg:TIDE'
+
+
+def test_hub_pump_publishes_and_tracks_pawprint(hub):
+    events = hub.bus.subscribe()
+    hub.dg_events.put(('device-status', (PAW_ADDR, 'Connected')))
+    hub.dg_events.put(('pawprint', (PAW_ADDR, 'button', {'pressed': True})))
+    hub.dg_events.put(('pawprint', (PAW_ADDR, 'status', {'battery': 81})))
+    hub.pump()
+    topics = []
+    while not events.empty():
+        topics.append(events.get_nowait()[0])
+    assert topics == ['dglab.device-status', 'pawprint.button', 'pawprint.status']
+    [sensor] = hub.describe_sensors()
+    assert sensor['connected'] and sensor['pressed'] and sensor['battery'] == 81
+    hub.sensor_light(sensor['id'], 'red', 'blue', 'fast')
+    assert hub.ble_manager.managers[PAW_ADDR].sent[-1] == bytes((0x70, 2, 4, 2))
+
+
+# ---------------------------------------------------------------- API
+@pytest.mark.asyncio
+async def test_api_token_permissions_set_pulse_and_release_on_disconnect(hub):
+    url = enable_api(hub)
+    ws, reply = await hello(url, token='wrong')
+    assert reply['ok'] is False
+    await ws.close()
+
+    ws, reply = await hello(url)
+    assert reply['ok'] and reply['source'].startswith('api:')
+    assert any(o['id'] == DG_A for o in reply['outputs'])
+    refused = await request(ws, type='output.set', output=DG_A, level=50)
+    assert refused['ok'] is False and 'Allow external control' in refused['error']
+
+    allow(hub, DG_A, SHOCK, VIB)
+    ok = await request(ws, type='output.set', output=DG_A, level=52)
+    assert ok['ok'] and ok['level'] == 50
+    assert hub.ble_manager.managers[OPOSSUM_ADDR].level('A') == 10
+    pulse = await request(ws, type='output.pulse', output=SHOCK, intensity=30, seconds=1)
+    assert pulse['ok'] and hub.service.pulses == [('11:22', 'shock', 30, 1000)]
+    bad = await request(ws, type='output.pulse', output=SHOCK, intensity=30, seconds=99)
+    assert not bad['ok'] and 'Pulse length' in bad['error']
+
+    # Vibration held over the API is kept fresh while the client stays connected
+    await request(ws, type='output.set', output=VIB, level=30)
+    count = lambda: sum(1 for t, lvl in hub.service.forwarded if lvl == 6)
+    first = count()
+    await asyncio.sleep(1.2)
+    assert count() >= first + 2
+
+    unknown = await request(ws, type='nonsense')
+    assert not unknown['ok']
+    await ws.close()
+    assert wait_until(lambda: hub.ble_manager.managers[OPOSSUM_ADDR].level('A') == 0)
+    assert wait_until(lambda: hub.service.forwarded[-1] == (('11:22', 'vibration'), 0))
+
+
+@pytest.mark.asyncio
+async def test_api_events_and_scene_with_pawprint(hub):
+    url = enable_api(hub)
+    allow(hub, DG_A)
+    ws, reply = await hello(url, subscribe=['pawprint.button', 'scene.*'])
+    scene = {'name': 'Press game', 'steps': [
+        {'do': 'set', 'output': DG_A, 'level': 20},
+        {'label': 'loop'},
+        {'do': 'wait_for', 'event': 'press', 'timeout': 0.3, 'else': 'missed'},
+        {'do': 'set', 'output': DG_A, 'level': 60},
+        {'do': 'wait_for', 'event': 'signal', 'name': 'done', 'timeout': 3},
+        {'do': 'stop'},
+        {'label': 'missed'},
+        {'do': 'emit', 'name': 'missed'},
+        {'do': 'goto', 'to': 'loop', 'times': 5}]}
+    started = await request(ws, type='scene.play', scene=scene)
+    assert started['ok'] and started['playing']
+    assert wait_until(lambda: hub.ble_manager.managers[OPOSSUM_ADDR].level('A') == 4)
+
+    seen = []
+
+    async def until(topic, check=lambda d: True):
+        while True:
+            message = json.loads(await asyncio.wait_for(ws.recv(), 3))
+            if message.get('type') == 'event':
+                seen.append(message['topic'])
+                if message['topic'] == topic and check(message['data']):
+                    return message['data']
+    await until('scene.event', lambda d: d['name'] == 'missed')   # timeout → else branch
+    await asyncio.sleep(0.1)   # a press only counts once the scene is waiting for it
+    hub.bus.publish('pawprint.button', {'sensor': f'pawprint:{PAW_ADDR}', 'pressed': True})
+    assert wait_until(lambda: hub.ble_manager.managers[OPOSSUM_ADDR].level('A') == 12)
+    await request(ws, type='scene.signal', name='done')
+    data = await until('scene.state', lambda d: not d['playing'])
+    assert data['reason'] == 'finished'
+    assert hub.ble_manager.managers[OPOSSUM_ADDR].level('A') == 0   # scene levels released
+    assert seen and all(t == 'pawprint.button' or t.startswith('scene.') for t in seen)  # filter honoured
+    await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_scene_refuses_outputs_without_permission_and_stops_on_disconnect(hub):
+    url = enable_api(hub)
+    ws, _ = await hello(url)
+    scene = {'steps': [{'do': 'set', 'output': DG_B, 'level': 50}, {'do': 'wait', 'seconds': 30}]}
+    refused = await request(ws, type='scene.play', scene=scene)
+    assert not refused['ok'] and 'does not allow external control' in refused['error']
+    allow(hub, DG_B)
+    assert (await request(ws, type='scene.play', scene=scene))['ok']
+    assert wait_until(lambda: hub.ble_manager.managers[OPOSSUM_ADDR].level('B') == 10)
+    await ws.close()
+    assert wait_until(lambda: hub.ble_manager.managers[OPOSSUM_ADDR].level('B') == 0)
+    assert wait_until(lambda: not hub.server.player.playing)
+
+
+# ---------------------------------------------------------------- OSC
+def test_osc_levels_avatar_map_release_and_events(hub):
+    allow(hub, DG_A, DG_B)
+    listen, reply_port = free_port(socket.SOCK_DGRAM), free_port(socket.SOCK_DGRAM)
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(('127.0.0.1', reply_port))
+    receiver.settimeout(3)
+    hub.settings.osc_enabled = True
+    hub.settings.osc_listen_port = listen
+    hub.settings.osc_send_port = reply_port
+    hub.settings.osc_avatar_map = {'Tail': DG_B}
+    hub.save()
+    assert wait_until(lambda: hub.server is not None and hub.server.osc_port == listen)
+    out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    device = hub.ble_manager.managers[OPOSSUM_ADDR]
+    out.sendto(encode_message('/bridge/dglab/AABBCCDDEE01/A', 0.5), ('127.0.0.1', listen))
+    assert wait_until(lambda: device.level('A') == 10)
+    out.sendto(encode_message('/avatar/parameters/Tail', True), ('127.0.0.1', listen))
+    assert wait_until(lambda: device.level('B') == 20)
+    out.sendto(encode_message('/avatar/parameters/Unmapped', 1.0), ('127.0.0.1', listen))
+    out.sendto(encode_message('/bridge/release'), ('127.0.0.1', listen))
+    assert wait_until(lambda: device.level('A') == 0 and device.level('B') == 0)
+    hub.bus.publish('pawprint.button', {'sensor': f'pawprint:{PAW_ADDR}', 'pressed': True})
+    address, args = decode(receiver.recv(1024))[0]
+    assert address == '/bridge/pawprint/AABBCCDDEE02/button' and args == [True]
+    out.close()
+    receiver.close()
+
+
+# ---------------------------------------------------------------- device managers (fake BLE)
+class PawBLE:
+    def __init__(self):
+        self.is_connected = True
+        self.writes = []
+        self.handler = None
+
+    async def start_notify(self, char, handler):
+        self.handler = handler
+
+    async def stop_notify(self, char):
+        pass
+
+    async def write_gatt_char(self, char, data, response=True):
+        self.writes.append(bytes(data))
+
+    async def disconnect(self):
+        self.is_connected = False
+
+
+def _manager(device, client, **config):
+    import queue
+    from pishock_bridge.dglab_connection import DGConnectionManager
+
+    async def connector(address, **kw):
+        return client, 'BLE'
+    events = queue.Queue()
+    manager = DGConnectionManager(events, device, True, connector=connector)
+    manager.configure_outputs({'A': False, 'B': False}, 'ws://127.0.0.1:9', None, **config)
+    manager.start()
+    return manager, events
+
+
+def test_pawprint_session_through_the_connection_manager():
+    client = PawBLE()
+    device = RememberedDevice(PAW_ADDR, PAWPRINT, 'Paw')
+    manager, events = _manager(device, client, pawprint={'color': 3})
+    try:
+        assert wait_until(lambda: client.handler is not None)
+        assert client.writes[0] == cmd_mode_raw(3)          # 50 command first, before notifications
+        client.handler(None, bytearray((0xD0, 3, 1, 1, 10, 0, 0, 0, 0)))
+        assert manager.sensor_command(cmd_light(6))
+        assert wait_until(lambda: cmd_light(6) in client.writes)
+        seen = []
+        assert wait_until(lambda: (seen.extend(iter_queue(events)) or
+                                   ('pawprint', (PAW_ADDR, 'button', {'pressed': True})) in seen))
+        assert not any(kind == 'output-frame' for kind, _ in seen)    # a sensor never gets an output writer
+    finally:
+        manager.shutdown()
+        manager.thread.join(timeout=3)
+
+
+def test_external_only_channel_runs_the_writer_and_follows_api_levels():
+    from pishock_bridge.dglab_output import opossum_b3
+    client = PawBLE()
+    device = RememberedDevice(OPOSSUM_ADDR, 'Opossum vibration controller (V1)', 'Opossum')
+    manager, _events = _manager(device, client, external={'A'})
+    try:
+        manager.set_level('A', 'api:1', 10)
+        assert wait_until(lambda: opossum_b3(100, 0) in client.writes, timeout=5)
+        manager.set_level('A', 'api:1', 0)
+        assert wait_until(lambda: client.writes[-1][:1] == b'\xb0' and opossum_b3(0, 0) in
+                          client.writes[client.writes.index(opossum_b3(100, 0)):], timeout=5)
+        # Taking the permission away clears external levels on that channel
+        manager.set_level('A', 'api:1', 10)
+        manager.configure_outputs({'A': False, 'B': False}, 'ws://127.0.0.1:9', None, external=set())
+        assert wait_until(lambda: manager.sources['A'] == {}, timeout=5)
+    finally:
+        manager.shutdown()
+        manager.thread.join(timeout=3)
+
+
+def iter_queue(q):
+    import queue
+    items = []
+    while True:
+        try:
+            items.append(q.get_nowait())
+        except queue.Empty:
+            return items

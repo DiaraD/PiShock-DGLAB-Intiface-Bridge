@@ -1,0 +1,433 @@
+"""Scene player: run a written sequence of output steps and sensor waits.
+
+A scene is JSON (a file in the "scenes" folder, or sent over the API)::
+
+    {"name": "Warm-up", "steps": [
+        {"do": "pattern", "output": "dglab:AA:BB:CC:DD:EE:01:A", "pattern": "dg:TIDE"},
+        {"do": "set", "output": "dglab:AA:BB:CC:DD:EE:01:A", "level": 30},
+        {"do": "wait", "seconds": 10},
+        {"label": "loop"},
+        {"do": "wait_for", "event": "press", "timeout": 20, "else": "punish"},
+        {"do": "ramp", "output": "dglab:AA:BB:CC:DD:EE:01:A", "to": 60, "seconds": 5},
+        {"do": "goto", "to": "loop", "times": 3},
+        {"do": "stop"},
+        {"label": "punish"},
+        {"do": "pulse", "output": "pishock:123:456:vibration", "intensity": 40, "seconds": 1}
+    ]}
+
+Steps (``do``): set, ramp, pulse, pattern, release, wait, wait_for, goto,
+random, light, emit, log, stop. Any step may carry a ``label``; a step with
+only a label is a jump target. Levels and intensities are percent (0–100).
+
+The player is one control source ("scene"): its levels mix with Intiface /
+API / OSC (highest wins) and are released when the scene ends or is stopped.
+It uses only outputs with "Allow external control" on, checked before start.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import re
+import time
+from pathlib import Path
+
+from ..models import config_directory, MAX_DURATION_MS
+from .ids import OutputId, parse_sensor
+
+SOURCE = 'scene'
+STEP_TYPES = {'set', 'ramp', 'pulse', 'pattern', 'release', 'wait', 'wait_for', 'goto', 'random',
+              'light', 'emit', 'log', 'stop'}
+EVENTS = {'press', 'release', 'motion', 'still', 'signal'}
+MAX_STEPS = 2000
+MAX_SCENE_BYTES = 512_000
+NAME_RE = re.compile(r'^[\w\- .()]{1,80}$')
+
+
+def scenes_directory() -> Path:
+    return config_directory() / 'scenes'
+
+
+class SceneError(ValueError):
+    pass
+
+
+def _number(step, key, low, high, default=None, index=0):
+    value = step.get(key, default)
+    if value is None:
+        raise SceneError(f'Step {index + 1}: "{key}" is required')
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        raise SceneError(f'Step {index + 1}: "{key}" must be a number') from None
+    if not low <= value <= high:
+        raise SceneError(f'Step {index + 1}: "{key}" must be {low:g}–{high:g}')
+    return value
+
+
+def validate_scene(scene) -> dict:
+    """Check structure and values; returns a normalised copy. Raises SceneError."""
+    if not isinstance(scene, dict):
+        raise SceneError('A scene must be a JSON object')
+    name = str(scene.get('name', 'Untitled'))[:80]
+    steps = scene.get('steps')
+    if not isinstance(steps, list) or not steps:
+        raise SceneError('A scene needs a non-empty "steps" list')
+    if len(steps) > MAX_STEPS:
+        raise SceneError(f'At most {MAX_STEPS} steps')
+    labels = {}
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            raise SceneError(f'Step {index + 1} must be an object')
+        if 'label' in step:
+            label = str(step['label'])
+            if label in labels:
+                raise SceneError(f'Label "{label}" is used twice')
+            labels[label] = index
+    outputs, sensors = set(), set()
+    for index, step in enumerate(steps):
+        kind = step.get('do')
+        if kind is None:
+            if set(step) - {'label', 'note'}:
+                raise SceneError(f'Step {index + 1} has no "do"')
+            continue
+        if kind not in STEP_TYPES:
+            raise SceneError(f'Step {index + 1}: unknown "do": {kind!r}')
+        if kind in ('set', 'ramp', 'pulse', 'pattern') or (kind == 'release' and step.get('output', 'all') != 'all'):
+            try:
+                outputs.add(OutputId.parse(step.get('output')))
+            except ValueError as exc:
+                raise SceneError(f'Step {index + 1}: {exc}') from None
+        if kind == 'set':
+            _number(step, 'level', 0, 100, index=index)
+        elif kind == 'ramp':
+            _number(step, 'to', 0, 100, index=index)
+            _number(step, 'seconds', 0.1, 3600, index=index)
+            if 'from' in step:
+                _number(step, 'from', 0, 100, index=index)
+        elif kind == 'pulse':
+            _number(step, 'intensity', 0, 100, step.get('level'), index=index)
+            _number(step, 'seconds', 0.05, MAX_DURATION_MS / 1000, index=index)
+        elif kind == 'pattern':
+            if step.get('pattern') is not None and not isinstance(step.get('pattern'), str):
+                raise SceneError(f'Step {index + 1}: "pattern" must be a name or null')
+        elif kind == 'wait':
+            if 'min' in step or 'max' in step:
+                low = _number(step, 'min', 0, 86400, index=index)
+                if _number(step, 'max', 0, 86400, index=index) < low:
+                    raise SceneError(f'Step {index + 1}: "max" is below "min"')
+            else:
+                _number(step, 'seconds', 0, 86400, index=index)
+        elif kind == 'wait_for':
+            if step.get('event') not in EVENTS:
+                raise SceneError(f'Step {index + 1}: "event" must be one of {", ".join(sorted(EVENTS))}')
+            if step.get('event') == 'signal' and not step.get('name'):
+                raise SceneError(f'Step {index + 1}: a signal wait needs a "name"')
+            if 'timeout' in step:
+                _number(step, 'timeout', 0, 86400, index=index)
+            if step.get('sensor', 'any') != 'any':
+                try:
+                    sensors.add(parse_sensor(step['sensor']))
+                except ValueError as exc:
+                    raise SceneError(f'Step {index + 1}: {exc}') from None
+        elif kind == 'light':
+            if step.get('sensor', 'all') != 'all':
+                try:
+                    sensors.add(parse_sensor(step['sensor']))
+                except ValueError as exc:
+                    raise SceneError(f'Step {index + 1}: {exc}') from None
+        elif kind == 'random':
+            options = step.get('options')
+            if not isinstance(options, list) or not options:
+                raise SceneError(f'Step {index + 1}: "options" must list labels')
+            for option in options:
+                label = option.get('label') if isinstance(option, dict) else option
+                if label not in labels:
+                    raise SceneError(f'Step {index + 1}: unknown label "{label}"')
+        if kind == 'goto':
+            target = step.get('to', step.get('target'))
+            if target is None:
+                raise SceneError(f'Step {index + 1}: "goto" needs "to": "<label>"')
+            if target not in labels:
+                raise SceneError(f'Step {index + 1}: unknown label "{target}"')
+            if 'times' in step:
+                _number(step, 'times', 1, 100000, index=index)
+        for jump in ('else',):
+            if jump in step and step[jump] not in labels:
+                raise SceneError(f'Step {index + 1}: unknown label "{step[jump]}"')
+    return {'name': name, 'steps': steps, 'labels': labels, 'outputs': outputs, 'sensors': sensors,
+            'loop': bool(scene.get('loop', False))}
+
+
+def load_scene_file(name: str) -> dict:
+    if not NAME_RE.fullmatch(name) or name.startswith('.'):
+        raise SceneError('Invalid scene name')
+    path = scenes_directory() / (name if name.endswith('.json') else f'{name}.json')
+    if not path.is_file():
+        raise SceneError(f'No scene named "{name}" in {scenes_directory()}')
+    if path.stat().st_size > MAX_SCENE_BYTES:
+        raise SceneError('Scene file is too large')
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise SceneError(f'Could not read {path.name}: {exc}') from None
+    data.setdefault('name', path.stem)
+    return data
+
+
+def list_scene_files() -> list[str]:
+    folder = scenes_directory()
+    if not folder.is_dir():
+        return []
+    return sorted(p.stem for p in folder.glob('*.json') if p.is_file())
+
+
+class ScenePlayer:
+    """Plays one scene at a time on the external-control event loop."""
+    def __init__(self, hub):
+        self.hub = hub
+        self.task: asyncio.Task | None = None
+        self.scene: dict | None = None
+        self.step_index = 0
+        self.owner: str | None = None   # API source that started it (for stop-on-disconnect)
+        self.held: dict[str, int] = {}  # output -> percent held by this scene
+        self.signals: asyncio.Queue | None = None
+        self._refresh: asyncio.Task | None = None
+
+    @property
+    def playing(self) -> bool:
+        return self.task is not None and not self.task.done()
+
+    def status(self) -> dict:
+        if not self.playing:
+            return {'playing': False}
+        step = self.scene['steps'][self.step_index] if self.step_index < len(self.scene['steps']) else {}
+        return {'playing': True, 'name': self.scene['name'], 'step': self.step_index + 1,
+                'steps': len(self.scene['steps']), 'doing': step.get('do') or step.get('label')}
+
+    def _publish(self, topic, data):
+        self.hub.bus.publish(topic, data)
+
+    def check_permissions(self, scene: dict):
+        known = set(self.hub.all_outputs())
+        for output in scene['outputs']:
+            if output not in known:
+                raise SceneError(f'Scene uses an unknown output: {output.public}')
+            if not self.hub.settings.external_allowed(output.settings_key):
+                raise SceneError(f'Scene uses {output.public}, which does not allow external control')
+        for address in scene['sensors']:
+            if address not in self.hub.ble_manager.devices:
+                raise SceneError(f'Scene uses an unknown sensor: pawprint:{address}')
+
+    async def play(self, raw_scene: dict, owner: str | None = None) -> dict:
+        scene = validate_scene(raw_scene)
+        self.check_permissions(scene)
+        await self.stop('replaced')
+        self.scene, self.owner, self.step_index = scene, owner, 0
+        self.signals = asyncio.Queue()
+        self.held.clear()
+        self.task = asyncio.create_task(self._run())
+        self._refresh = asyncio.create_task(self._refresh_vibration())
+        self._publish('scene.state', {'playing': True, 'name': scene['name']})
+        self.hub.log(f'Scene "{scene["name"]}" started ({len(scene["steps"])} steps)', source='scene')
+        return self.status()
+
+    async def stop(self, reason: str = 'stopped'):
+        task, refresh = self.task, self._refresh
+        self.task = self._refresh = None
+        for t in (refresh, task):
+            if t is not None and not t.done():
+                t.cancel()
+                await asyncio.gather(t, return_exceptions=True)
+        if task is not None:
+            await self._cleanup(reason)
+
+    async def _cleanup(self, reason: str):
+        self.hub.release(SOURCE)
+        self.hub.clear_patterns(SOURCE)
+        self.held.clear()
+        name = self.scene['name'] if self.scene else ''
+        self._publish('scene.state', {'playing': False, 'name': name, 'reason': reason})
+        self.hub.log(f'Scene "{name}" {reason}; its levels were released (no PiShock STOP is sent)',
+                     source='scene')
+
+    def signal(self, name: str):
+        if self.signals is not None:
+            self.signals.put_nowait(('signal', {'name': str(name)}))
+
+    async def _refresh_vibration(self):
+        """PiShock vibration repeats only while fresh input arrives: keep held levels fresh."""
+        try:
+            while True:
+                await asyncio.sleep(0.5)
+                for output, percent in list(self.held.items()):
+                    if output.startswith('pishock:') and output.endswith(':vibration') and percent > 0:
+                        try:
+                            self.hub.set_level(output, SOURCE, percent)
+                        except Exception:
+                            pass
+        except asyncio.CancelledError:
+            pass
+
+    def _set(self, output: str, percent: float):
+        result = self.hub.set_level(output, SOURCE, percent)
+        self.held[OutputId.parse(output).public] = result['level']
+
+    async def _run(self):
+        scene = self.scene
+        steps, labels = scene['steps'], scene['labels']
+        counters: dict[int, int] = {}
+        reason = 'finished'
+        try:
+            index = 0
+            while True:
+                if index >= len(steps):
+                    if scene['loop']:
+                        index = 0
+                        continue
+                    break
+                self.step_index = index
+                step = steps[index]
+                kind = step.get('do')
+                self._publish('scene.step', {'name': scene['name'], 'step': index + 1, 'do': kind,
+                                             'label': step.get('label')})
+                next_index = index + 1
+                if kind == 'set':
+                    self._set(step['output'], float(step['level']))
+                elif kind == 'ramp':
+                    output = OutputId.parse(step['output']).public
+                    start = float(step.get('from', self.held.get(output, 0)))
+                    end, seconds = float(step['to']), float(step['seconds'])
+                    t0 = time.monotonic()
+                    while True:
+                        progress = min(1.0, (time.monotonic() - t0) / seconds)
+                        self._set(output, start + (end - start) * progress)
+                        if progress >= 1.0:
+                            break
+                        await asyncio.sleep(0.1)
+                elif kind == 'pulse':
+                    await self._pulse(step)
+                elif kind == 'pattern':
+                    self.hub.set_pattern(step['output'], SOURCE, step.get('pattern'), step.get('amplitude'))
+                elif kind == 'release':
+                    target = step.get('output', 'all')
+                    if target == 'all':
+                        self.hub.release(SOURCE)
+                        self.held.clear()
+                    else:
+                        self.hub.release(SOURCE, target)
+                        self.held.pop(OutputId.parse(target).public, None)
+                elif kind == 'wait':
+                    seconds = (random.uniform(float(step['min']), float(step['max']))
+                               if 'min' in step else float(step['seconds']))
+                    await asyncio.sleep(seconds)
+                elif kind == 'wait_for':
+                    matched = await self._wait_for(step)
+                    if not matched and 'else' in step:
+                        next_index = labels[step['else']]
+                elif kind == 'goto':
+                    target = step.get('to', step.get('target'))
+                    if 'times' in step:
+                        count = counters.get(index, 0)
+                        if count < int(float(step['times'])):
+                            counters[index] = count + 1
+                            next_index = labels[target]
+                        else:
+                            counters[index] = 0
+                    else:
+                        next_index = labels[target]
+                elif kind == 'random':
+                    options = step['options']
+                    names = [o.get('label') if isinstance(o, dict) else o for o in options]
+                    weights = [float(o.get('weight', 1)) if isinstance(o, dict) else 1.0 for o in options]
+                    next_index = labels[random.choices(names, weights=weights)[0]]
+                elif kind == 'light':
+                    targets = ([s['id'] for s in self.hub.describe_sensors() if s['connected']]
+                               if step.get('sensor', 'all') == 'all' else [step['sensor']])
+                    for sensor in targets:
+                        try:
+                            self.hub.sensor_light(sensor, step.get('color', 'off'), step.get('blink'),
+                                                  step.get('speed', 'slow'))
+                        except (ConnectionError, LookupError) as exc:
+                            self.hub.log(f'Scene light: {exc}', source='scene', level='warn')
+                elif kind == 'emit':
+                    self._publish('scene.event', {'name': str(step.get('name', '')), 'scene': scene['name'],
+                                                  'data': step.get('data')})
+                elif kind == 'log':
+                    self.hub.log(f'Scene: {str(step.get("text", ""))[:300]}', source='scene')
+                elif kind == 'stop':
+                    break
+                index = next_index
+                await asyncio.sleep(0)  # yield between instant steps (and goto loops)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            reason = f'stopped with an error at step {self.step_index + 1}: {exc}'
+            self._publish('scene.error', {'name': scene['name'], 'step': self.step_index + 1, 'error': str(exc)})
+        if self.task is asyncio.current_task():
+            self.task = None
+            if self._refresh is not None:
+                self._refresh.cancel()
+                self._refresh = None
+            await self._cleanup(reason)
+
+    async def _pulse(self, step):
+        output = OutputId.parse(step['output'])
+        self.hub.check_output(output.public)
+        intensity = float(step.get('intensity', step.get('level')))
+        seconds = float(step['seconds'])
+        if output.family == 'pishock':
+            sent, text = await asyncio.wait_for(
+                asyncio.wrap_future(self.hub.pishock_pulse(output, intensity, seconds)), timeout=6)
+            if not sent:
+                self.hub.log(f'Scene pulse on {output.public} not sent: {text}', source='scene', level='warn')
+            if step.get('wait', True):
+                await asyncio.sleep(seconds)
+        else:
+            previous = self.held.get(output.public, 0)
+            self._set(output.public, intensity)
+            await asyncio.sleep(seconds)
+            self._set(output.public, previous)
+
+    async def _wait_for(self, step) -> bool:
+        """Wait for a sensor event or API signal; False on timeout."""
+        event = step['event']
+        sensor = step.get('sensor', 'any')
+        timeout = float(step['timeout']) if 'timeout' in step else None
+        while not self.signals.empty():  # only signals sent while waiting count
+            self.signals.get_nowait()
+        q, sink = self.hub.bus.subscribe_async(asyncio.get_running_loop())
+        topics = {'press': 'pawprint.button', 'release': 'pawprint.button',
+                  'motion': 'pawprint.motion', 'still': 'pawprint.motion'}
+        deadline = None if timeout is None else time.monotonic() + timeout
+        try:
+            while True:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    return False
+                getters = [asyncio.ensure_future(q.get()), asyncio.ensure_future(self.signals.get())]
+                done, pending = await asyncio.wait(getters, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+                if not done:
+                    return False
+                for task in done:
+                    topic, data = task.result()
+                    if event == 'signal':
+                        if topic == 'signal' and data.get('name') == step['name']:
+                            return True
+                        continue
+                    if topic != topics[event]:
+                        continue
+                    if sensor != 'any' and data.get('sensor', '').upper() != str(sensor).upper():
+                        continue
+                    if event == 'press' and data.get('pressed') is True:
+                        return True
+                    if event == 'release' and data.get('pressed') is False:
+                        return True
+                    if event == 'motion' and data.get('moving') is True:
+                        return True
+                    if event == 'still' and data.get('moving') is False:
+                        return True
+        finally:
+            self.hub.bus.unsubscribe(sink)

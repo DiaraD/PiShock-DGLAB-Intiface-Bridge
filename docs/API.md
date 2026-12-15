@@ -1,0 +1,127 @@
+# External control: WebSocket API and OSC
+
+Since 0.5.0 the bridge is a small hub. Intiface is one way in; other programs can use the **WebSocket API** or **OSC**, and the built-in **scene player** can run a script of steps. All of them share the same outputs and rules.
+
+## Rules that always apply
+
+- **Nothing is reachable until you allow it.** Each output has an *Allow external control* switch on the **Control** page (off by default). *Expose* on the Dashboard is only for Intiface.
+- **Highest level wins.** When several sources drive one output (Intiface, each API client, OSC, a scene), the output follows the highest level any of them currently holds.
+- **Released when the source goes away.** An API client's levels and waveform choices are dropped when it disconnects, a scene's when it ends or is stopped. OSC levels hold until changed, until *Hold* seconds pass without a new message (if set), or until OSC is turned off.
+- **PiShock rules are unchanged:** max shock, durations, cooldowns, about 0.8 s between commands to one shocker, one shock command per trigger, and **never an automatic STOP**. A held vibration level keeps repeating only while its source is alive (an open API connection, OSC, or a playing scene).
+- **Local only by default.** The API and OSC listen on `127.0.0.1`. *Allow other computers on my network* opens them to your LAN. The API needs a token; OSC has no password.
+- **Release all external** on the Control page stops the scene and drops every API/OSC/scene level at once (it does not send a PiShock STOP).
+
+## IDs
+
+| Thing | ID | Example |
+|---|---|---|
+| PiShock output | `pishock:<hub>:<shocker>:<vibration\|beep\|shock>` | `pishock:12345:67890:vibration` |
+| DG-LAB channel | `dglab:<bluetooth address>:<A\|B>` | `dglab:AA:BB:CC:DD:EE:FF:A` |
+| Pawprint sensor | `pawprint:<bluetooth address>` | `pawprint:11:22:33:44:55:66` |
+
+*Copy IDs* on the Control page copies all of them.
+
+Levels are **percent, 0–100**. Like Intiface they move in 5 % steps (0–20 internally).
+
+## WebSocket API
+
+Turn it on under **Control → WebSocket API**. Default address `ws://127.0.0.1:54830`. Every message is a JSON object. Requests can carry an `id`; the reply repeats it with `"ok": true` or `"ok": false, "error": "…"`.
+
+### 1. Say hello (within 5 s)
+
+```json
+{"id": 1, "type": "hello", "token": "<token from the Control page>", "name": "My scene tool",
+ "subscribe": ["pawprint.*", "scene.*"]}
+```
+
+The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensors`, `pishock` and `scene`. Each output lists `id`, `name`, `kind`, `allowed`, `ready` and, for DG-LAB, `level` and `pattern`. A wrong token closes the connection (code 4003).
+
+`subscribe` is optional; the default `["*"]` sends every event except the 10-per-second streams `dglab.output-frame` and `pawprint.raw` (ask for those by name).
+
+### 2. Requests
+
+| `type` | Fields | Does |
+|---|---|---|
+| `devices.list` | – | Fresh snapshot (same as in the hello reply) |
+| `output.set` | `output`, `level` (0–100) | Hold a level until changed, released, or you disconnect |
+| `output.pulse` | `output`, `intensity` (0–100), `seconds` | PiShock: one command of that length (max 15 s), subject to all cooldowns; the reply says whether it was sent. DG-LAB: that level for that long (max 60 s), then back |
+| `output.pattern` | `output`, `pattern` (name or `null`), `amplitude`? | DG-LAB: use another waveform while you are connected (not saved). `null` goes back to the saved one. Names as in the app, e.g. `"Pulse"`, `"Sine"` or official ones like `"dg:TIDE"` |
+| `output.release` | `output`? | Drop your level on one output, or on all |
+| `patterns.list` | – | Waveform names for `output.pattern`: `basic`, and the official `coyote` / `opossum` ones |
+| `sensor.light` | `sensor`, `color`, `blink`?, `speed`? | Pawprint shoulder light: `off yellow red purple blue cyan green white`; with `blink`, flashes between `color` and `blink` (`speed`: `slow`, `fast`) |
+| `scene.play` | `scene` (object) **or** `name` | Play a scene (see [SCENES.md](SCENES.md)); `"stop_on_disconnect": false` keeps it running after you leave |
+| `scene.stop` / `scene.status` / `scene.list` | – | |
+| `scene.signal` | `name` | Wakes a `wait_for` step waiting for that signal |
+| `subscribe` | `topics` | Replace your event filter (`"*"`, `"pawprint.*"`, exact topics) |
+| `emit` | `name`, `data`? | Broadcast `client.event` to all clients (e.g. one tool telling another) |
+| `ping` | – | |
+
+### 3. Events
+
+```json
+{"type": "event", "topic": "pawprint.button", "data": {"sensor": "pawprint:11:22:33:44:55:66", "pressed": true}}
+```
+
+| Topic | Data |
+|---|---|
+| `pawprint.button` | `sensor`, `pressed` (`reason: "disconnected"` when released by a lost link) |
+| `pawprint.motion` | `sensor`, `moving`, `acceleration` (0–255) |
+| `pawprint.status` | `sensor`, `battery` (%) |
+| `pawprint.raw` *(only if asked)* | `sensor`, `pressed`, `acceleration`, `angle` [x, y, z], `voltage`, `sequence` — every 100 ms |
+| `scene.state` | `playing`, `name`, `reason` |
+| `scene.step` | `name`, `step`, `do`, `label` |
+| `scene.event` | `name`, `scene`, `data` — from an `emit` step |
+| `scene.error` | `name`, `step`, `error` |
+| `dglab.device-status` | `device`, `state` |
+| `dglab.output-frame` *(only if asked)* | `device`, `channels` {A/B: {level}} |
+| `pishock.state`, `pishock.command`, `pishock.log`, … | as shown in the app |
+| `client.event` | `from`, `name`, `data` |
+| `hub.log` | `text`, `source`, `level` |
+
+### Python example
+
+[`examples/api_client.py`](../examples/api_client.py) connects, lists outputs, ramps a DG-LAB channel and prints Pawprint presses:
+
+```
+python examples/api_client.py --token <token> --output dglab:AA:BB:CC:DD:EE:FF:A
+```
+
+## OSC
+
+Turn it on under **Control → OSC**. The bridge listens on UDP **9420** and sends events to `127.0.0.1:9421` (set *Send port* to 0 to send nothing).
+
+### In
+
+Values: a **float is 0–1**, an **int is 0–100**, `True`/`False` is 100/0 %. Bluetooth addresses may be written without colons (`AABBCCDDEEFF`) or with dashes.
+
+| Address | Arguments |
+|---|---|
+| `/bridge/pishock/<hub>/<shocker>/<mode>` | level |
+| `/bridge/dglab/<address>/<A\|B>` | level |
+| `/bridge/pulse/pishock/<hub>/<shocker>/<mode>` | intensity, seconds |
+| `/bridge/pulse/dglab/<address>/<A\|B>` | intensity, seconds |
+| `/bridge/pattern/dglab/<address>/<A\|B>` | waveform name (empty = saved one) |
+| `/bridge/release` | – (drops all OSC levels) |
+| `/bridge/scene/play` | scene file name |
+| `/bridge/scene/stop` | – (or `True`; `False`/0 is ignored, for buttons) |
+| `/bridge/scene/signal` | signal name |
+| `/bridge/sensor/light/<address>` | colour, blink colour? |
+| `/avatar/parameters/<Name>` | level — only for names mapped on the Control page (`Name = output id`) |
+
+The VRChat mapping lets avatar parameters drive outputs directly: map e.g. `TailTouch = dglab:AA:BB:CC:DD:EE:FF:A`, and point VRChat's OSC output at the bridge's listen port (VRChat sends to 9000 by default, so either set the bridge's *Listen port* to 9000 or use an OSC router).
+
+### Out
+
+| Address | Value |
+|---|---|
+| `/bridge/pawprint/<address>/button` | `True`/`False` |
+| `/bridge/pawprint/<address>/moving` | `True`/`False` |
+| `/bridge/pawprint/<address>/battery` | int % |
+| `/bridge/pawprint/<address>/acceleration` | float 0–255, every 100 ms |
+| `/bridge/scene/playing` | `True`/`False` |
+| `/bridge/scene/step` | int |
+| `/bridge/scene/event` | name from an `emit` step |
+
+## Headless mode
+
+`python main.py --headless` runs the hub without a window, using the settings from the app (pair devices and set permissions in the app first). Options: `--pishock` connects PiShock with the saved key (also done when *Connect at launch* is on in settings), `--play <scene>` plays a scene, `--quiet` shows only warnings and errors. Stop with Ctrl+C.

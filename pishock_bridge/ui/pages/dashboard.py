@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from ...dglab_output import OPOSSUM, COYOTE3
+from ...dglab_pawprint import PAWPRINT, COLORS
 from ...dglab_patterns import replace_pattern, pattern_label
 from ...dglab_virtual import VIRTUAL_MODELS, dg_virtual_address
 from ...intiface import model_for, virtual_address
@@ -27,7 +28,7 @@ class DashboardPage(Page):
             ('1', 'Intiface Central', 'Enable the Device WebSocket Server and add protocol “lovense” '
                                       'with Device Address “LVSDevice”.', 'intiface'),
             ('2', 'PiShock (optional)', 'Enter your username, API key and shocker IDs.', 'pishock'),
-            ('3', 'DG-LAB (optional)', 'Scan for your Opossum or Coyote 3.0 and pair it once.', 'dglab'),
+            ('3', 'DG-LAB (optional)', 'Scan for your Opossum, Coyote 3.0 or Pawprint and pair it once.', 'dglab'),
         )
         for number, title, text, page in steps:
             row = ttk.Frame(self.welcome.body, style='Card.TFrame')
@@ -76,6 +77,7 @@ class DashboardPage(Page):
         app.on('credentials', self.refresh_welcome)
         app.on('dg-devices', self.rebuild_dglab)
         app.on('dg-live', self.refresh_dglab)
+        app.on('dg-live', self.refresh_sensors)
         app.on('dg-exposure', lambda a, c: self.refresh_dglab())
         app.on('dg-profile', self.refresh_profile)
         app.on('playhead', self.refresh_playheads)
@@ -187,6 +189,7 @@ class DashboardPage(Page):
             child.destroy()
         self.channel_tiles.clear()
         self.device_chips = {}
+        self.sensor_tiles = {}
         devices = list(app.ble_manager.devices.items())
         if not devices:
             card = Card(self.dglab_host, 'DG-LAB', 'Opossum vibration controller · Coyote 3.0 e-stim')
@@ -207,6 +210,9 @@ class DashboardPage(Page):
             self.device_chips[address] = chip
             ttk.Button(card.actions, text='Reconnect', style='Ghost.TButton',
                        command=lambda a=address: app.reconnect_device(a)).pack(side='left')
+            if device.kind == PAWPRINT:
+                self._sensor_tile(card.body, address)
+                continue
             ttk.Button(card.actions, text='Edit waveforms', style='Ghost.TButton',
                        command=lambda a=address: self._edit(a)).pack(side='left')
             if device.kind not in (OPOSSUM, COYOTE3):
@@ -257,6 +263,54 @@ class DashboardPage(Page):
             responsive(tiles_host, items, 640, pad=5)
         self.refresh_dglab()
         self.refresh_welcome()
+
+    def _sensor_tile(self, parent, address):
+        app = self.app
+        tile = tk.Frame(parent, bg=C.surface2, padx=S(12), pady=S(10))
+        tile.pack(fill='x')
+        top = tk.Frame(tile, bg=C.surface2)
+        top.pack(fill='x')
+        button = tk.Label(top, text='Button', bg=C.surface2, fg=C.faint, font=F.bold, width=10, anchor='w')
+        button.pack(side='left')
+        motion = tk.Label(top, text='Still', bg=C.surface2, fg=C.faint, font=F.base, width=8, anchor='w')
+        motion.pack(side='left', padx=(S(8), 0))
+        battery = tk.Label(top, text='', bg=C.surface2, fg=C.muted, font=F.small)
+        battery.pack(side='left', padx=(S(8), 0))
+        light = tk.StringVar(value='')
+        combo = ttk.Combobox(top, textvariable=light, values=list(COLORS), state='readonly', width=8)
+        combo.pack(side='right')
+        combo.bind('<<ComboboxSelected>>', lambda e: app.sensor_light(address, light.get()))
+        tk.Label(top, text='Light', bg=C.surface2, fg=C.faint, font=F.small).pack(side='right', padx=(0, S(6)))
+        mid = tk.Frame(tile, bg=C.surface2)
+        mid.pack(fill='x', pady=(S(8), 0))
+        bar = LevelBar(mid, width=200, bg=C.surface2)
+        bar.pack(side='left', fill='x', expand=True)
+        reading = tk.Label(mid, text='', bg=C.surface2, fg=C.faint, font=F.mono, anchor='e', width=30)
+        reading.pack(side='left', padx=(S(10), 0))
+        note = tk.Label(tile, text='Press, release and motion go to scenes, API clients and OSC '
+                                   '(set those up on the Control page).', bg=C.surface2, fg=C.faint,
+                        font=F.small, justify='left', anchor='w')
+        note.pack(fill='x', pady=(S(6), 0))
+        note.bind('<Configure>', lambda e: note.configure(wraplength=max(S(120), e.width - S(4))))
+        self.sensor_tiles[address] = {'button': button, 'motion': motion, 'battery': battery, 'bar': bar,
+                                      'reading': reading}
+
+    def refresh_sensors(self):
+        for address, tile in getattr(self, 'sensor_tiles', {}).items():
+            info = self.app.sensors.get(address, {})
+            live = info.get('connected') and self.app.dg_status.get(address) == 'Connected'
+            pressed = bool(live and info.get('pressed'))
+            tile['button'].configure(text='● Pressed' if pressed else ('○ Released' if live else 'Button'),
+                                     fg=C.accent if pressed else (C.text if live else C.faint))
+            moving = bool(live and info.get('moving'))
+            tile['motion'].configure(text='Moving' if moving else 'Still', fg=C.warning if moving else C.faint)
+            battery = info.get('battery')
+            tile['battery'].configure(text=f'Battery {battery}%' if live and battery is not None else '')
+            raw = info.get('reading') if live else None
+            fresh = raw and time.monotonic() - info.get('reading_time', 0) <= 1.5
+            tile['bar'].set(round(raw['acceleration'] / 2.55) if fresh else 0, C.warning)
+            tile['reading'].configure(text=(f'angle {raw["angle"][0]:>4} {raw["angle"][1]:>4} {raw["angle"][2]:>4}'
+                                            f'  {raw["voltage"]:.2f} V') if fresh else '')
 
     def _edit(self, address):
         self.app.dg_selected = address

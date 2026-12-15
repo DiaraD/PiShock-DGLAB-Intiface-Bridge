@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.5.0 — 2026-12-15
+
+### A hub, not only an Intiface bridge
+- The bridge core now owns the devices, settings and live state (`pishock_bridge/hub/`). The window is one client of it; Intiface, the WebSocket API, OSC and the scene player are control sources.
+- **Several sources per output:** each output follows the highest level any source holds (Intiface, each API client, OSC, a scene). For PiShock this goes through a mixer in front of the existing controller, so all PiShock rules are unchanged (max shock, durations, cooldowns, 0.8 s spacing, one shock command per trigger, no automatic STOP).
+- **Allow external control** per output (new Control page), separate from *Expose* for Intiface; off by default. Turning it off drops external levels at once.
+- **WebSocket API** (`ws://127.0.0.1:54830`, token): list devices, `output.set`, `output.pulse`, `output.pattern` (temporary DG-LAB waveform), `output.release`, `sensor.light`, `scene.*`, `patterns.list`, `emit`, and event subscriptions. A client's levels and waveform choices are released when it disconnects. Held PiShock vibration keeps repeating only while the client stays connected. See docs/API.md.
+- **OSC** (UDP 9420 in, 9421 out): `/bridge/pishock/…`, `/bridge/dglab/…`, pulses, waveforms, scenes, signals, Pawprint light, and VRChat `/avatar/parameters/<Name>` mapped to outputs. Pawprint and scene events are sent back. Optional hold time.
+- API and OSC listen on this PC only unless *Allow other computers on my network* is on.
+- **Scene player:** JSON scenes with set, ramp, pulse, pattern, release, wait (fixed or random), wait_for (Pawprint press/release/motion/still or a named signal, with timeout and else-branch), goto (with repeat count), random, light, emit, log and stop. Output permissions are checked before a scene starts; its levels and waveform changes are undone when it ends. See docs/SCENES.md.
+- **Headless mode:** `python main.py --headless [--pishock] [--play <scene>] [--quiet]`.
+- New **Connect to PiShock when the app starts** option (Settings).
+
+### DG-LAB Pawprint button sensor (PPS)
+- Recognised when scanning (`47L120300`, V1.1; `47L120100` is V1.0 firmware and should be updated in the DG-LAB app first), paired and remembered like the controllers.
+- Runs in raw sensor mode (the required 50 command is sent first), decodes the 100 ms reports (button, acceleration, X/Y/Z angle, external voltage) and battery, and turns them into press/release/motion events.
+- Dashboard tile: button, motion, battery, live acceleration and angle, and the shoulder-light colour.
+
+### Fixes
+- A DG-LAB output writer that starts (first connection, or after a reconnect) now picks up the levels its sources still hold, instead of starting at 0.
+- After a lost Bluetooth link only Intiface input is cleared (its session re-sends); levels held by a connected API client, OSC or a playing scene resume. *Reconnect*, *Forget*, pairing and closing the app still clear everything.
+
+### Interface
+- New **Control** page (permissions, API, OSC, network) and **Scenes** page; the Activity log has an *API · OSC · Scenes* filter.
+
+### Tests
+- 168 automated tests (was 152): the API end to end over a real WebSocket, OSC in and out over UDP, scenes with Pawprint waits, timeouts and signals, Pawprint protocol and session through the Bluetooth manager, external-only channels, the mixer, and a GUI test for the new pages and the Pawprint tile.
+
 ## 0.4.0 — 2026-11-25
 
 ### Waveforms, in the style of the DG-LAB app

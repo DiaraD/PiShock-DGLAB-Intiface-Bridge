@@ -1,0 +1,68 @@
+{
+  "name": "Press the paw (example)",
+  "note": "Replace the output IDs (Control page → Copy IDs) and allow external control for those outputs before playing. Needs a connected Pawprint.",
+  "steps": [
+    {
+      "do": "light",
+      "color": "green"
+    },
+    {
+      "do": "set",
+      "output": "dglab:AA:BB:CC:DD:EE:FF:A",
+      "level": 20
+    },
+    {
+      "label": "round"
+    },
+    {
+      "do": "wait",
+      "min": 4,
+      "max": 12
+    },
+    {
+      "do": "light",
+      "color": "red",
+      "blink": "yellow",
+      "speed": "fast"
+    },
+    {
+      "do": "wait_for",
+      "event": "press",
+      "timeout": 3,
+      "else": "too-slow"
+    },
+    {
+      "do": "light",
+      "color": "green"
+    },
+    {
+      "do": "emit",
+      "name": "caught"
+    },
+    {
+      "do": "goto",
+      "to": "round",
+      "times": 5
+    },
+    {
+      "do": "stop"
+    },
+    {
+      "label": "too-slow"
+    },
+    {
+      "do": "light",
+      "color": "purple"
+    },
+    {
+      "do": "pulse",
+      "output": "dglab:AA:BB:CC:DD:EE:FF:A",
+      "intensity": 60,
+      "seconds": 2
+    },
+    {
+      "do": "goto",
+      "to": "round"
+    }
+  ]
+}
