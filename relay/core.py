@@ -439,7 +439,10 @@ class StateCore:
         live = self.state in (State.RUNNING, State.PAUSED)
         if live and self.cfg.require_frames:
             for label in ("B1", "B2"):
-                if now - self.last_frame.get(label, -math.inf) > self.cfg.stale_frame_s:
+                silence = now - self.last_frame.get(label, -math.inf)
+                # The bridge pauses a button's heartbeat while it is held (a ping would split the press).
+                allowed = self.cfg.held_grace_s if self.pressed.get(label) else self.cfg.stale_frame_s
+                if silence > allowed:
                     return self.stop(f"{label} readings stopped")
         if self.state is State.RUNNING:
             if self.checkin_until is None and self.checkin_due is not None and now >= self.checkin_due:

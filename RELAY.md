@@ -8,7 +8,7 @@ A single Python program (`python -m relay`) that runs the v3 state machine local
 |---|---|---|
 | 1 | State machine with a mock bridge and a scripted Master | Done, tested |
 | 2 | Open WebUI chat client and reply parser | Done; tested against a fake Open WebUI. Run `check-chat` against yours |
-| 3 | Bridge client against the real v0.5.0 hub | Next; needs three bridge changes (below) |
+| 3 | Bridge client against the real v0.5.0 hub | Next; the bridge changes it needed are done (below) |
 | 4 | Kokoro speech and cue sounds; voice acceptance test | Open |
 | 5 | Full dry run with devices, no participant | Open |
 | 6 | First real session | Open |
@@ -27,7 +27,7 @@ python -m relay demo                    (the whole relay with a MOCK bridge: typ
 
 | Rule | Behaviour |
 |---|---|
-| Any B1 press, a stop word typed in the chat (`stop`, `red`, `safeword`), a missed check-in, B1/B2 readings stopping for 1 s, B1/B2 disconnecting, the bridge dropping | **STOPPED**: everything to zero at once, sent before anything else; red light; an out-of-character message in the chat |
+| Any B1 press, a stop word typed in the chat (`stop`, `red`, `safeword`), a missed check-in, the B1/B2 heartbeat stopping for 3 s (10 s while held), B1/B2 disconnecting, the bridge dropping | **STOPPED**: everything to zero at once, sent before anything else; red light; an out-of-character message in the chat |
 | 3+ pulls not asked for within 5 s, 3+ B2 presses outside any window within 10 s, B3/B4 held 3 s without permission, any other sensor dropping, the Master's `stop:confirm` | **PAUSED**: everything to zero; immediate check-in |
 | Check-ins | Random 90–180 s, a 20 s window, delayed at most 30 s by a game window. Only a real press-and-release (under 3 s) on B2 answers |
 | Ceilings | Every level and pulse is clamped to the ceiling in `relay.toml` and refused unless RUNNING. Levels move in 5 % steps |
@@ -47,15 +47,13 @@ While STOPPED or PAUSED, the Master's device commands are ignored and its lines 
 3. **Lines the participant types are events, as the spec says.** But Open WebUI asks the model itself when someone types in the web UI, so the Master answers those anyway. The relay applies such replies like any other, with the same state rules.
 4. **The relay's lines go into the chat as user messages** prefixed `[relay]`. That's how the Master sees them as context.
 
-## What step 3 needs from the bridge (v0.5.0-hub)
+## What the bridge now provides for step 3 (v0.5.0-hub, 2026-12-16)
 
-1. **A PiShock STOP request.** The API has no way to send `m=e`, and *Release all external* explicitly sends none. The stop test showed STOP works. The relay's StopAll should release every level and send STOP to the shocker.
-2. **Reliable B1 presses.** The bridge reads PawPrints in raw mode, polled about every 110 ms. In test k, 8 of 20 quick taps were missed that way; the button's own trigger mode caught all of them. **A quick tap on B1 could go unnoticed.**
-   - Switch presses to trigger mode, ignoring presses for 1.5 s after a mode change. Keep raw frames, or pings, for the heartbeat.
-   - Until then, press B1 firmly (hold it for about half a second).
-3. **Raw frames for B1 and B2 must be subscribed** (`pawprint.raw`). That's how the relay notices a silent button.
+1. **PiShock STOP.** API requests `pishock.stop` and `stop.all` (OSC `/bridge/stop`). The relay's StopAll will use `stop.all`: every external level released, the scene stopped, and a STOP sent to every shocker.
+2. **Exact presses.** The Pawprints now default to *Presses: Exact* (trigger mode), which caught every quick tap in the hardware tests. Keep B1 to B4 on Exact.
+3. **Heartbeat.** The relay subscribes to `pawprint.heartbeat` (about once a second per button, paused while the button is held) and `pawprint.link`. Silence longer than `stale_frame_s` (3 s), or `held_grace_s` (10 s) while held, on B1 or B2 means STOPPED.
 
-What already helps: when the relay's API connection closes (a crash included), the bridge drops its levels by itself.
+During a session, also turn off *Expose* for Intiface on every output the relay drives, so only the relay drives them.
 
 ## Files
 

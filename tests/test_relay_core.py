@@ -99,10 +99,20 @@ def test_stop_word_in_chat(text):
 
 def test_b1_or_b2_silence_or_disconnect_stops_other_sensors_pause():
     core, clock, _ = opened()
-    clock.t += 1.2
+    clock.t += 3.2
     core.handle(Event("frame", {"label": "B2"}))
     actions = core.tick()
     assert core.state is State.STOPPED and "B1 readings stopped" in core.stop_reason
+    core, clock, _ = opened()                                  # a held B2 has no heartbeat for a while
+    core.handle(Event("button", {"label": "B2", "pressed": True}))
+    clock.t += 5
+    core.handle(Event("frame", {"label": "B1"}))
+    core.tick()
+    assert core.state is State.RUNNING
+    clock.t += 5.5
+    core.handle(Event("frame", {"label": "B1"}))
+    core.tick()
+    assert core.state is State.STOPPED and "B2" in core.stop_reason
     core, clock, _ = opened()
     core.handle(Event("sensor", {"label": "B2", "connected": False}))
     assert core.state is State.STOPPED

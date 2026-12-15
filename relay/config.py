@@ -47,8 +47,9 @@ class RelayConfig:
     pull_burst: tuple[int, float] = (3, 5.0)
     b2_burst: tuple[int, float] = (3, 10.0)
     sustained_tension_s: float = 3.0
-    stale_frame_s: float = 1.0        # B1/B2 raw frames (every ~110 ms): silence this long = link lost
-    require_frames: bool = True       # B1/B2 must be streaming before a session can open
+    stale_frame_s: float = 3.0        # B1/B2 heartbeat (pawprint.heartbeat, ~1/s): silence this long = link lost
+    held_grace_s: float = 10.0        # the heartbeat pauses while a button is held; allow this long
+    require_frames: bool = True       # B1/B2 heartbeats must be arriving before a session can open
     reconnect_settle_s: float = 1.5   # ignore B2-B4 game presses this long after a button reconnects
     decision_timeout_s: float = 10.0
     civet_cut: bool = True
