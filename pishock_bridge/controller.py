@@ -3,6 +3,12 @@
 Each accepted shock uses exactly one V2 ``m=s`` and the configured ``d``.
 No automatic ``m=e`` command is emitted on release, timeout, mode switch,
 exception, or connection loss. Broker errors propagate to the transport.
+
+Session exception (session_guard.py): when a session is paused, stopped or
+ended, :meth:`Controller.session_stop` sends ``m=e`` to every shocker. That is
+the only place this module sends a STOP. During a session, Intiface input is
+refused and the only PiShock output is the console's fixed thigh pulse
+(:meth:`Controller.session_pulse`).
 """
 from __future__ import annotations
 import asyncio
@@ -46,11 +52,15 @@ def describe_publish_error(exc: BaseException) -> str:
 
 
 class Controller:
-    def __init__(self, settings: Settings, broker, emit):
+    def __init__(self, settings: Settings, broker, emit, guard=None):
         self.settings = settings
         self.broker = broker
         self.emit = emit
         self.states: dict[str, OutputState] = {}
+        self.guard = guard  # optional SessionGuard; None = legacy behaviour
+
+    def _intiface_blocked(self) -> bool:
+        return self.guard is not None and self.guard.intiface_suppressed
 
     def _state(self, shocker: Shocker) -> OutputState:
         if shocker.uid not in self.states:
@@ -115,6 +125,9 @@ class Controller:
 
     async def test_beep(self, shocker: Shocker) -> None:
         """Explicit, short, beep-only ID check. No shock or vibrate output."""
+        if self._intiface_blocked():
+            self.emit("log", "Test beep blocked: a session is active (or exposure is locked)")
+            return
         if (not self.broker.connected or
                 shocker.paused or shocker.uid not in {d.uid for d in self.settings.devices}):
             self.emit("log", f"Test beep blocked for {shocker.uid}: disconnected, paused, or unknown ID")
@@ -162,6 +175,11 @@ class Controller:
         if mode not in MODES or not (0 <= level <= 20):
             return
         state = self._state(shocker)
+        if self._intiface_blocked():
+            # During a session the console is the only source of output.
+            if level > 0:
+                self._suppressed(state, shocker, mode, "session active: Intiface input refused")
+            return
         if not self.settings.is_enabled(shocker.uid, mode) or shocker.paused:
             return
         if mode == "vibration":
@@ -363,13 +381,16 @@ class Controller:
                 state.vib_task = None
 
     def _vibration_is_fresh(self, shocker: Shocker, state: OutputState) -> bool:
-        return (state.vib_desired > 0 and
+        return (state.vib_desired > 0 and not self._intiface_blocked() and
                 self.settings.is_enabled(shocker.uid, "vibration") and not shocker.paused and
                 self.broker.connected and
                 time.monotonic() - state.vib_last_input <= 2.5)
 
     async def test_vibration(self, shocker: Shocker) -> None:
         """Direct fixed vibration diagnostic, bypassing Intiface but not limits."""
+        if self._intiface_blocked():
+            self.emit("log", "Test vibration blocked: a session is active (or exposure is locked)")
+            return
         if (not self.broker.connected or shocker.paused
                 or shocker.uid not in {d.uid for d in self.settings.devices}):
             self.emit("log", f"Test vibration blocked for {shocker.uid}: disconnected or paused")
@@ -393,6 +414,80 @@ class Controller:
             self.emit("log", f"TEST VIBRATION -> {shocker.uid}: 50% for {duration}ms "
                              "(broker ACK only, no hardware confirmation)")
             self._report(shocker, "vibration", f"Test 50% for {duration / 1000:g}s · ACK")
+
+    async def session_stop(self, reason: str) -> dict[str, bool]:
+        """Session pause/stop/end: cancel everything local, then ``m=e`` to every shocker.
+
+        Until the harness STOP test passes, a pulse already running on a hub is
+        assumed to finish anyway, i.e. the stop may land up to one pulse late.
+        Returns uid -> whether the STOP was dispatched to the broker.
+        """
+        for state in self.states.values():
+            self._cancel_vibration(state)
+            self._cancel_timer(state)
+            state.active_mode = None
+            state.zero_seen = {m: False for m in MODES}
+            state.last_level = {m: 0 for m in MODES}
+        devices = list(self.settings.devices)
+        if not devices:
+            return {}
+        results = await asyncio.gather(*(self.broker.send_stop(d) for d in devices),
+                                       return_exceptions=True)
+        sent = {d.uid: (r is True) for d, r in zip(devices, results)}
+        late = self.guard.stop_late_bound_ms if self.guard is not None else 0
+        tail = (f"; a pulse already running may still finish (up to {late} ms late) until the STOP test passes"
+                if late else "")
+        missing = [uid for uid, ok in sent.items() if not ok]
+        self.emit("log", f"Session {reason}: PiShock STOP dispatched to {len(devices) - len(missing)}/{len(devices)} "
+                         f"shocker(s){tail}" + (f"; NOT dispatched: {', '.join(missing)}" if missing else ""))
+        return sent
+
+    async def session_pulse(self, shocker: Shocker, requested_percent: int) -> bool:
+        """The console's fixed thigh pulse: shortest session duration, capped level.
+
+        Refused unless the session is running and test k has passed (until then
+        audits run without the pulse). Returns True if a command was published.
+        """
+        guard = self.guard
+        if guard is None or not guard.outputs_allowed:
+            self.emit("log", f"{shocker.name} / shock: session pulse refused (no running session)")
+            return False
+        if not guard.pulse_allowed:
+            self.emit("log", f"{shocker.name} / shock: session pulse disabled until harness test k passes")
+            return False
+        if shocker.paused or shocker.uid not in {d.uid for d in self.settings.devices}:
+            self.emit("log", f"{shocker.name} / shock: session pulse refused (paused or unknown shocker)")
+            return False
+        if not self.broker.connected:
+            return False
+        state = self._state(shocker)
+        async with state.lock:
+            if not guard.outputs_allowed:
+                return False
+            if state.active_mode == "shock":
+                self._suppressed(state, shocker, "shock", "pulse still active")
+                return False
+            now = time.monotonic()
+            if now - state.last_shock_at < self.settings.shock_cooldown_ms / 1000:
+                self._suppressed(state, shocker, "shock", "shock cooldown")
+                return False
+            intensity = min(guard.shock_percent(requested_percent), int(self.settings.max_shock_percent))
+            duration = guard.ceilings.pulse_ms
+            if self.settings.max_pulse_ms > 0:
+                duration = min(duration, int(self.settings.max_pulse_ms))
+            if intensity <= 0 or duration <= 0:
+                self._not_sent(shocker, "shock", "session ceiling is 0")
+                return False
+            self._cancel_vibration(state)
+            self._cancel_timer(state)
+            state.active_mode = "shock"
+            state.last_output_at = now
+            state.last_shock_at = now
+            state.stop_task = asyncio.create_task(self._deadline_stop(shocker, state, "shock", duration))
+            await self.broker.publish(shocker, "shock", intensity, duration)
+        self.emit("log", f"{shocker.name} / shock: session pulse {intensity}% for {duration} ms (broker ACK only)")
+        self._report(shocker, "shock", f"Session pulse {intensity}% for {duration / 1000:g}s · ACK")
+        return True
 
     async def _deadline_stop(self, shocker: Shocker, state: OutputState, mode: str, duration: int):
         try:

@@ -699,6 +699,10 @@ class MainWindow:
         return (((frame['packet_count'] - 1) * .1 + age) % duration) / duration
 
     def pair_device(self, found) -> None:
+        from ..dglab_ble import is_pawprint_name
+        if is_pawprint_name(getattr(found, 'name', None)) or 'PawPrint' in str(getattr(found, 'device_type', '')):
+            self.set_error('Cannot pair: PawPrint buttons are input-only and can never be saved as an output')
+            return
         try:
             candidate = RememberedDevice(found.address, found.device_type, (found.name or found.device_type)[:80])
         except ValueError as exc:

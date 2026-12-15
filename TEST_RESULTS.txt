@@ -1,4 +1,14 @@
-PiShock · DG-LAB → Intiface Bridge v0.4.0
+PiShock · DG-LAB → Intiface Bridge v0.4.0 + unreleased PawPrint/session-safety branch
+Date: 2026-12-15 (branch pawprint-safety-harness)
+
+Local verification (Linux, Python 3.13, real websockets/bleak/pytest-asyncio installed):
+- 186 passed, 1 skipped (GUI tests: no Tk in this environment) with `python -m pytest -q`.
+  New: tests/test_pawprint.py, tests/test_session_guard.py, tests/test_pawprint_harness.py.
+- Modules compile under Python 3.11, 3.12 and 3.13.
+- Not hardware-verified: PawPrint BLE link, harness procedures, session gating on real devices.
+  Running the harness (PAWPRINT_TESTS.md) is the hardware verification.
+
+Previous record (v0.4.0):
 Date: 2026-11-25
 
 Local verification (Linux, Python 3.13):

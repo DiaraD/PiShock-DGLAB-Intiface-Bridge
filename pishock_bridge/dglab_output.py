@@ -11,7 +11,7 @@ failure commands. The host's latest explicit level is translated into packets.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 from .dglab_patterns import ChannelProfile, samples_for_frame, frequencies_for_frame
 
@@ -122,7 +122,8 @@ class DGOutputDriver:
     after reconnection (new driver begins with zero input levels).
     """
     def __init__(self, client, kind: str, emit: Callable[[str], None],
-                 options: OutputOptions | None = None, on_frame: Callable | None = None):
+                 options: OutputOptions | None = None, on_frame: Callable | None = None,
+                 guard=None):
         if kind not in {OPOSSUM, COYOTE3}:
             raise NotImplementedError(f'Output protocol not implemented: {kind}')
         self.client = client
@@ -135,6 +136,12 @@ class DGOutputDriver:
         self._notified = []
         self.packet_count = 0
         self.on_frame = on_frame
+        # Optional SessionGuard (session_guard.py). While a session is paused or
+        # stopped every frame carries level 0, and while a session is active the
+        # strength is clamped to the session ceiling. None = no session logic.
+        self.guard = guard
+        self._last_cap: int | None = None
+        self._last_b3: tuple[int, int] | None = None
         self._subscribed = False
         # Most DG-LAB manuals list this as a Write characteristic; Bleak must
         # use write-with-response when the peripheral does not advertise Write
@@ -151,6 +158,12 @@ class DGOutputDriver:
         if channel not in ('A', 'B'):
             raise ValueError('Channel must be A or B')
         self.levels[channel] = _range(level, 0, 20, 'Intiface level')
+
+    def frame_levels(self) -> tuple[int, int]:
+        """Levels for the next frame: zero while a session is paused or stopped."""
+        if self.guard is not None and self.guard.hold_outputs:
+            return 0, 0
+        return self.levels['A'], self.levels['B']
 
     def notification(self, sender, packet):
         frame = bytes(packet)
@@ -201,31 +214,45 @@ class DGOutputDriver:
         self.emit(f'{self.kind}: BLE output stream ready (100ms frames, two channels)')
         try:
             while self.client.is_connected:
-                a, b = self.levels['A'], self.levels['B']
+                a, b = self.frame_levels()
+                cap = self.guard.dg_strength_cap(self.kind) if self.guard is not None else None
                 sample_a = self._pattern_samples('A', a)
                 sample_b = self._pattern_samples('B', b)
                 if self.kind == OPOSSUM:
-                    if self._last_levels != (a, b):
-                        await self._write(opossum_b3(round(a * 10), round(b * 10)))
+                    b3 = (round(a * 10), round(b * 10))
+                    if cap is not None:
+                        b3 = (min(b3[0], cap), min(b3[1], cap))
+                    if self._last_b3 != b3 or self._last_levels is None:
+                        await self._write(opossum_b3(*b3))
+                        self._last_b3 = b3
                     await self._write(opossum_b0(sample_a, sample_b))
                 else:
+                    set_strength = self._last_levels != (a, b) or self._last_cap != cap
                     if self.options.profiles:
                         default = ChannelProfile(amplitude=self.options.coyote_waveform,
                                                  frequency=self.options.coyote_frequency,
                                                  strength=self.options.coyote_max_strength)
                         pa = self.options.profiles.get('A', default)
                         pb = self.options.profiles.get('B', default)
+                        if cap is not None:
+                            # The session ceiling caps "Strength at 100 %".
+                            pa = replace(pa, strength=min(pa.strength, cap))
+                            pb = replace(pb, strength=min(pb.strength, cap))
                         packet = coyote3_b0_channel_profiles(a, b, profile_a=pa,
                             profile_b=pb, frame_index=self.packet_count,
-                            set_strength=self._last_levels != (a, b))
+                            set_strength=set_strength)
                     else:
-                        packet = coyote3_b0(a, b, strength_limit=self.options.coyote_max_strength,
+                        limit = self.options.coyote_max_strength
+                        if cap is not None:
+                            limit = min(limit, cap)
+                        packet = coyote3_b0(a, b, strength_limit=limit,
                                    frequency=self.options.coyote_frequency,
                                    waveform=self.options.coyote_waveform,
-                                   set_strength=self._last_levels != (a, b))
+                                   set_strength=set_strength)
                     sample_a, sample_b = tuple(packet[8:12]), tuple(packet[16:20])
                     await self._write(packet)
                 self._last_levels = (a, b)
+                self._last_cap = cap
                 self.packet_count += 1
                 if self.on_frame is not None and self.packet_count % 5 == 1:
                     self.on_frame({'packet_count': self.packet_count,

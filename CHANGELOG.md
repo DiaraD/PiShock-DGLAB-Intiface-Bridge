@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased: PawPrint support, session safety, test harness
+
+### Session safety in the bridge (`session_guard.py`)
+- A process-wide session guard shared by the PiShock service and every DG-LAB worker.
+- **Paused, stopped or ended:**
+  - Every DG-LAB frame is level 0, checked per frame.
+  - PiShock commands are refused.
+  - `Controller.session_stop()` sends `m=e` to every shocker. This is the only automatic STOP in the bridge. It also runs when a session begins.
+- **Ceilings enforced in the bridge:** Coyote "Strength at 100 %" (profiles included), Opossum B3 intensity, and PiShock shock level.
+- **During a session nothing is registered with Intiface:**
+  - Intiface input, test beep and test vibration are refused.
+  - The console drives claimed DG-LAB channels directly.
+  - Exposure stays locked after the session until explicitly unlocked.
+- **Thigh pulse (`Controller.session_pulse`):**
+  - Shortest session duration (1000 ms; 300 ms only after the harness verifies it), level capped.
+  - Refused until harness test k passes.
+  - A stop is assumed to land up to one pulse late until the STOP test passes.
+
+### PawPrint buttons
+- `47L120…` names are input-only devices. They never appear among scan matches, the app refuses to pair them, and `pair_initial` refuses them before connecting.
+- New `pawprint.py`:
+  - encoders checked byte-for-byte against the protocol document's examples
+  - message parser
+  - BLE link that sends 0x50 immediately after every (re)connection
+  - thread-safe CSV event log
+
+### Test harness (`pawprint_harness/`)
+- Ten tests in a fixed order: k first, then c, ab, f, g, i, stop, crash, and the slow j (2 h) and h (1 h) last.
+- Results come only from the CSV log, and every fallback stays in force until its test passes. See PAWPRINT_TESTS.md.
+
+### Tests
+- 41 new automated tests: protocol vectors, link behaviour, PawPrint exclusion, guard states, driver clamps and holds, controller gating, a DG-LAB worker streaming in a session without Intiface, and every analysis on synthetic logs.
+
 ## 0.4.0 — 2026-11-25
 
 ### Waveforms, in the style of the DG-LAB app

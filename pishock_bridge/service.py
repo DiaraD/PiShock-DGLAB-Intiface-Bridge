@@ -8,6 +8,7 @@ from .models import Settings, Shocker
 from .pishock import Broker, PiShockRequestError, discover_devices, resolve_user_id
 from .controller import Controller, describe_publish_error
 from .intiface import VirtualDeviceManager
+from .session_guard import GuardState, SessionGuard, default_guard
 
 
 class BridgeStartupError(RuntimeError):
@@ -15,7 +16,8 @@ class BridgeStartupError(RuntimeError):
 
 
 class BridgeService:
-    def __init__(self, settings: Settings, api_key: str):
+    def __init__(self, settings: Settings, api_key: str, guard: SessionGuard | None = None):
+        self.guard = guard if guard is not None else default_guard()
         self.settings = settings
         self.api_key = api_key
         self.events: queue.Queue[tuple[str, str]] = queue.Queue()
@@ -62,8 +64,8 @@ class BridgeService:
             self.emit("log", f"Cloud discovery unavailable ({type(exc).__name__}); using configured manual devices")
         self.emit("log", "PiShock HTTP stage complete; connecting to V2 WebSocket broker")
         self.broker = Broker(self.settings.username, self.api_key, self.settings.user_id, self.emit)
-        self.controller = Controller(self.settings, self.broker, self.emit)
-        self.manager = VirtualDeviceManager(self.settings, self.controller, self.emit)
+        self.controller = Controller(self.settings, self.broker, self.emit, guard=self.guard)
+        self.manager = VirtualDeviceManager(self.settings, self.controller, self.emit, guard=self.guard)
 
         async def connection_change(online: bool):
             if online:
@@ -75,9 +77,25 @@ class BridgeService:
         self.broker.on_connection = connection_change
         await self.broker.run()
 
+    def _guard_changed(self, old: GuardState, new: GuardState, reason: str) -> None:
+        """Runs on the caller's thread: hand the work to this service's loop."""
+        self.dispatch(self._apply_guard(old, new, reason), "Session guard")
+
+    async def _apply_guard(self, old: GuardState, new: GuardState, reason: str) -> None:
+        if self.controller is not None:
+            unlocking = old is GuardState.IDLE and new is GuardState.IDLE
+            resuming = new is GuardState.RUNNING and old is not GuardState.IDLE
+            # STOP on pause, stop (also repeated) and end; and on begin, so a
+            # session never starts on top of an Intiface-driven pulse.
+            if not unlocking and not resuming:
+                await self.controller.session_stop(f"{new.value} ({reason})")
+        if self.manager is not None:
+            await self.manager.reconcile()
+
     def start(self) -> None:
         if self.thread and self.thread.is_alive():
             return
+        self.guard.add_listener(self._guard_changed)
         self.started.clear()
 
         def run_thread():
@@ -142,6 +160,7 @@ class BridgeService:
                 await self.broker.ws.close()
 
     def stop(self) -> None:
+        self.guard.remove_listener(self._guard_changed)
         if not self.loop or not self.thread or not self.thread.is_alive():
             return
         future = self.dispatch(self._shutdown(), "Shutdown")
@@ -167,6 +186,17 @@ class BridgeService:
     def update_settings(self) -> None:
         if self.loop and self.manager:
             self.dispatch(self._update(), "Settings update")
+
+    def session_pulse(self, uid: str, percent: int):
+        """Console thigh pulse (thread-safe). The guard and harness status decide
+        whether it is sent; returns the concurrent future, or None if not running."""
+        if not self.controller:
+            return None
+        shocker = next((d for d in self.settings.devices if d.uid == uid), None)
+        if shocker is None:
+            self.emit("log", "Session pulse unavailable: unknown shocker")
+            return None
+        return self.dispatch(self.controller.session_pulse(shocker, percent), "Session pulse")
 
     def test_selected_beep(self, uid: str) -> None:
         if not self.controller or not self.broker or not self.broker.connected:

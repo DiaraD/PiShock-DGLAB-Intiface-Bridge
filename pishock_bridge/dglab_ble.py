@@ -15,6 +15,31 @@ KNOWN_NAMES = {
     "DG-LAB ESTIM01": "DG-LAB Coyote e-stim 2.0",
 }
 
+# PawPrint wireless buttons (V1.0 advertises as 47L120100, V1.1 as 47L120300).
+# They use the same 0x180C service and 0x150A/0x150B characteristics as the
+# Coyote 3.0 and the Opossum, so a service-based guess would list them as
+# output candidates. They are INPUT devices only: they never appear in
+# ``ScanReport.matched`` and can never be paired or remembered as an output.
+INPUT_ONLY_NAMES = {
+    "47L120": "PawPrint wireless button (input only)",
+}
+PAWPRINT = "PawPrint wireless button (input only)"
+
+
+def identify_input_device(name: str | None) -> str | None:
+    """Device type for a known input-only device name, else None."""
+    if not name:
+        return None
+    clean = name.strip().upper()
+    for prefix, device_type in INPUT_ONLY_NAMES.items():
+        if clean.startswith(prefix):
+            return device_type
+    return None
+
+
+def is_pawprint_name(name: str | None) -> bool:
+    return identify_input_device(name) == PAWPRINT
+
 # The Coyote V2 custom service has a distinctive manufacturer UUID.
 # The 180C service of Coyote V3 / Opossum is NOT unique to DG-LAB.
 COYOTE_V2_SERVICE = "955a180b-0fe2-f5aa-a094-84b8d4f3e8ad"
@@ -45,10 +70,17 @@ class ScanReport:
     other_names: list[str]
     unnamed_count: int
     observations: list[BLEObservation] = field(default_factory=list)
+    # Known input-only devices (PawPrint buttons). Never offered as outputs.
+    inputs: list[FoundDevice] = field(default_factory=list)
 
 
 def identify_device(name: str | None) -> str | None:
-    if not name:
+    """Output device type for a known DG-LAB output controller name, else None.
+
+    Input-only devices (PawPrint buttons) always return None here, even if a
+    future output prefix were to overlap with theirs.
+    """
+    if not name or identify_input_device(name):
         return None
     clean = name.strip().upper()
     for prefix, device_type in KNOWN_NAMES.items():
@@ -115,6 +147,7 @@ async def diagnose_dglab(timeout: float = 15, scanner=None) -> ScanReport:
 
     entries = observed.values() if isinstance(observed, dict) else ((d, None) for d in observed)
     matched: list[FoundDevice] = []
+    inputs: list[FoundDevice] = []
     observations: list[BLEObservation] = []
     other_names: set[str] = set()
     unnamed_count = 0
@@ -137,17 +170,24 @@ async def diagnose_dglab(timeout: float = 15, scanner=None) -> ScanReport:
             signal = int(signal) if signal is not None else None
         except (ValueError, TypeError):
             signal = None
-        model = identify_device(advertised_name) or identify_device(primary_name)
-        reason = model or classify_advertisement(uuids)
+        input_type = identify_input_device(advertised_name) or identify_input_device(primary_name)
+        model = None if input_type else (identify_device(advertised_name) or identify_device(primary_name))
+        if input_type:
+            reason = f"{input_type}; never an output"
+        else:
+            reason = model or classify_advertisement(uuids)
         observations.append(BLEObservation(unique_key, name, signal, uuids, reason))
-        if model:
+        if input_type:
+            inputs.append(FoundDevice(name, address, input_type))
+        elif model:
             matched.append(FoundDevice(name, address, model))
         elif name:
             other_names.add(name)
         else:
             unnamed_count += 1
     matched.sort(key=lambda d: (d.device_type, d.address))
-    return ScanReport(matched, len(seen), sorted(other_names), unnamed_count, observations)
+    inputs.sort(key=lambda d: d.address)
+    return ScanReport(matched, len(seen), sorted(other_names), unnamed_count, observations, inputs)
 
 
 async def scan_dglab(timeout: float = 8, scanner=None) -> list[FoundDevice]:

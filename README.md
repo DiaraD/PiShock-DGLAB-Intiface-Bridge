@@ -89,6 +89,40 @@ The official waveforms reproduce DG-LAB's frames exactly: the same frequency and
 - The Coyote's own soft limit still applies; the bridge never changes it.
 - "Streaming" or a PiShock "ACK" means the write or acknowledgement succeeded. **Neither proves what the hardware physically did.** Test off-body first.
 
+## Sessions: bridge-side safety
+
+The session console isn't built yet. Until something starts a session, the bridge behaves exactly as before. Once a session begins, `pishock_bridge/session_guard.py` enforces these rules in the bridge itself, next to the hardware:
+
+- **Paused or stopped:**
+  - Every DG-LAB frame carries level 0. This is checked on every 100 ms frame, whatever the input says.
+  - PiShock commands are refused.
+  - A PiShock STOP (`m=e`) goes to every shocker on pause, stop and end, and also when a session begins.
+- **Ceilings:** during a session, the Coyote "Strength at 100 %", the Opossum intensity and the PiShock shock level are clamped to the session ceilings.
+- **The console is the only source of output:**
+  - From the moment a session begins, every virtual device is withdrawn from Intiface (Expose is forced off). Intiface input and the test buttons are refused.
+  - The console drives claimed DG-LAB channels and the thigh pulse directly, through the guard.
+  - Exposure stays off after the session ends, until `unlock_exposure()` is called.
+- **Thigh pulse:**
+  - Uses the shortest session pulse: 1000 ms, or 300 ms once the harness has heard the hub honour it.
+  - Disabled until harness test k passes.
+  - Until the STOP test passes, a stop is assumed to land up to one pulse late.
+
+For the console, the API is:
+- `begin(Ceilings)`, `pause()`, `stop()`, `resume(confirmation)` and `end()`
+- `claim_dg()` and `set_dg_level()` for DG-LAB channels
+- `BridgeService.session_pulse()` for the thigh pulse
+
+## PawPrint buttons
+
+PawPrint wireless buttons (`47L120…`) share the Coyote 3.0 and Opossum Bluetooth service, so they are listed as **input-only** devices. They never appear among scan matches and can never be paired or saved as an output.
+
+`pishock_bridge/pawprint.py` implements the published PawPrint protocol:
+- trigger, raw, voltage and press modes
+- the shoulder lights, battery, trigger and cancel messages
+- the required 0x50 command after every connection
+
+Everything is logged to CSV. The test harness for the ten open hardware questions is described in [PAWPRINT_TESTS.md](PAWPRINT_TESTS.md).
+
 ## Troubleshooting
 
 | Symptom | Try |
@@ -103,7 +137,8 @@ The official waveforms reproduce DG-LAB's frames exactly: the same frequency and
 
 ## Verification status
 
-- **Automated tests: 152 passed.** They cover all 24 official Coyote waveforms reproduced byte-for-byte, Custom per-step frequencies, the zero rules, "Shows as" re-registration, and 7 GUI tests driving the real window.
+- **Automated tests: 186 passed** on Linux (the GUI tests need Tk and were skipped there).
+- Previously: **152 passed.** They cover all 24 official Coyote waveforms reproduced byte-for-byte, Custom per-step frequencies, the zero rules, "Shows as" re-registration, and 7 GUI tests driving the real window.
 - Developed on Linux with headless stand-ins for Tk and `websockets`. Your Windows build has since passed the 0.3.0 suite with real Tk; `build_windows.bat` re-runs everything with the real libraries.
 - Not verified on real PiShock or DG-LAB hardware or a real Intiface installation.
 
@@ -124,4 +159,7 @@ The official waveforms reproduce DG-LAB's frames exactly: the same frequency and
 | `pishock_bridge/dglab_patterns.py`, `dglab_official.py` | Waveform engine; official DG-LAB waveform data |
 | `pishock_bridge/dglab_*.py` | DG-LAB scanning, connection, packets, audio import, virtual channels |
 | `pishock_bridge/models.py`, `credentials.py` | Settings (`%APPDATA%\PiShockIntifaceBridge\settings.json`) and DPAPI key storage |
+| `pishock_bridge/session_guard.py` | Bridge-side session gate: stopped state, ceilings, Intiface exclusion, STOP path |
+| `pishock_bridge/pawprint.py` | PawPrint protocol, BLE link and CSV event log |
+| `pishock_bridge/pawprint_harness/` | The ten hardware tests: `runner.py` (CLI), `analysis.py` (CSV analysis), `status.py` (order, results, fallbacks) |
 | `tests/` | Automated tests (`pytest`) |

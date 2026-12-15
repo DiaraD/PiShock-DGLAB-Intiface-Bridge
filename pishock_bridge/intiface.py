@@ -153,14 +153,19 @@ async def probe_intiface(url: str) -> str:
 
 
 class VirtualDeviceManager:
-    def __init__(self, settings: Settings, controller, emit):
+    def __init__(self, settings: Settings, controller, emit, guard=None):
         self.settings, self.controller, self.emit = settings, controller, emit
+        # Optional SessionGuard: during a session (and until exposure is
+        # unlocked afterwards) no PiShock device is registered with Intiface.
+        self.guard = guard
         self.tasks: dict[tuple[str, str], asyncio.Task] = {}
         self.connected: set[tuple[str, str]] = set()  # DeviceType answered, NOT confirmed registered
         self.session_models: dict[tuple[str, str], str] = {}
         self.running = False
 
     def _desired(self) -> dict[tuple[str, str], Shocker]:
+        if self.guard is not None and self.guard.intiface_suppressed:
+            return {}
         return {(d.uid, mode): d for d in self.settings.devices for mode in MODES
                 if not d.paused and self.settings.is_enabled(d.uid, mode)}
 
@@ -210,7 +215,8 @@ class VirtualDeviceManager:
         last_diagnostic: str | None = None
         last_logged = 0.0
         try:
-            while self.running and self.settings.is_enabled(device.uid, mode):
+            while (self.running and self.settings.is_enabled(device.uid, mode)
+                   and not (self.guard is not None and self.guard.intiface_suppressed)):
                 initialized = False
                 control_seen = False
                 last_input_audit = 0.0

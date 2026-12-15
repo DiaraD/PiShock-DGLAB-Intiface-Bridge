@@ -189,6 +189,10 @@ async def pair_initial(address: str, scanner=None, client_factory=None, *, bond:
     device = await scanner.find_device_by_address(address, timeout=7.0)
     if device is None:
         raise ConnectionError("Device not advertising; enable pairing mode and press Pair within 20 seconds")
+    from .dglab_ble import is_pawprint_name
+    if is_pawprint_name(getattr(device, "name", None)):
+        # Same GATT service as the outputs; refuse before any connection.
+        raise ConnectionError("This is a PawPrint button (input only); it can never be used as an output")
     if client_factory is None:
         from bleak import BleakClient
         client_factory = BleakClient
@@ -239,7 +243,12 @@ class DGConnectionManager:
     """One remembered DG-LAB device with an optional two-channel Intiface driver."""
     def __init__(self, event_queue: queue.Queue, remembered: RememberedDevice | None = None,
                  auto_connect: bool = True, connector: Callable | None = None,
-                 pairer: Callable | None = None, retry_seconds: float = 12.0):
+                 pairer: Callable | None = None, retry_seconds: float = 12.0,
+                 guard=None):
+        from .session_guard import default_guard
+        # Shared session gate: during a session the console drives the claimed
+        # channels directly and nothing is registered with Intiface.
+        self.guard = guard if guard is not None else default_guard()
         self.events = event_queue
         self.actions: queue.Queue[tuple] = queue.Queue()
         self.remembered = remembered
@@ -298,9 +307,13 @@ class DGConnectionManager:
         virtual_url = None
         failed_output_client = None
         unwritable_logged_client = None
+        sink_address = None
 
         async def stop_output():
-            nonlocal driver, output_task, output_client, virtual_url
+            nonlocal driver, output_task, output_client, virtual_url, sink_address
+            if sink_address is not None:
+                self.guard.unregister_dg_sink(sink_address)
+                sink_address = None
             for task in virtual_tasks.values():
                 task.cancel()
             if virtual_tasks:
@@ -423,7 +436,16 @@ class DGConnectionManager:
                 enabled = cfg['enabled']
                 supported = active is not None and active.kind in {OPOSSUM, COYOTE3}
                 writable = current is not None and hasattr(current, 'write_gatt_char')
-                wanted = set(ch for ch in ('A', 'B') if enabled.get(ch)) if supported and writable else set()
+                guard = self.guard
+                in_session = guard.session_active
+                if in_session:
+                    # Only channels the console has claimed run; no Intiface registration.
+                    claimed = guard.session_channels(active.address) if active is not None else frozenset()
+                    wanted = set(claimed) if supported and writable else set()
+                elif guard.intiface_suppressed:
+                    wanted = set()  # exposure stays off after a session until unlocked
+                else:
+                    wanted = set(ch for ch in ('A', 'B') if enabled.get(ch)) if supported and writable else set()
                 if current is not None and any(enabled.values()) and not writable and output_task is None and current is not unwritable_logged_client:
                     # Current GATT adapter must implement write_gatt_char.
                     self.events.put(('status', f'{active.label}: Paired cache connected, but writable BLE link unavailable'))
@@ -433,7 +455,8 @@ class DGConnectionManager:
                     addr = active.address
                     driver = DGOutputDriver(current, active.kind, lambda msg: self.events.put(('status', msg)),
                                             cfg['options'],
-                                            on_frame=lambda frame, a=addr: self.events.put(('output-frame', (a, frame))))
+                                            on_frame=lambda frame, a=addr: self.events.put(('output-frame', (a, frame))),
+                                            guard=self.guard)
                     output_client = current
                     output_task = asyncio.create_task(driver.run())
                     self.events.put(('output-state', (active.address, 'BLE writer starting')))
@@ -453,7 +476,25 @@ class DGConnectionManager:
                         self.events.put(('output-state', (active.address, f'BLE writer ended: {type(err).__name__}: {str(err)[:100]}')))
                         failed_output_client = current  # report error; no blind output retry on same BLE link
                         await stop_output()
+                    elif in_session or guard.intiface_suppressed:
+                        # Withdraw every virtual device from Intiface; the console is the only source.
+                        for key in list(virtual_tasks):
+                            driver.update(key, 0)
+                            virtual_tasks[key].cancel()
+                            await asyncio.gather(virtual_tasks.pop(key), return_exceptions=True)
+                        if in_session and active is not None:
+                            if sink_address != active.address:
+                                guard.register_dg_sink(active.address, driver.update)
+                                sink_address = active.address
+                            for channel in ('A', 'B'):
+                                if channel not in wanted and driver.levels.get(channel):
+                                    driver.update(channel, 0)
+                        if not wanted:
+                            await stop_output()
                     else:
+                        if sink_address is not None:
+                            guard.unregister_dg_sink(sink_address)
+                            sink_address = None
                         for channel in ('A', 'B'):
                             key = channel
                             letter = ((cfg['options'].models.get(key) if cfg['options'] is not None
