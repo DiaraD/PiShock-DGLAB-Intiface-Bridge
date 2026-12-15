@@ -24,7 +24,7 @@ from .ids import OutputId, norm_address, parse_sensor, sensor_id
 from .osc import OSCError, decode, encode_message
 from .scenes import SceneError, ScenePlayer, list_scene_files, load_scene_file
 
-QUIET_TOPICS = ('dglab.output-frame', 'pawprint.raw', 'civet.pressure')   # 10 Hz streams: only when asked for
+QUIET_TOPICS = ('dglab.output-frame', 'pawprint.raw', 'pawprint.heartbeat', 'civet.pressure')   # 10 Hz streams: only when asked for
 MAX_MESSAGE = 512_000
 HELLO_TIMEOUT = 5.0
 REFRESH_SECONDS = 0.5     # keep held PiShock vibration levels fresh
@@ -342,6 +342,18 @@ class ExternalServer:
                 hub.release(source)
                 self.held.get(source, Held()).levels.clear()
             return {}
+        if kind == 'pishock.stop':
+            # Stopping is always allowed (no "Allow external control" needed).
+            future = hub.pishock_stop(message.get('output'), reason=f'{source} request')
+            try:
+                stopped = await asyncio.wait_for(asyncio.wrap_future(future), timeout=6)
+            except asyncio.TimeoutError:
+                raise TimeoutError('PiShock did not answer in time') from None
+            return {'stopped': stopped}
+        if kind == 'stop.all':
+            # Same as "Release all external": every API/OSC/scene level, the scene, and a PiShock STOP.
+            hub.release_all_external()
+            return {}
         if kind == 'sensor.light':
             return hub.sensor_light(message.get('sensor'), str(message.get('color', 'off')), message.get('blink'),
                                     str(message.get('speed', 'slow')))
@@ -633,6 +645,9 @@ class ExternalServer:
             elif parts[1] == 'release':
                 self.hub.release('osc')
                 self.held.get('osc', Held()).levels.clear()
+            elif parts[1] == 'stop':
+                if not args or args[0] not in (False, 0, 0.0):    # buttons send False on release
+                    self.hub.release_all_external()
             elif parts[1:3] == ['scene', 'play'] and args and isinstance(args[0], str):
                 await self.player.play(load_scene_file(args[0]))
             elif parts[1:3] == ['scene', 'stop']:

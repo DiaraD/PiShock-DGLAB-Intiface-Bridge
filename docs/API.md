@@ -7,9 +7,9 @@ Since 0.5.0 the bridge is a small hub. Intiface is one way in; other programs ca
 - **Nothing is reachable until you allow it.** Each output has an *Allow external control* switch on the **Control** page (off by default). *Expose* on the Dashboard is only for Intiface.
 - **Highest level wins.** When several sources drive one output (Intiface, each API client, OSC, a scene), the output follows the highest level any of them currently holds.
 - **Released when the source goes away.** An API client's levels and waveform choices are dropped when it disconnects, a scene's when it ends or is stopped. OSC and HTTP levels hold until changed, until *Hold* seconds pass without a new message (if set), or until that interface is turned off.
-- **PiShock rules are unchanged:** max shock, durations, cooldowns, about 0.8 s between commands to one shocker, one shock command per trigger, and **never an automatic STOP**. A held vibration level keeps repeating only while its source is alive (an open API connection, OSC, or a playing scene).
+- **PiShock rules are unchanged:** max shock, durations, cooldowns, about 0.8 s between commands to one shocker, one shock command per trigger, and **never an automatic STOP**. A STOP is sent only when asked for: `pishock.stop`, `stop.all`, OSC `/bridge/stop`, or *Release all external*. A held vibration level keeps repeating only while its source is alive (an open API connection, OSC, or a playing scene).
 - **Local only by default.** The API, HTTP and OSC listen on `127.0.0.1`. *Allow other computers on my network* opens them to your LAN. The API and HTTP need the token; OSC has no password.
-- **Release all external** on the Control page stops the scene and drops every API/OSC/scene level at once (it does not send a PiShock STOP).
+- **Release all external** on the Control page stops the scene, drops every API/OSC/scene level at once, and sends a PiShock STOP to every shocker, which cuts a pulse that is already running.
 
 ## IDs
 
@@ -50,6 +50,8 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 | `output.pulse` | `output`, `intensity` (0–100), `seconds` | PiShock: one command of that length (max 15 s), subject to all cooldowns; the reply says whether it was sent. DG-LAB: that level for that long (max 60 s), then back |
 | `output.pattern` | `output`, `pattern` (name or `null`), `amplitude`? | DG-LAB: use another waveform while you are connected (not saved). `null` goes back to the saved one. Names as in the app, e.g. `"Pulse"`, `"Sine"` or official ones like `"dg:TIDE"` |
 | `output.release` | `output`? | Drop your level on one output, or on all |
+| `pishock.stop` | `output`? | PiShock STOP (`m=e`) to that output's shocker, or to every shocker. Needs no *Allow external control*; cuts a running pulse. The reply has `stopped` {shocker: sent} |
+| `stop.all` | – | Same as *Release all external*: every API/OSC/scene level, the scene, and a PiShock STOP to every shocker |
 | `patterns.list` | – | Waveform names for `output.pattern`: `basic`, and the official `coyote` / `opossum` ones |
 | `sensor.light` | `sensor`, `color`, `blink`?, `speed`? | Pawprint shoulder light: `off yellow red purple blue cyan green white`; with `blink`, flashes between `color` and `blink` (`speed`: `slow`, `fast`) |
 | `sensor.zero` | `sensor` | Civet: take the current pressure as zero |
@@ -74,8 +76,10 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 | `pawprint.button` | `sensor`, `pressed` (`reason: "disconnected"` when released by a lost link) |
 | `pawprint.gesture` | `sensor`, `gesture`: `single`, `double` or `long` (a single is reported once the 0.4 s double-press window has passed; the long-press time is set on the Dashboard) |
 | `pawprint.motion` | `sensor`, `moving`, `acceleration` (0–255) |
-| `pawprint.status` | `sensor`, `battery` (%) |
-| `pawprint.raw` *(only if asked)* | `sensor`, `pressed`, `acceleration`, `angle` [x, y, z], `voltage`, `sequence` — every 100 ms |
+| `pawprint.status` | `sensor`, `battery` (%), sent when it changes |
+| `pawprint.heartbeat` *(only if asked)* | `sensor`, `source` (`ping` or `raw`): about once a second while the button answers; paused while it is held |
+| `pawprint.link` | `sensor`, `silent`: `true` after 3.5 s without any answer while not held, `false` when it answers again |
+| `pawprint.raw` *(only if asked)* | `sensor`, `pressed`, `acceleration`, `angle` [x, y, z], `voltage`, `sequence` — every 100 ms, only when the Pawprint is set to *Motion & angles* |
 | `civet.squeeze` / `civet.relax` | `sensor`, `kpa`, `level` (% of the calibrated clench); relax also `seconds`, `peak_level`, `reason` (`released`, `baseline shift`, `disconnected`). Uncalibrated: the fixed *Squeeze at* level |
 | `civet.pressure` *(only if asked)* | `sensor`, `kpa`, `level`, `baseline`, `squeezing`, every 100 ms |
 | `civet.status` | `sensor`, and `battery` (%), or `recalibrate` + `reason`, or `baseline_shift` (kPa) |
@@ -126,6 +130,7 @@ Values: a **float is 0–1**, an **int is 0–100**, `True`/`False` is 100/0 %. 
 | `/bridge/pulse/dglab/<address>/<A\|B>` | intensity, seconds |
 | `/bridge/pattern/dglab/<address>/<A\|B>` | waveform name (empty = saved one) |
 | `/bridge/release` | – (drops all OSC levels) |
+| `/bridge/stop` | – (or `True`): same as *Release all external*, including the PiShock STOP |
 | `/bridge/scene/play` | scene file name |
 | `/bridge/scene/stop` | – (or `True`; `False`/0 is ignored, for buttons) |
 | `/bridge/scene/signal` | signal name |

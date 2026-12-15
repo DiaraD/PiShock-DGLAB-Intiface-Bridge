@@ -120,8 +120,31 @@ class Hub:
             return self.server.call(self.server.player.stop('stopped'))
         return None
 
+    def pishock_stop(self, output_text: str | None = None, reason: str = "stop"):
+        """Send a PiShock STOP to one shocker (any of its outputs) or all. Returns a
+        concurrent future with {uid: sent}. Never needs *Allow external control*:
+        stopping is always allowed."""
+        if not self.service or not self.service.mixer:
+            raise ConnectionError('PiShock is not connected')
+        uid = None
+        if output_text:
+            output = OutputId.parse(output_text)
+            if output.family != 'pishock':
+                raise ValueError('Only PiShock outputs take a STOP')
+            uid = output.device
+        future = self.service.stop_pishock(uid, reason)
+        if future is None:
+            raise ConnectionError('PiShock is not connected' if uid is None else 'Unknown shocker')
+        return future
+
     def release_all_external(self):
-        """Panic button for external control: stop the scene, drop every API/OSC/scene level."""
+        """Panic button: stop the scene, drop every API/OSC/scene level, and send a
+        PiShock STOP to every shocker (so a pulse already running is cut too)."""
+        if self.service and self.service.mixer:
+            try:
+                self.pishock_stop(reason='Release all external')
+            except (ConnectionError, ValueError):
+                pass
         self.stop_scene()
         if self.server is not None:
             for source in list(self.server.held):
@@ -132,7 +155,7 @@ class Hub:
         with self.lock:
             self.pattern_overrides.clear()
             self.push()
-        self.log('All external levels released (no PiShock STOP is sent)', source='hub')
+        self.log('All external levels released; PiShock STOP sent to every connected shocker', source='hub')
 
     def shutdown(self, wait: float = 2.5):
         if self.server is not None:

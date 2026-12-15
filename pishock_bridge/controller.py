@@ -102,6 +102,32 @@ class Controller:
             state.zero_seen = {m: False for m in MODES}
             state.last_level = {m: 0 for m in MODES}
 
+    async def stop(self, shocker: Shocker, reason: str = "stop") -> bool:
+        """Explicit STOP (m=e) for one shocker: cancel everything local, then send it.
+
+        Only an explicit stop request does this (API ``pishock.stop``/``stop.all``,
+        OSC ``/bridge/stop``, *Release all external*); nothing sends a STOP on its
+        own. The hardware test showed a STOP cuts a running pulse.
+        """
+        state = self._state(shocker)
+        self._cancel_vibration(state)
+        self._cancel_timer(state)
+        state.active_mode = None
+        state.zero_seen = {m: False for m in MODES}
+        state.last_level = {m: 0 for m in MODES}
+        if not self.broker.connected:
+            self.emit("log", f"{shocker.name}: STOP not sent ({reason}): PiShock is not connected")
+            return False
+        sent = bool(await self.broker.send_stop(shocker))
+        self.emit("log", f"{shocker.name}: STOP {'sent' if sent else 'NOT sent'} ({reason})")
+        self._report(shocker, "shock", "STOP sent" if sent else "STOP not sent", ok=sent)
+        return sent
+
+    async def stop_all(self, reason: str = "stop") -> dict[str, bool]:
+        devices = list(self.settings.devices)
+        results = await asyncio.gather(*(self.stop(d, reason) for d in devices), return_exceptions=True)
+        return {d.uid: (r is True) for d, r in zip(devices, results)}
+
     def _cancel_timer(self, state: OutputState) -> None:
         if state.stop_task and state.stop_task is not asyncio.current_task():
             state.stop_task.cancel()
