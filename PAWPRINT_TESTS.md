@@ -20,6 +20,7 @@ The harness runs from source (Python 3.11–3.13), not from the `.exe`:
 ```
 pip install -r requirements.txt
 python -m pishock_bridge.pawprint_harness assign      # scan, then assign B1..B6 (each lights green to confirm)
+python -m pishock_bridge.pawprint_harness check       # quick look at one button: light, battery, live presses (not graded)
 python -m pishock_bridge.pawprint_harness run next    # the next test not yet passed
 python -m pishock_bridge.pawprint_harness run all     # everything still open, in order
 python -m pishock_bridge.pawprint_harness status      # results and the fallbacks still in force
@@ -29,6 +30,8 @@ python -m pishock_bridge.pawprint_harness analyse k <log.csv>   # re-analyse a l
 - **Skipping:** type `skip` at any prompt; the test's fallback stays.
 - **Dry runs:** `--minutes` shortens the quiet phase of `ping` and the length of `j`.
 - **The bridge app:** close it for the crash test, because each controller accepts only one Bluetooth connection.
+- **One Bluetooth connection per button:** a button linked to the Coyote powerbox or the DG-LAB app can't be used by the harness at the same time. Unlink it first.
+- **Write mode:** the PawPrint V1.1 refuses acknowledged writes on 0x150A ("Write Not Permitted", seen on real hardware). The link uses Write Without Response whenever the button offers it, and falls back to it if a write is refused. The ping test still proves delivery through the 0x51 replies.
 
 Files live next to `settings.json`, in `pawprint_tests\`: `status.json` (results), `buttons.json` (B1–B6 addresses) and `logs\<test>-<date>.csv`.
 

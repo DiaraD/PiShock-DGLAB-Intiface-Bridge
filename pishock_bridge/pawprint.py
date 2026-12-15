@@ -286,6 +286,29 @@ async def discover(timeout: float = 8.0, scanner=None) -> list[FoundButton]:
     return buttons
 
 
+def write_not_permitted(exc: BaseException) -> bool:
+    """The button refused an acknowledged write (ATT error 3, "Write Not Permitted")."""
+    args = getattr(exc, "args", ())
+    return "not permitted" in str(exc).lower() or (
+        type(exc).__name__ == "BleakGATTProtocolError" and bool(args) and args[0] == 3)
+
+
+def write_with_response(client, char: str = CHAR_WRITE) -> bool:
+    """Which write the button accepts, from the GATT properties it reports.
+
+    False when it offers Write Without Response; True otherwise (also when the
+    properties are unknown; :meth:`PawPrintLink.write` then falls back if the
+    button refuses).
+    """
+    services = getattr(client, "services", None)
+    try:
+        characteristic = services.get_characteristic(char) if hasattr(services, "get_characteristic") else None
+    except Exception:
+        characteristic = None
+    properties = set(getattr(characteristic, "properties", ()) or ())
+    return "write-without-response" not in properties
+
+
 class PawPrintLink:
     """One connected PawPrint. Logs everything it sends and receives.
 
@@ -311,6 +334,7 @@ class PawPrintLink:
         self._raw_count = 0
         self._pong_waiters: list[asyncio.Future] = []
         self._light: bytes | None = None
+        self.response: bool | None = None   # write with response? (decided after connecting)
 
     @property
     def is_connected(self) -> bool:
@@ -343,8 +367,18 @@ class PawPrintLink:
         if self.client is None:
             raise ConnectionError(f"{self.label} not connected")
         self.log.command(self.label, packet, note)
-        await asyncio.wait_for(self.client.write_gatt_char(CHAR_WRITE, bytes(packet), response=True),
-                               timeout=3.0)
+        response = True if self.response is None else self.response
+        try:
+            await asyncio.wait_for(self.client.write_gatt_char(CHAR_WRITE, bytes(packet), response=response),
+                                   timeout=3.0)
+        except Exception as exc:
+            if not (response and write_not_permitted(exc)):
+                raise
+            # The PawPrint (V1.1) only accepts Write Without Response on 0x150A.
+            self.response = False
+            self.log.state(self.label, "write_mode", note="without response (button refused with response)")
+            await asyncio.wait_for(self.client.write_gatt_char(CHAR_WRITE, bytes(packet), response=False),
+                                   timeout=3.0)
 
     async def connect(self) -> None:
         if self.client_factory is None:
@@ -353,7 +387,9 @@ class PawPrintLink:
         self.client = self.client_factory(self.address, disconnected_callback=self._disconnected,
                                           timeout=15.0)
         await self.client.connect()
-        self.log.state(self.label, "connected", note=self.address)
+        self.response = write_with_response(self.client)
+        self.log.state(self.label, "connected",
+                       note=f"{self.address}; write {'with' if self.response else 'without'} response")
         # Required: a 0x50 command immediately after connecting.
         await self.write(cmd_mode(self.mode, self.indicator), "init after connect")
         await asyncio.wait_for(self.client.start_notify(CHAR_NOTIFY, self._notify), timeout=5.0)

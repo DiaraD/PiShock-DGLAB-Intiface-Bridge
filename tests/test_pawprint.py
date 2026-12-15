@@ -258,3 +258,65 @@ async def test_ping_monitor_reports_loss_once_and_recovery(tmp_path):
     await b1.close()
     await b2.close()
     log.close()
+
+
+# ---------------------------------------------------------------- write mode (found on real hardware, 2026-12-15)
+class NoResponseClient(FakeClient):
+    """Like a real PawPrint V1.1 on Windows: 0x150A refuses an acknowledged write."""
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.modes = []
+
+    async def write_gatt_char(self, char, data, response=True):
+        self.modes.append(response)
+        if response:
+            class BleakGATTProtocolError(Exception):
+                pass
+            raise BleakGATTProtocolError(3, "GATT Protocol Error: Write Not Permitted")
+        await super().write_gatt_char(char, data, response)
+
+
+@pytest.mark.asyncio
+async def test_link_falls_back_to_write_without_response(tmp_path):
+    log = pp.EventLog(tmp_path / "w.csv")
+    link = pp.PawPrintLink("B2", "AA", log, client_factory=NoResponseClient)
+    await link.connect()                       # used to crash here with "Write Not Permitted"
+    await link.set_light("green")
+    assert link.response is False
+    assert link.client.modes == [True, False, False, False]   # refused once, then always without response
+    assert [c[1][0] for c in link.client.calls if isinstance(c, tuple)] == [0x50, 0x50, 0x70]
+    log.close()
+    assert any(r["kind"] == "write_mode" for r in pp.read_log(tmp_path / "w.csv"))
+
+
+def test_write_mode_from_gatt_properties():
+    class Char:
+        def __init__(self, props):
+            self.properties = props
+
+    class Services:
+        def __init__(self, props):
+            self.props = props
+
+        def get_characteristic(self, uuid):
+            assert uuid == pp.CHAR_WRITE
+            return Char(self.props)
+
+    class Client:
+        def __init__(self, props):
+            self.services = Services(props)
+
+    assert pp.write_with_response(Client(["write-without-response"])) is False
+    assert pp.write_with_response(Client(["write", "write-without-response"])) is False
+    assert pp.write_with_response(Client(["write"])) is True
+    assert pp.write_with_response(object()) is True        # unknown: try with, fall back if refused
+
+
+@pytest.mark.asyncio
+async def test_other_write_errors_are_not_swallowed(tmp_path):
+    class Broken(FakeClient):
+        async def write_gatt_char(self, char, data, response=True):
+            raise OSError("radio off")
+    link = pp.PawPrintLink("B2", "AA", pp.EventLog(tmp_path / "e.csv"), client_factory=Broken)
+    with pytest.raises(OSError):
+        await link.connect()

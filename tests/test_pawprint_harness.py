@@ -246,3 +246,74 @@ async def test_an_error_is_recorded_as_inconclusive(status_file, monkeypatch):
     entry = status.load_status()["tests"]["ping"]
     assert entry["result"] == "inconclusive" and "button not found" in entry["summary"]
     assert "ping" in {t for t, _ in status.active_fallbacks()}
+
+
+# ---------------------------------------------------------------- check / assign (single-button quick test)
+class _CheckClient:
+    """Fake PawPrint: answers 0x50 with a battery report; in raw mode sends a press and a release."""
+    def __init__(self, address, disconnected_callback=None, timeout=None):
+        self.is_connected = False
+        self.handler = None
+
+    async def connect(self):
+        self.is_connected = True
+
+    async def start_notify(self, char, handler):
+        self.handler = handler
+
+    async def stop_notify(self, char):
+        pass
+
+    async def disconnect(self):
+        self.is_connected = False
+
+    async def write_gatt_char(self, char, data, response=True):
+        if response:
+            raise RuntimeError("GATT Protocol Error: Write Not Permitted")
+        loop = asyncio.get_running_loop()
+        if data[0] == 0x50 and self.handler:
+            loop.call_later(0.01, self.handler, None, bytes.fromhex("51010357"))
+            if data[2] == 0xD0:
+                for i, pressed in enumerate((0, 1, 1, 0, 1, 0)):
+                    loop.call_later(0.02 + i * 0.02, self.handler, None,
+                                    bytes((0xD0, 1, i, pressed, 0, 0, 0, 0, 80)))
+
+
+@pytest.mark.asyncio
+async def test_check_reports_presses_battery_and_write_mode(tmp_path, monkeypatch, status_file):
+    monkeypatch.setattr(runner, "load_buttons", lambda: {"B2": "AA:BB"})
+    monkeypatch.setattr(pp, "PawPrintLink",
+                        lambda *a, **k: pp_link_with(_CheckClient, *a, **k))
+    lines = []
+    ok = await runner.check(seconds=0.3, out=lines.append)
+    text = "\n".join(lines)
+    assert ok, text
+    assert "Battery: 87%" in text and "PRESSED   (press 2)" in text
+    assert "2 presses seen" in text and "writes without response" in text
+
+
+def pp_link_with(factory, label, address, log, **kwargs):
+    return _RealLink(label, address, log, client_factory=factory, **kwargs)
+
+
+_RealLink = pp.PawPrintLink
+
+
+@pytest.mark.asyncio
+async def test_assign_explains_a_button_it_cannot_use(tmp_path, monkeypatch, status_file):
+    class Unreachable(_CheckClient):
+        async def connect(self):
+            raise asyncio.TimeoutError()
+
+    async def discover():
+        return [pp.FoundButton("47L120300", "AA:BB", -50)]
+    monkeypatch.setattr(pp, "discover", discover)
+    monkeypatch.setattr(pp, "PawPrintLink", lambda *a, **k: pp_link_with(Unreachable, *a, **k))
+    monkeypatch.setattr(runner, "buttons_path", lambda: tmp_path / "buttons.json")
+    answers = iter(["", "1", "", "", "", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    lines = []
+    await runner.assign(out=lines.append)       # used to end in a traceback
+    text = "\n".join(lines)
+    assert "Could not use that button" in text and "powerbox" in text
+    assert "Saved: " in text and "B2" not in text.split("Saved: ")[1]

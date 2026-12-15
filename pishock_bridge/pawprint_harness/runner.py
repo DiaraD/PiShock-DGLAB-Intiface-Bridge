@@ -463,10 +463,20 @@ async def assign(out=print) -> None:
                 out("Not a number from the list; keeping the old assignment.")
                 continue
             link = pp.PawPrintLink(label, choice.address, log)
-            await link.connect()
-            await link.set_light("green")
+            out(f"Connecting to {choice.address}… (up to 15 s)")
+            try:
+                await link.connect()
+                await link.set_light("green")
+            except Exception as exc:
+                await link.close()
+                out(f"Could not use that button: {_friendly(exc)}")
+                out("Nothing was assigned. Fix that, then run 'assign' again.")
+                continue
             ok = await h.yes_no(f"Is the button now lit green the one you want as {label}?")
-            await link.set_light("off")
+            try:
+                await link.set_light("off")
+            except Exception:
+                pass
             await link.close()
             if ok:
                 mapping[label] = choice.address
@@ -478,12 +488,86 @@ async def assign(out=print) -> None:
     out("Saved: " + ", ".join(f"{k}={v}" for k, v in sorted(mapping.items())))
 
 
+def _friendly(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {str(exc)[:160]}"
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or "not found" in str(exc).lower():
+        return (text + "\n  It did not answer in time. Is it switched on, and NOT connected to the powerbox or "
+                "the DG-LAB app? A button accepts one Bluetooth connection.")
+    return text
+
+
+async def check(label: str | None = None, seconds: float = 60.0, out=print) -> bool:
+    """Quick look at one button: connect, light, battery, live presses. Not graded."""
+    mapping = load_buttons()
+    if not mapping:
+        out("No button assigned yet. Run 'assign' first.")
+        return False
+    label = label or ("B2" if "B2" in mapping else sorted(mapping)[0])
+    if label not in mapping:
+        out(f"No button assigned to {label}. Assigned: {', '.join(sorted(mapping))}.")
+        return False
+    log = new_log("check")
+    seen = {"frames": 0, "presses": 0, "battery": None, "pressed": False}
+
+    def on_message(_label, msg):
+        if msg.kind == "battery" and msg.battery is not None and msg.battery != seen["battery"]:
+            seen["battery"] = msg.battery
+            out(f"  Battery: {msg.battery}%")
+        elif msg.kind == "raw":
+            seen["frames"] += 1
+            if msg.pressed and not seen["pressed"]:
+                seen["presses"] += 1
+                out(f"  PRESSED   (press {seen['presses']})")
+            elif not msg.pressed and seen["pressed"]:
+                out("  released")
+            seen["pressed"] = bool(msg.pressed)
+
+    link = pp.PawPrintLink(label, mapping[label], log, on_message=on_message)
+    ok = False
+    try:
+        out(f"Connecting to {label} ({mapping[label]})… (up to 15 s)")
+        await link.connect()
+        await link.set_light("green")
+        await link.set_mode(pp.mode_raw(), "check: raw mode")
+        out(f"Connected; its light should now be green. Press it a few times. Watching for {seconds:g} s "
+            "(Ctrl+C stops early).")
+        await asyncio.sleep(seconds)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    except Exception as exc:
+        out(f"Stopped: {_friendly(exc)}")
+    finally:
+        try:
+            await link.set_mode(pp.mode_none(), "check: end")
+            await link.set_light("off")
+        except Exception:
+            pass
+        await link.close()
+        log.close()
+        mode = {None: "unknown", True: "with response", False: "without response"}[link.response]
+        out(f"\nSummary for {label}: {seen['frames']} sensor reports, {seen['presses']} presses seen, "
+            f"battery {seen['battery'] if seen['battery'] is not None else 'not reported'}"
+            f"{'%' if seen['battery'] is not None else ''}, writes {mode}.")
+        if seen["frames"] and seen["presses"]:
+            ok = True
+            out("OK: the PC can talk to this button and sees its presses. Next: 'run k'.")
+        elif seen["frames"]:
+            out("The button reports, but no press was seen. Did you press it during the check?")
+        else:
+            out("No sensor reports arrived. Send the log below to Claude.")
+        out(f"Log: {log.path}")
+    return ok
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m pishock_bridge.pawprint_harness",
                                      description="PawPrint and bridge test harness (run with nothing worn).")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="results and the fallbacks still in force")
     sub.add_parser("assign", help="scan and assign buttons B1..B6")
+    chk = sub.add_parser("check", help="quick look at one button: light, battery, live presses (not graded)")
+    chk.add_argument("button", nargs="?", choices=LABELS, help="default: B2, or the only one assigned")
+    chk.add_argument("--seconds", type=float, default=60.0)
     run = sub.add_parser("run", help="run one test, 'next', or 'all' in order")
     run.add_argument("test", choices=status.ORDER + ("next", "all"))
     run.add_argument("--minutes", type=float, default=None,
@@ -501,6 +585,11 @@ def main(argv: list[str] | None = None) -> int:
         print_status()
     elif args.command == "assign":
         asyncio.run(assign())
+    elif args.command == "check":
+        try:
+            asyncio.run(check(args.button, args.seconds))
+        except KeyboardInterrupt:
+            pass
     elif args.command == "analyse":
         analyse_and_record(args.test, args.csv)
     elif args.command == "crash-child":
