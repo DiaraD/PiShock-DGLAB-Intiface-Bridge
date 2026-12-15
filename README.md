@@ -112,6 +112,10 @@ The official waveforms reproduce DG-LAB's frames exactly: the same frequency and
 - The Coyote's own soft limit still applies; the bridge never changes it.
 - "Streaming" or a PiShock "ACK" means the write or acknowledgement succeeded. **Neither proves what the hardware physically did.** Test off-body first.
 
+## PawPrint hardware tests
+
+`pishock_bridge/pawprint_harness/` holds five tests that settle the open PawPrint and bridge questions with the hardware itself: press/release timing, a ping heartbeat, PiShock STOP, crash behaviour, and the battery scale. See [PAWPRINT_TESTS.md](PAWPRINT_TESTS.md). Run them with nothing worn and the bridge app closed.
+
 ## Troubleshooting
 
 | Symptom | Try |
