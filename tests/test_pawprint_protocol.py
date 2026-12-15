@@ -212,3 +212,63 @@ async def test_ping_monitor_reports_loss_once_and_recovery(tmp_path):
     await b1.close()
     await b2.close()
     log.close()
+
+
+# ---------------------------------------------------------------- findings from the first hardware run
+class PropsClient(PongClient):
+    """A client whose write characteristic offers only write-without-response."""
+    class _Services:
+        class _Char:
+            properties = ["write-without-response"]
+
+        def get_characteristic(self, uuid):
+            return self._Char()
+
+    services = _Services()
+
+    async def write_gatt_char(self, char, data, response=True):
+        self.calls.append(("response", response))
+        await super().write_gatt_char(char, data, response)
+
+
+@pytest.mark.asyncio
+async def test_write_mode_follows_the_characteristic(tmp_path):
+    log = pp.EventLog(tmp_path / "w.csv")
+    link = pp.PawPrintLink("B2", "AA", log, client_factory=PropsClient)
+    await link.connect()
+    assert link.write_response is False and ("response", False) in link.client.calls
+    await link.close()
+    log.close()
+    connected = [r for r in pp.read_log(tmp_path / "w.csv") if r["kind"] == "connected"][0]
+    assert "write without response" in connected["note"]
+
+
+@pytest.mark.asyncio
+async def test_held_state_settling_and_no_ping_while_held(tmp_path):
+    log = pp.EventLog(tmp_path / "h.csv")
+    link = pp.PawPrintLink("B2", "AA", log, client_factory=PongClient)
+    await link.connect()
+    await link.set_mode(pp.mode_press(1))
+    assert link.settling()                       # phantom press follows a mode change
+    link.mode_changed_at -= pp.MODE_SETTLE_S + 0.1
+    assert not link.settling()
+    await link.set_mode(pp.mode_press(1))        # same mode again: no new settling window
+    assert not link.settling()
+    link._notify(None, bytes.fromhex("5A010100"))
+    assert link.held
+    monitor = pp.PingMonitor({"B2": link}, interval=0.5, timeout=0.1)
+    writes = len(link.client.calls)
+    await monitor.tick()
+    assert len(link.client.calls) == writes and monitor.missed["B2"] == 0   # held: not pinged
+    link._notify(None, bytes.fromhex("5B0101"))
+    await monitor.tick()
+    assert len(link.client.calls) == writes + 1                              # released: pinged
+    await link.close()
+    log.close()
+
+
+def test_event_log_uses_a_fine_clock(tmp_path):
+    import time
+    log = pp.EventLog(tmp_path / "c.csv")
+    assert log._clock is time.perf_counter
+    log.close()

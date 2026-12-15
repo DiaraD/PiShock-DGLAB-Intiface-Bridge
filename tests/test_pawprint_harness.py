@@ -240,3 +240,60 @@ async def test_an_error_is_recorded_as_inconclusive(status_file, monkeypatch):
     entry = status.load_status()["tests"]["ping"]
     assert entry["result"] == "inconclusive" and "button not found" in entry["summary"]
     assert "ping" in {t for t, _ in status.active_fallbacks()}
+
+
+# ---------------------------------------------------------------- findings from the first hardware run
+def test_ping_splits_are_merged_and_mode_phantoms_ignored(make_log):
+    log, clock = make_log()
+    press_mode = pp.cmd_mode(pp.mode_press(1))
+    clock.at(0.0)
+    log.command("B1", pp.cmd_mode(pp.mode_none()), "init after connect")
+    log.command("B2", pp.cmd_mode(pp.mode_none()), "init after connect")
+    clock.at(1.0)
+    log.command("B1", press_mode, "ping: press mode")
+    log.command("B2", press_mode, "ping: press mode")
+    rx(log, clock, 1.08, "B1", "5A010101")      # phantom press after the mode change
+    rx(log, clock, 2.0, "B1", "5B0101")
+    t = 3.0
+    mark(log, clock, t, "segment_start", "ping:idle")
+    while t < 113:
+        for b in ("B1", "B2"):
+            clock.at(t)
+            log.command(b, press_mode, "ping")
+            rx(log, clock, t + 0.17, b, "51010364")
+        t += 0.5
+    mark(log, clock, t, "segment_end", "ping:idle")
+    for b, count in (("B2", 3), ("B1", 2)):
+        seg = f"ping:press:{b}"
+        mark(log, clock, t, "segment_start", seg)
+        for i in range(count):
+            clock.at(t)
+            log.command(b, press_mode, "ping")
+            rx(log, clock, t + 0.05, b, "5A010101")          # press
+            rx(log, clock, t + 0.14, b, "5B0101")            # ping while held: release…
+            rx(log, clock, t + 0.14, b, "5A010101")          # …and a new press at once
+            rx(log, clock, t + 0.17, b, "51010364")
+            rx(log, clock, t + 0.6, b, "5B0101")             # real release
+            t += 1.0
+        mark(log, clock, t, "segment_end", seg)
+        mark(log, clock, t, "tally", f"{seg}={count}")
+    result = an.analyse_ping(rows_of(log))
+    assert result.result == "pass", result.summary
+    assert result.measured["rearm_splits"] == 5 and result.measured["mode_switch_phantoms"] == 1
+    assert result.measured["presses_B2"]["reported_before_merge"] == 6
+    assert "must not ping a held button" in result.summary
+
+
+def test_crash_segment_without_answers_is_not_a_pass(make_log):
+    log, clock = make_log()
+    mark(log, clock, 1, "segment_start", "crash:opossum")
+    mark(log, clock, 2, "observation", "crash:opossum:running=yes")
+    mark(log, clock, 3, "observation", "crash:opossum:seconds=0")
+    mark(log, clock, 4, "segment_end", "crash:opossum")
+    mark(log, clock, 5, "segment_start", "crash:coyote3")
+    mark(log, clock, 6, "segment_end", "crash:coyote3")
+    assert an.analyse_crash(rows_of(log)).result == "inconclusive"
+    log, clock = make_log()
+    mark(log, clock, 1, "observation", "crash:coyote3:connect_failed=BleakDeviceNotFoundError")
+    result = an.analyse_crash(rows_of(log))
+    assert result.result == "inconclusive" and "could not connect" in result.summary

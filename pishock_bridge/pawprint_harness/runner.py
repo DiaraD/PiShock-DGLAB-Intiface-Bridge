@@ -287,9 +287,12 @@ async def proc_stop(h: Harness, **_):
 async def proc_crash(h: Harness, **_):
     from ..models import load_settings
     from ..dglab_connection import RememberedDevice
-    h.out("Bridge crash test. Nothing worn. CLOSE the bridge app first: a controller accepts one connection.\n"
+    h.out("Bridge crash test. Nothing worn.\n"
           "The harness drives each remembered controller at a low level, kills its own process, and asks you "
           "whether the output stopped.")
+    if not await h.yes_no("Is the bridge app fully closed (not in the system tray or Task Manager either), "
+                          "and have the controllers been switched on for at least 10 seconds?"):
+        raise Skip()
     remembered = [RememberedDevice.parse(d) for d in load_settings().dglab_remembered_devices]
     for kind_key, kind in CRASH_KINDS.items():
         device = next((d for d in remembered if d.kind == kind), None)
@@ -303,14 +306,21 @@ async def proc_crash(h: Harness, **_):
                 continue
             raise Skip()
         h.segment_start(f"crash:{kind_key}")
+        h.out(f"  Connecting to the {kind} (up to a minute)…")
         child = subprocess.Popen([sys.executable, "-m", "pishock_bridge.pawprint_harness", "crash-child",
                                   "--address", device.address, "--kind", kind_key, "--level", "2"],
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                  cwd=str(Path(__file__).resolve().parents[2]))
+        lines: list[str] = []
         try:
-            started = await asyncio.to_thread(_wait_for_line, child, "STREAMING", 45.0)
+            started = await asyncio.to_thread(_wait_for_line, child, "STREAMING", 75.0, lines)
+            for line in lines:
+                h.log.marker("child", line[:300], button=kind_key)
             if not started:
-                raise SystemExit(f"The crash child did not start streaming to the {kind}.")
+                reason = next((ln for ln in reversed(lines) if ln and ln != "STREAMING"), "no output")
+                h.out(f"  Could not drive the {kind}. Its last message:\n    {reason}")
+                h.observe(f"crash:{kind_key}:connect_failed", reason[:200])
+                continue
             await asyncio.sleep(3.0)
             running = await h.yes_no(f"Is the {kind} running now (audible, or its indicator lit)?")
             h.observe(f"crash:{kind_key}:running", "yes" if running else "no")
@@ -327,7 +337,8 @@ async def proc_crash(h: Harness, **_):
             h.segment_end(f"crash:{kind_key}")
 
 
-def _wait_for_line(child: subprocess.Popen, needle: str, timeout: float) -> bool:
+def _wait_for_line(child: subprocess.Popen, needle: str, timeout: float, lines: list | None = None) -> bool:
+    """Read the child's output until ``needle`` appears; every line is kept in ``lines``."""
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         line = child.stdout.readline()
@@ -335,6 +346,8 @@ def _wait_for_line(child: subprocess.Popen, needle: str, timeout: float) -> bool
             if child.poll() is not None:
                 return False
             continue
+        if lines is not None:
+            lines.append(line.strip())
         if needle in line:
             return True
     return False
@@ -370,7 +383,17 @@ async def crash_child(address: str, kind: str, level: int) -> None:
     from ..dglab_output import DGOutputDriver, OutputOptions
     level = max(0, min(int(level), CRASH_MAX_LEVEL))
     kind_name = CRASH_KINDS[kind]
-    client, method = await reconnect_remembered(address, windows=(sys.platform == "win32"))
+    client = None
+    for attempt in range(1, 4):      # the bridge retries too; a controller may still be re-advertising
+        try:
+            client, method = await reconnect_remembered(address, windows=(sys.platform == "win32"))
+            print(f"connected using {method} (attempt {attempt})", flush=True)
+            break
+        except Exception as exc:
+            print(f"connect attempt {attempt} failed: {type(exc).__name__}: {str(exc)[:240]}", flush=True)
+            await asyncio.sleep(5)
+    if client is None:
+        raise SystemExit(1)
     options = OutputOptions(coyote_max_strength=CRASH_COYOTE_SCALE)
     driver = DGOutputDriver(client, kind_name, lambda m: print(m, flush=True), options)
     driver.update("A", level)

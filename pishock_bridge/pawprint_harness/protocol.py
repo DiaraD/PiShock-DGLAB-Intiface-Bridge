@@ -41,6 +41,7 @@ CHAR_NOTIFY = "0000150b-0000-1000-8000-00805f9b34fb"
 NAME_PREFIX = "47L120"           # 47L120100 = V1.0, 47L120300 = V1.1
 DEVICE_TYPE_V11 = 0x03
 RAW_PERIOD_S = 0.1               # D0 raw mode reports every 100 ms
+MODE_SETTLE_S = 1.5              # phantom press after a mode change: ignore events this long
 
 COLORS = {"off": 0x00, "yellow": 0x01, "red": 0x02, "purple": 0x03,
           "blue": 0x04, "cyan": 0x05, "green": 0x06, "white": 0x07}
@@ -193,7 +194,9 @@ LOG_FIELDS = ("t_mono", "t_wall", "button", "source", "kind", "event_id", "param
 
 class EventLog:
     """Append-only CSV event log. Thread-safe; every row is flushed at once."""
-    def __init__(self, path: Path, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, path: Path, clock: Callable[[], float] = time.perf_counter):
+        # perf_counter, not monotonic: on Windows time.monotonic() only advances
+        # in 15.6 ms steps, which is too coarse for quick taps (60 ms or less).
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._clock = clock
@@ -309,7 +312,10 @@ class PawPrintLink:
         self.on_disconnect = on_disconnect
         self.indicator = indicator
         self.client = None
+        self.write_response: bool = True   # chosen per connection from the characteristic's properties
         self.mode: bytes = mode_none()
+        self.held = False                  # from press/release events (trigger mode) or D0 frames
+        self.mode_changed_at: float | None = None
         self.last_battery: int | None = None
         self.last_message_at: float | None = None
         self.log_raw_every = 1          # log 1 in N raw (D0) rows; other messages are always logged
@@ -328,7 +334,13 @@ class PawPrintLink:
 
     def _notify(self, _sender, data) -> None:
         msg = parse(bytes(data))
-        self.last_message_at = time.monotonic()
+        self.last_message_at = time.perf_counter()
+        if msg.kind == "trigger":
+            self.held = True
+        elif msg.kind == "cancel":
+            self.held = False
+        elif msg.kind == "raw":
+            self.held = bool(msg.pressed)
         if msg.kind == "battery":
             self.last_battery = msg.battery
             waiters, self._pong_waiters = self._pong_waiters, []
@@ -348,8 +360,25 @@ class PawPrintLink:
         if self.client is None:
             raise ConnectionError(f"{self.label} not connected")
         self.log.command(self.label, packet, note)
-        await asyncio.wait_for(self.client.write_gatt_char(CHAR_WRITE, bytes(packet), response=True),
-                               timeout=3.0)
+        await asyncio.wait_for(self.client.write_gatt_char(CHAR_WRITE, bytes(packet),
+                                                           response=self.write_response), timeout=3.0)
+
+    def _choose_write_mode(self) -> str:
+        """Write with response only if the characteristic offers it."""
+        props: list = []
+        try:
+            char = self.client.services.get_characteristic(CHAR_WRITE)
+            props = list(getattr(char, "properties", []) or [])
+        except Exception:
+            pass
+        if "write" in props:
+            self.write_response = True
+            return "write with response"
+        if "write-without-response" in props:
+            self.write_response = False
+            return "write without response"
+        self.write_response = True
+        return "write with response (properties unknown)"
 
     async def connect(self) -> None:
         if self.client_factory is None:
@@ -358,7 +387,8 @@ class PawPrintLink:
         self.client = self.client_factory(self.address, disconnected_callback=self._disconnected,
                                           timeout=15.0)
         await self.client.connect()
-        self.log.state(self.label, "connected", note=self.address)
+        self.held = False
+        self.log.state(self.label, "connected", note=f"{self.address}; {self._choose_write_mode()}")
         # Required: a 0x50 command immediately after connecting.
         await self.write(cmd_mode(self.mode, self.indicator), "init after connect")
         await asyncio.wait_for(self.client.start_notify(CHAR_NOTIFY, self._notify), timeout=5.0)
@@ -373,6 +403,12 @@ class PawPrintLink:
         await self.connect()
 
     async def set_mode(self, config: bytes, note: str = "") -> None:
+        """Switching to a *different* mode makes the button report a phantom press
+        (0x5A about 0.07 s later, 0x5B about 1 s later; seen in test k and ping
+        logs). Events in MODE_SETTLE_S after a change must be ignored."""
+        if bytes(config) != self.mode:
+            self.mode_changed_at = time.perf_counter()
+            self.held = False
         self.mode = bytes(config)
         await self.write(cmd_mode(self.mode, self.indicator), note or "set mode")
 
@@ -384,7 +420,11 @@ class PawPrintLink:
         self._light = cmd_blink(color1, color2, speed)
         await self.write(self._light, f"blink {color1}/{color2} {speed}")
 
-    async def ping(self, timeout: float = 1.0) -> float | None:
+    def settling(self) -> bool:
+        """True during the phantom press that follows a mode change."""
+        return self.mode_changed_at is not None and time.perf_counter() - self.mode_changed_at < MODE_SETTLE_S
+
+    async def ping(self, timeout: float = 1.5) -> float | None:
         """Heartbeat: re-send the current 0x50 and wait for the 0x51 reply.
 
         Returns the round trip in seconds, or None for a miss (no reply in
@@ -394,11 +434,11 @@ class PawPrintLink:
             return None
         waiter = asyncio.get_running_loop().create_future()
         self._pong_waiters.append(waiter)
-        sent = time.monotonic()
+        sent = time.perf_counter()
         try:
             await self.write(cmd_mode(self.mode, self.indicator), "ping")
             await asyncio.wait_for(asyncio.shield(waiter), timeout)
-            return time.monotonic() - sent
+            return time.perf_counter() - sent
         except asyncio.TimeoutError:
             return None
         except Exception as exc:
@@ -435,8 +475,12 @@ class PingMonitor:
     After ``misses`` consecutive missed replies, ``on_lost(label)`` is called
     once; when replies return, ``on_back(label)`` is called. The session console
     wires B1 and B2 to a stop. A missed ping only ever leads toward stopping.
+
+    A button that is held, or settling after a mode change, is not pinged: a
+    ping while held makes the button report a release and a new press within
+    about 30 ms (ping test, 2026-12-15). Skipped rounds count neither way.
     """
-    def __init__(self, links: dict[str, PawPrintLink], *, interval: float = 2.0, timeout: float = 1.0,
+    def __init__(self, links: dict[str, PawPrintLink], *, interval: float = 2.0, timeout: float = 1.5,
                  misses: int = 2, on_lost: Callable[[str], None] | None = None,
                  on_back: Callable[[str], None] | None = None):
         if interval <= timeout:
@@ -450,6 +494,8 @@ class PingMonitor:
         self._running = False
 
     async def _one(self, label: str, link: PawPrintLink) -> None:
+        if link.is_connected and (link.held or link.settling()):
+            return
         latency = await link.ping(self.timeout)
         self.latencies[label] = latency
         if latency is None:

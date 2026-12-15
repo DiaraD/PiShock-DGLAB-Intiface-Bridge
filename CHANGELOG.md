@@ -4,6 +4,11 @@
 
 - New `pishock_bridge/pawprint_harness/`: five tests that settle the open hardware questions with the hardware itself, run in order: k (press/release timing, trigger vs raw mode), ping (0x50/0x51 heartbeat, and whether pinging disturbs presses), stop (PiShock STOP, vibration only), crash (Opossum, Coyote 3.0 and Coyote 2.0 when the driving process dies), j (battery byte scale, 2 h). See PAWPRINT_TESTS.md.
 - Uses only the buttons' built-in controls; nothing is connected to any button. Every result comes from a CSV event log and can be re-analysed later. Nothing in the bridge reads the results yet.
+- After the first hardware run:
+  - The ping analysis merges presses that a ping split, and ignores the phantom press a mode change causes. `PingMonitor` skips held buttons and uses a 1.5 s timeout.
+  - Logs use `perf_counter`, because Windows `monotonic` advances in 15.6 ms steps.
+  - The write mode follows the characteristic's properties.
+  - The crash test logs the child's connection messages, retries the connection, and marks a controller it can't reach as untested instead of passing.
 - The harness has its own PawPrint protocol module (`pawprint_harness/protocol.py`), separate from the bridge's `dglab_pawprint.py`, so it can test trigger mode as well as raw mode.
 
 ## 0.5.0 — 2026-12-15

@@ -16,7 +16,9 @@ from dataclasses import dataclass, field
 
 K_SETS = ("slow", "normal", "fast")
 PING_PRESS_SETS = ("B2", "B1")
-PING_TIMEOUT_S = 1.0
+PING_TIMEOUT_S = 1.5
+MODE_SETTLE_S = 1.5      # a mode change makes the button report a phantom press (~0.07 s on, ~1 s off)
+REARM_GAP_S = 0.05       # a ping while held: release and new press this close together
 STOP_TRIALS = 3
 
 
@@ -176,10 +178,54 @@ def analyse_k(rows, button: str = "B2") -> Analysis:
 
 
 # ------------------------------------------------------------------ ping
+def mode_switch_windows(rows) -> dict[str, list[tuple[float, float]]]:
+    """Per button: the MODE_SETTLE_S after each 0x50 that changed the mode.
+
+    Re-sending the same mode (a ping) does not count as a change.
+    """
+    last, out = {}, {}
+    for row in rows:
+        hexstr = row.get("hex") or ""
+        if row["source"] != "tx" or not hexstr.startswith("50") or len(hexstr) != 34:
+            continue
+        config = hexstr[4:]
+        button = row["button"]
+        if button in last and last[button] != config:
+            out.setdefault(button, []).append((row["t_mono"], row["t_mono"] + MODE_SETTLE_S))
+        last[button] = config
+    return out
+
+
+def ping_times(rows, button: str) -> list[float]:
+    return sorted(r["t_mono"] for r in rows if r["source"] == "tx" and r["button"] == button
+                  and r["note"] == "ping")
+
+
+def merge_rearm_splits(events, pings, gap: float = REARM_GAP_S, after_ping: float = PING_TIMEOUT_S):
+    """Drop release/press pairs a ping caused while the button was held.
+
+    ``events`` are log rows (trigger/cancel) in log order. A cancel followed by a
+    trigger within ``gap`` seconds, with a ping sent in the ``after_ping``
+    seconds before, is one continuous press. Returns (kept rows, splits).
+    """
+    kept, splits, i = [], 0, 0
+    while i < len(events):
+        row = events[i]
+        nxt = events[i + 1] if i + 1 < len(events) else None
+        if (row["kind"] == "cancel" and nxt is not None and nxt["kind"] == "trigger"
+                and 0 <= nxt["t_mono"] - row["t_mono"] <= gap
+                and any(row["t_mono"] - after_ping <= p <= row["t_mono"] for p in pings)):
+            splits += 1
+            i += 2
+            continue
+        kept.append(row)
+        i += 1
+    return kept, splits
+
+
 def ping_round_trips(rows, button: str, timeout: float = PING_TIMEOUT_S) -> tuple[int, list[float]]:
     """Pings sent to ``button`` and the round trips of those answered by a 0x51 in time."""
-    pings = sorted(r["t_mono"] for r in rows if r["source"] == "tx" and r["button"] == button
-                   and r["note"] == "ping")
+    pings = ping_times(rows, button)
     replies = sorted(r["t_mono"] for r in rows if r["source"] == "rx" and r["button"] == button
                      and r["kind"] == "battery")
     answered, used = [], set()
@@ -198,7 +244,7 @@ def analyse_ping(rows) -> Analysis:
                for b in PING_PRESS_SETS) or "ping:idle" not in segs:
         return Analysis("inconclusive", "The ping test is incomplete (idle phase or a press set missing).")
     measured, problems = {}, []
-    total_sent, all_rtt = 0, []
+    total_sent, all_rtt, total_splits = 0, [], 0
     for button in ("B1", "B2"):
         sent, rtt = ping_round_trips(rows, button)
         total_sent += sent
@@ -210,31 +256,50 @@ def analyse_ping(rows) -> Analysis:
     if all_rtt:
         measured["rtt_ms_median"] = round(statistics.median(all_rtt) * 1000)
         measured["rtt_ms_max"] = max(_ms(all_rtt))
+        # Twice the slowest reply seen, at least 1.5 s, rounded up to 100 ms.
+        measured["recommended_timeout_ms"] = max(1500, -(-2 * measured["rtt_ms_max"] // 100) * 100)
+    settle = mode_switch_windows(rows)
     inside = []
     for button in PING_PRESS_SETS:
         t0, t1 = segs[f"ping:press:{button}"]
         inside.append((t0, t1 + 1.0))
         tally = _int(tallies[f"ping:press:{button}"])
-        trig = [r for r in window(rows, t0, t1, button=button, kind="trigger")]
-        canc = window(rows, t0, t1 + 1.0, button=button, kind="cancel")
+        events = [r for r in rows if r["source"] == "rx" and r["button"] == button
+                  and r["kind"] in ("trigger", "cancel") and t0 <= r["t_mono"] <= t1 + 1.0]
+        kept, splits = merge_rearm_splits(events, ping_times(rows, button))
+        total_splits += splits
+        trig = [r for r in kept if r["kind"] == "trigger" and r["t_mono"] <= t1]
+        canc = [r for r in kept if r["kind"] == "cancel"]
         pairs, unpaired = _edge_pairs(trig, canc)
-        entry = {"tally": tally, "presses": len(trig), "releases": len(canc)}
-        measured[f"presses_{button}"] = entry
+        measured[f"presses_{button}"] = {"tally": tally, "presses": len(trig), "releases": len(canc),
+                                         "rearm_splits": splits, "reported_before_merge":
+                                             sum(r["kind"] == "trigger" for r in events)}
         if len(trig) != tally:
-            problems.append(f"{button}: {len(trig)} of {tally} presses reported while pinging")
+            problems.append(f"{button}: {len(trig)} of {tally} presses reported while pinging"
+                            + (f" (after merging {splits} ping splits)" if splits else ""))
         if canc and (len(canc) != len(trig) or unpaired):
             problems.append(f"{button}: {len(canc)} releases for {len(trig)} presses while pinging")
     spurious = [r for r in rows if r["source"] == "rx" and r["kind"] in ("trigger", "cancel")
-                and not any(a <= r["t_mono"] <= b for a, b in inside)]
+                and not any(a <= r["t_mono"] <= b for a, b in inside)
+                and not any(a <= r["t_mono"] <= b for a, b in settle.get(r["button"], []))]
+    artifacts = [r for r in rows if r["source"] == "rx" and r["kind"] == "trigger"
+                 and any(a <= r["t_mono"] <= b for a, b in settle.get(r["button"], []))]
     measured["spurious_events"] = len(spurious)
+    measured["mode_switch_phantoms"] = len(artifacts)
+    measured["rearm_splits"] = total_splits
     if spurious:
-        problems.append(f"{len(spurious)} press event(s) outside the press sets (a ping may have caused them)")
+        problems.append(f"{len(spurious)} press event(s) outside the press sets that no mode change explains")
     if total_sent < 200:
         problems.append(f"only {total_sent} pings sent (at least 200 needed)")
     if problems:
         return Analysis("fail", "Ping heartbeat not reliable: " + "; ".join(problems) + ".", measured)
+    split_note = (f" A ping that arrived while a button was held split that press into a release and a new "
+                  f"press {total_splits} time(s); no press was lost. So the console must not ping a held "
+                  "button, and must treat a release followed by a press within 50 ms as one press."
+                  if total_splits else " Pinging never split a press.")
     return Analysis("pass", f"All {total_sent} pings answered (median {measured['rtt_ms_median']} ms, max "
-                    f"{measured['rtt_ms_max']} ms) and pinging never disturbed a press.", measured)
+                    f"{measured['rtt_ms_max']} ms; use a {measured.get('recommended_timeout_ms')} ms timeout)."
+                    + split_note, measured)
 
 
 # ------------------------------------------------------------------ STOP
@@ -257,13 +322,21 @@ def analyse_stop(rows) -> Analysis:
 def analyse_crash(rows, kinds=None) -> Analysis:
     obs = marker_values(rows, "observation")
     if kinds is None:
-        kinds = sorted({key.split(":")[1] for key in obs if key.startswith("crash:") and key.count(":") == 2})
+        # Every controller the run touched: from answers, and from segments with no answer at all.
+        kinds = {key.split(":")[1] for key in obs if key.startswith("crash:") and key.count(":") == 2}
+        kinds |= {name.split(":")[1] for name in segments(rows) if name.startswith("crash:")}
+        kinds = sorted(kinds)
     if not kinds:
         return Analysis("inconclusive", "No controller was tested or recorded as not used.")
     measured, excluded, untested = {}, [], []
     for kind in kinds:
         if _yes(obs.get(f"crash:{kind}:not_used")):
             measured[kind] = "not used in sessions"
+            continue
+        failed = obs.get(f"crash:{kind}:connect_failed")
+        if failed:
+            measured[kind] = {"connect_failed": failed}
+            untested.append(f"{kind} (could not connect: {failed[:120]})")
             continue
         running = _yes(obs.get(f"crash:{kind}:running"))
         seconds = obs.get(f"crash:{kind}:seconds")

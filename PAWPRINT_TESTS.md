@@ -46,13 +46,21 @@ Files live next to `settings.json`, in `pawprint_tests\`: `status.json` (results
 
 The protocol says a button answers every 0x50 command with a 0x51 battery report. A ping therefore re-sends the button's *current* mode and waits for that reply. This proves the link to that exact button is alive, including the stop button, without changing its mode.
 
-In a session, the console pings B1 and B2 every 2 seconds with a 1-second timeout. Two missed replies in a row put the console in the stopped state.
+In a session, the console pings B1 and B2 every 2 seconds with a 1.5-second timeout, skipping a button while it is held. Two missed replies in a row put the console in the stopped state.
 
 The `ping` test checks two things:
 - **Every ping is answered:** at least 200 pings, with nothing missed.
 - **Pinging never disturbs a press:** no press is lost or duplicated, and no release goes missing. The pings run every 0.5 s while you press, to provoke any collision.
 
 A stop press must never be swallowed, so until this test passes, the console doesn't ping B1 or B2 at all.
+
+## Button behaviour found in the first runs (2026-12-15)
+
+- **Quick taps last about 15–110 ms** (median about 60 ms). In trigger mode the button reported all 20 quick taps with press and release. In raw mode, read every 100 ms (about 110 ms in practice), only 12 of 20 showed up: taps shorter than one reading interval are hit or miss. Raw mode lost no frames, so this is sampling, not Bluetooth.
+- **Switching a button into a different mode makes it report a phantom press:** a 0x5A about 0.07 s after the 0x50, and a 0x5B about 1 s later. Ignore press events for 1.5 s after any mode change (`MODE_SETTLE_S`). Re-sending the *same* mode (a ping) does not do this.
+- **A ping while a button is held splits the press:** a 0x5B followed by a new 0x5A within about 30 ms. No press was ever lost, and nothing happened while buttons were released. `PingMonitor` therefore doesn't ping a held button, and a release followed by a press within 50 ms counts as one press.
+- **Ping replies took a median of 172 ms, and 797 ms at most,** so the ping timeout is 1.5 s with a 2 s interval.
+- **Timestamps:** on Windows `time.monotonic()` only advances in 15.6 ms steps, so press lengths in the first logs are rounded to that. The event log now uses `time.perf_counter()`.
 
 ## What the results mean for this bridge (v0.5.0)
 
