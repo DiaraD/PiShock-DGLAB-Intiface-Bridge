@@ -1,6 +1,6 @@
-"""Interactive runner for the ten PawPrint / bridge tests.
+"""Interactive runner for the five PawPrint / bridge tests.
 
-Run with nothing worn. Every step is written to a CSV event log; results come
+Run with nothing worn and nothing connected to any button. Every step is written to a CSV event log; results come
 only from analysing that log (analysis.py), so any run can be re-analysed later
 with ``analyse <test> <csv>``.
 
@@ -25,7 +25,7 @@ from .. import pawprint as pp
 from . import analysis, status
 
 LABELS = ("B1", "B2", "B3", "B4", "B5", "B6")
-VOLTAGE_EVENT = 2
+PING_IDLE_MINUTES = 3
 PRESS_EVENT = 1
 CRASH_MAX_LEVEL = 4        # Intiface scale 0..20 for the crash child (≤ 20 %)
 CRASH_COYOTE_SCALE = 10    # Coyote "Strength at 100 %" for the crash child (device units)
@@ -51,15 +51,6 @@ def save_buttons(mapping: dict[str, str]) -> None:
     path = buttons_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(mapping, indent=2), encoding="utf-8")
-
-
-def voltage_window() -> tuple[float, float]:
-    """The window from a passed test c, else the documented default."""
-    lo = status.measured("c", "window_low_v")
-    hi = status.measured("c", "window_high_v")
-    if lo is None or hi is None:
-        return analysis.DEFAULT_WINDOW_V
-    return float(lo), float(hi)
 
 
 class Harness:
@@ -187,86 +178,46 @@ async def proc_k(h: Harness, **_):
             h.log.marker("tally", f"{seg}={count}")
 
 
-async def proc_c(h: Harness, **_):
-    h.out("Test c: B6 and the test plug (CC1 to ground: open, 10 kΩ, 470 Ω). Nothing else connected.")
-    await h.connect(("B6",))
-    b6 = h.links["B6"]
-    # Select the internal pull-up ("high level") first, then switch to raw readings.
-    await b6.set_mode(pp.mode_voltage(VOLTAGE_EVENT, pullup=True, low_v=0.0, high_v=pp.VOLT_MAX), "c pull-up on")
+async def proc_ping(h: Harness, minutes: float = PING_IDLE_MINUTES, **_):
+    h.out("Built-in heartbeat test: B1 and B2. Each ping re-sends the button's current 0x50 and waits for its "
+          "0x51 reply.\nFirst a quiet phase with no presses, then presses while pings run every 0.5 s.")
+    await h.connect(("B1", "B2"))
+    for label in ("B1", "B2"):
+        await h.links[label].set_mode(pp.mode_press(PRESS_EVENT), "ping: press mode")
     await asyncio.sleep(0.5)
-    await b6.set_mode(pp.mode_raw(), "c raw mode")
-    for name, text in (("open", "Plug in the test plug with NOTHING connected between CC1 and ground."),
-                       ("10k", "Connect the 10 kΩ resistor between CC1 and ground."),
-                       ("470", "Connect the 470 Ω resistor between CC1 and ground.")):
-        await h.enter(text)
-        await asyncio.sleep(0.5)
-        h.segment_start(f"c:{name}")
-        await h.wait(5)
-        h.segment_end(f"c:{name}")
 
+    async def pinger(period: float):
+        loop = asyncio.get_running_loop()
+        next_at = loop.time()
+        while True:
+            await asyncio.gather(*(h.links[l].ping(analysis.PING_TIMEOUT_S) for l in ("B1", "B2")))
+            next_at += period
+            await asyncio.sleep(max(0.0, next_at - loop.time()))
 
-async def proc_ab(h: Harness, **_):
-    lo, hi = voltage_window()
-    h.out(f"Test a/b: B6 and the tick box in test mode. Window {lo:.2f}–{hi:.2f} V.\n"
-          "For each width, set the box to a burst of 50 pulses, 1 second apart.")
-    await h.connect(("B6",))
-    await h.links["B6"].set_mode(pp.mode_voltage(VOLTAGE_EVENT, pullup=True, low_v=lo, high_v=hi), "ab trigger")
-    for width in analysis.AB_WIDTHS_MS:
-        seg = f"ab:{width}"
-        await h.enter(f"Set the box to 50 pulses of {width} ms. When ready,")
-        h.segment_start(seg)
-        await h.enter("Start the burst now. When it has finished,")
-        await asyncio.sleep(1.0)
-        h.segment_end(seg)
-        sent = await h.number("How many pulses did the box send?", 50)
-        h.log.marker("tally", f"{seg}={sent}")
-
-
-async def proc_f(h: Harness, minutes: float = 10, **_):
-    lo, hi = voltage_window()
-    h.out(f"Test f: B6 and the tick box in normal mode (1 Hz) for {minutes:g} minutes.")
-    await h.connect(("B6",))
-    await h.links["B6"].set_mode(pp.mode_voltage(VOLTAGE_EVENT, pullup=True, low_v=lo, high_v=hi), "f trigger")
-    await h.enter("Plug the box into B6 in normal mode. When it is ticking,")
-    h.segment_start("f:run")
-    await h.wait(minutes * 60, "test f")
-    h.segment_end("f:run")
-
-
-async def proc_g(h: Harness, **_):
-    lo, hi = voltage_window()
-    h.out("Test g: B6 and the test plug with a momentary switch (CC1 to ground through 470 Ω).")
-    await h.connect(("B6",))
-    await h.links["B6"].set_mode(pp.mode_voltage(VOLTAGE_EVENT, pullup=True, low_v=lo, high_v=hi), "g trigger")
-    await h.enter("Plug in the switch plug. You will hold the switch 10 times for 5 seconds. When ready,")
-    for i in range(1, analysis.G_HOLDS + 1):
-        seg = f"g:hold{i}"
-        h.segment_start(seg)
-        h.out(f"  Hold {i}: HOLD the switch down now…")
-        await asyncio.sleep(5)
-        h.log.marker("release", seg)
-        h.out("  …RELEASE.")
-        await asyncio.sleep(2.5)
-        h.segment_end(seg)
-        await asyncio.sleep(0.5)
-
-
-async def proc_i(h: Harness, **_):
-    lo, hi = voltage_window()
-    h.out("Test i: B6 and the tick box in normal mode. Watch B6's shoulder light.")
-    await h.connect(("B6",))
-    b6 = h.links["B6"]
-    await b6.set_mode(pp.mode_voltage(VOLTAGE_EVENT, pullup=True, low_v=lo, high_v=hi), "i trigger")
-    await h.enter("Plug the box into B6 in normal mode. When it is ticking,")
-    for color in analysis.I_COLORS:
-        await b6.set_light(color)
-        seg = f"i:{color}"
-        h.segment_start(seg)
-        h.out(f"  Watching {color} for 10 seconds…")
-        await h.wait(10)
-        h.segment_end(seg)
-        h.observe(seg, "yes" if await h.yes_no(f"Did the light stay steady {color} through the ticks?") else "no")
-    await b6.set_light("off")
+    await h.enter(f"Quiet phase: {minutes:g} min, pings every second. Don't press anything. When ready,")
+    h.segment_start("ping:idle")
+    task = asyncio.create_task(pinger(1.0))
+    try:
+        await h.wait(minutes * 60, "quiet phase")
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    h.segment_end("ping:idle")
+    task = asyncio.create_task(pinger(0.5))
+    try:
+        for label, count in (("B2", 30), ("B1", 20)):
+            seg = f"ping:press:{label}"
+            await h.enter(f"Next: {count} presses on {label}, mixed: quick taps, normal presses, and a few held "
+                          "about 2 seconds. When ready,")
+            h.segment_start(seg)
+            await h.enter("Go. When you have finished,")
+            await asyncio.sleep(0.8)
+            h.segment_end(seg)
+            made = await h.number(f"How many presses did you make on {label}?", count)
+            h.log.marker("tally", f"{seg}={made}")
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def proc_stop(h: Harness, **_):
@@ -400,28 +351,7 @@ async def proc_j(h: Harness, minutes: float = 120, **_):
     h.segment_end("j:run")
 
 
-async def proc_h(h: Harness, minutes: float = 30, **_):
-    lo, hi = voltage_window()
-    h.out(f"Test h: B6 with the tick box plugged in for {minutes:g} minutes, then unplugged for {minutes:g} minutes.")
-    await h.connect(("B6",))
-    b6 = h.links["B6"]
-    await b6.set_mode(pp.mode_voltage(VOLTAGE_EVENT, pullup=True, low_v=lo, high_v=hi), "h trigger")
-    for phase, text in (("plugged", "Plug the box into B6 (normal mode)."), ("unplugged", "Unplug the box from B6.")):
-        await h.enter(text + " When done,")
-        h.segment_start(f"h:{phase}")
-        await b6.request_battery()
-        end = time.monotonic() + minutes * 60
-        while time.monotonic() < end:
-            await h.wait(min(300, end - time.monotonic()), f"test h ({phase})")
-            if b6.is_connected:
-                await b6.request_battery()
-        h.segment_end(f"h:{phase}")
-    changed = await h.yes_no("Did B6's light or behaviour change at any point while the box was plugged in?")
-    h.observe("h:light_unchanged", "no" if changed else "yes")
-
-
-PROCEDURES = {"k": proc_k, "c": proc_c, "ab": proc_ab, "f": proc_f, "g": proc_g, "i": proc_i,
-              "stop": proc_stop, "crash": proc_crash, "j": proc_j, "h": proc_h}
+PROCEDURES = {"k": proc_k, "ping": proc_ping, "stop": proc_stop, "crash": proc_crash, "j": proc_j}
 
 
 # ---------------------------------------------------------------- crash child
@@ -450,12 +380,12 @@ async def crash_child(address: str, kind: str, level: int) -> None:
 # ---------------------------------------------------------------- commands
 def print_status(out=print) -> None:
     data = status.load_status()
-    out("Test   Result         When                 Summary")
+    out("Test    Result         When                 Summary")
     for spec in status.TESTS:
         entry = data["tests"][spec.id]
-        out(f"{spec.id:<6} {entry['result']:<14} {entry.get('when', ''):<20} {entry.get('summary', '')[:90]}")
+        out(f"{spec.id:<7} {entry['result']:<14} {entry.get('when', ''):<20} {entry.get('summary', '')[:90]}")
     for test_id, why in status.NOT_TESTED.items():
-        out(f"{test_id:<6} {'by design':<14} {'':<20} {why[:90]}")
+        out(f"{test_id:<7} {'not used':<14} {'':<20} {why[:90]}")
     out("\nFallbacks in force:")
     for test_id, fallback in status.active_fallbacks():
         out(f"  [{test_id}] {fallback}")
@@ -557,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
     run = sub.add_parser("run", help="run one test, 'next', or 'all' in order")
     run.add_argument("test", choices=status.ORDER + ("next", "all"))
     run.add_argument("--minutes", type=float, default=None,
-                     help="override the duration of f, j or h (a shorter run cannot pass j's 2 h intent)")
+                     help="override the quiet phase of 'ping' or the length of 'j' (for a dry run)")
     an = sub.add_parser("analyse", help="re-analyse a CSV log and record the result")
     an.add_argument("test", choices=status.ORDER)
     an.add_argument("csv", type=Path)

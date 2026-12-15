@@ -30,30 +30,19 @@ class TestSpec:
     fallback: str
 
 
-# Run order: k first (it gates the pulse and timing-based grading), the two
-# slow tests (j: 2 h battery, h: 30 + 30 min plugged/unplugged) last.
+# Run order: k first (it gates the pulse and timing-based grading), then the
+# built-in heartbeat, the two bridge tests, and the slow battery test (2 h) last.
+# Nothing is connected to any button: no tick box, no test plug.
 TESTS: tuple[TestSpec, ...] = (
     TestSpec("k", "Press/release timing", "Does a button report both press and release, with timing?",
              "B2", 10, "Timing-based grading and the audit pulse",
              "Audits run without the pulse. A 100 ms poll can miss a quick tap, so a count that "
              "comes up short is graded fragmented, never contradiction."),
-    TestSpec("c", "Pull-up values", "What are the real pull-up values on B6's voltage input?",
-             "B6 + test plug (open / 10 kΩ / 470 Ω to ground)", 5, "The tick box's pull-down and the voltage window",
-             "The box pulls CC1 to ground through 470 Ω and never supplies voltage; the window is "
-             "0.77–1.40 V, assumed from the documented 1.07 V idle."),
-    TestSpec("ab", "Sampling and shortest pulse", "How fast does the input sample, and what is the shortest pulse that registers?",
-             "B6 + tick box test mode (bursts of 50 pulses)", 10, "Tick length and spacing",
-             "Ticks last 500 ms and are 1 s apart."),
-    TestSpec("f", "Tick evenness", "How evenly do the box's ticks arrive?",
-             "B6 + tick box (normal 1 Hz)", 11, "How much variation between ticks the console accepts",
-             "The console rejects the box at setup if any interval between ticks is off by more than 200 ms."),
-    TestSpec("g", "One trigger per excursion", "Does one excursion give one 0x5A, and is 0x5B always sent?",
-             "B6 + test plug with a momentary switch", 3, "How ticks are counted",
-             "Count only the first 0x5A per excursion, require a 0x5B before the next one counts, "
-             "and stop using the box if a 0x5B is missing."),
-    TestSpec("i", "Light vs trigger", "Does a voltage trigger change B6's shoulder light?",
-             "B6 + tick box (normal 1 Hz)", 3, "Whether B6 can be beacon and trigger input at once",
-             "The console resends B6's light state after every 0x5A and 0x5B."),
+    TestSpec("ping", "Built-in heartbeat", "Does every re-sent 0x50 get a 0x51 reply, how fast, and does "
+             "pinging ever disturb a press?",
+             "B1 and B2", 10, "Pinging B1 and B2 as the link heartbeat (two missed replies -> stopped)",
+             "B1 and B2 are not pinged; link loss is detected only from Bluetooth disconnect events "
+             "and missed check-ins."),
     TestSpec("stop", "PiShock STOP", "Does STOP (m=e) cut a pulse that is already running? Is a 300 ms pulse honoured?",
              "PiShock shocker, NOT worn (vibration only)", 3, "How late a stop may land; the session pulse length",
              "A stop is assumed to land up to one pulse late; the thigh pulse uses 1000 ms."),
@@ -64,17 +53,13 @@ TESTS: tuple[TestSpec, ...] = (
              "All assigned buttons, fully charged (raw mode, 2 hours)", 125, "The 50 % low-battery threshold",
              "Every session starts with all buttons fully charged; the low-battery stop trigger acts on "
              "connection loss only."),
-    TestSpec("h", "Box plugged in", "Does a plugged-in box (no VBUS) affect charging, battery reporting or the light?",
-             "B6 + tick box (30 min plugged, 30 min unplugged)", 62, "Whether the box can stay plugged in for a session",
-             "Checked at every setup; if anything changes, run without the box (no heartbeat) and use console timing."),
 )
 ORDER = tuple(t.id for t in TESTS)
 SPECS = {t.id: t for t in TESTS}
 
 NOT_TESTED = {
-    "d": "Negative voltage limit: not tested. The box only pulls to ground, so the pin never sees "
-         "a voltage below 0 V or above its idle level, and a test would risk the button.",
-    "e": "High-impedance input: not needed. The design uses pull-up mode only.",
+    "voltage": "External voltage input: not used. Nothing is connected to any button, so the tick box, "
+               "the test plug and their questions are gone; timing comes from the console's clock.",
 }
 
 
@@ -130,7 +115,7 @@ def record(test_id: str, result: str, summary: str, measured: dict | None = None
 def passed_tests(path: Path | None = None) -> set[str]:
     """Ids whose fallback is lifted, plus derived flags (e.g. ``short_pulse``)."""
     data = load_status(path)
-    passed = {tid for tid, entry in data["tests"].items() if entry.get("result") == "pass"}
+    passed = {tid for tid in ORDER if data["tests"][tid].get("result") == "pass"}
     stop = data["tests"].get("stop", {})
     if stop.get("measured", {}).get("short_pulse_honoured") is True:
         passed.add("short_pulse")

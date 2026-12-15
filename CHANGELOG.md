@@ -20,18 +20,19 @@
 
 ### PawPrint buttons
 - `47L120…` names are input-only devices. They never appear among scan matches, the app refuses to pair them, and `pair_initial` refuses them before connecting.
-- New `pawprint.py`:
+- New `pawprint.py`, using only the buttons' built-in controls (nothing is connected to them; the external voltage input isn't used):
   - encoders checked byte-for-byte against the protocol document's examples
   - message parser
   - BLE link that sends 0x50 immediately after every (re)connection
+  - ping heartbeat: re-send the current 0x50 and wait for the 0x51 reply; `PingMonitor` reports a button whose replies stop
   - thread-safe CSV event log
 
 ### Test harness (`pawprint_harness/`)
-- Ten tests in a fixed order: k first, then c, ab, f, g, i, stop, crash, and the slow j (2 h) and h (1 h) last.
+- Five tests in a fixed order: k first, then ping, stop, crash, and the slow j (2 h) last. No tick box or test plug is needed.
 - Results come only from the CSV log, and every fallback stays in force until its test passes. See PAWPRINT_TESTS.md.
 
 ### Tests
-- 42 new automated tests: protocol vectors, link behaviour, PawPrint exclusion, guard states, driver clamps and holds, controller gating, a DG-LAB worker streaming in a session without Intiface, and every analysis on synthetic logs, and error handling in the runner.
+- 39 new automated tests: protocol vectors, link behaviour, the ping heartbeat, PawPrint exclusion, guard states, driver clamps and holds, controller gating, a DG-LAB worker streaming in a session without Intiface, and every analysis on synthetic logs, and error handling in the runner.
 
 ## 0.4.0 — 2026-11-25
 

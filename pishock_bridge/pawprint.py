@@ -1,13 +1,18 @@
 """PawPrint wireless button sensor (V1.1, Bluetooth name 47L120300).
 
 Everything here uses only the published protocol
-(dungeonlab-open/dglab-bluetooth-protocol, paw-prints/README.md): the buttons
-are used as shipped and nothing is wired to them except the tick box on B6's
-USB-C port (CC1 voltage input).
+(dungeonlab-open/dglab-bluetooth-protocol, paw-prints/README.md) and the
+buttons' built-in controls: press/release events, raw sensor frames, the
+shoulder lights and the battery report. The buttons are used as shipped and
+nothing is connected to them; the external voltage input is not used.
 
 * Commands are written to 0x150A, notifications arrive on 0x150B (service 0x180C).
 * A 0x50 command is sent immediately after every connection and reconnection;
   the button may disconnect otherwise.
+* Heartbeat without extra hardware: re-sending the current 0x50 makes the
+  button answer with 0x51 (battery), so :meth:`PawPrintLink.ping` proves the
+  link to that very button is alive, and :class:`PingMonitor` reports a button
+  whose replies stop.
 * Every notification, every command and every operator marker is written to a
   CSV event log with a monotonic timestamp. The test harness reads only that log.
 
@@ -41,7 +46,9 @@ BLINK_SPEED = {"slow": 0x01, "fast": 0x02, "stop": 0x03}
 DEFAULT_INDICATOR = 0x01
 
 # ---------------------------------------------------------------- voltages
-VOLT_STEP = 0.07        # 30 steps across 0..2.1 V, ±5 % (protocol docs)
+# D0 frames always carry the (unused) external-input reading; it is decoded
+# for the log only. Nothing in this project connects anything to that input.
+VOLT_STEP = 0.07
 VOLT_MAX = 2.1
 
 
@@ -53,16 +60,6 @@ def byte_to_voltage(value: int) -> float:
     if value > 232:
         return VOLT_MAX
     return round(int(value / 8 + 0.5) * VOLT_STEP, 2)
-
-
-def voltage_to_byte(volts: float) -> int:
-    """Inverse of :func:`byte_to_voltage`, rounded to the nearest 0.07 V step."""
-    if volts < 0:
-        raise ValueError("voltage must be >= 0")
-    steps = int(volts / VOLT_STEP + 0.5)
-    if steps >= 30:
-        return 255
-    return steps * 8
 
 
 def _u8(value: int, label: str, low: int = 0, high: int = 255) -> int:
@@ -81,20 +78,6 @@ def mode_none() -> bytes:
 def mode_raw() -> bytes:
     """D0 raw sensor mode: colour, press state, acceleration, X/Y/Z, voltage every 100 ms."""
     return bytes((0xD0, 0x01)) + bytes(13)
-
-
-def mode_voltage(event_id: int, *, pullup: bool = True, low_v: float = 0.0,
-                 high_v: float = VOLT_MAX, mapping_v: float = 0.0) -> bytes:
-    """External voltage trigger (0x0F): fires while the voltage is outside low..high.
-
-    ``pullup=True`` is "high level": internal 3.3 V via 10 kΩ, 4.8 kΩ to ground,
-    about 1.07 V with nothing connected. The tick box only pulls CC1 to ground.
-    """
-    lo, hi = voltage_to_byte(low_v), voltage_to_byte(high_v)
-    if lo > hi:
-        raise ValueError("low_v must not exceed high_v")
-    return bytes((0x0F, _u8(event_id, "event id", 1, 24), 0 if pullup else 1,
-                  lo, hi, voltage_to_byte(mapping_v))) + bytes(9)
 
 
 def mode_press(event_id: int, *, on_release: bool = False, activation_debounce: int = 0,
@@ -326,6 +309,7 @@ class PawPrintLink:
         self.last_message_at: float | None = None
         self.log_raw_every = 1          # log 1 in N raw (D0) rows; other messages are always logged
         self._raw_count = 0
+        self._pong_waiters: list[asyncio.Future] = []
         self._light: bytes | None = None
 
     @property
@@ -342,6 +326,10 @@ class PawPrintLink:
         self.last_message_at = time.monotonic()
         if msg.kind == "battery":
             self.last_battery = msg.battery
+            waiters, self._pong_waiters = self._pong_waiters, []
+            for waiter in waiters:
+                if not waiter.done():
+                    waiter.set_result(self.last_message_at)
         if msg.kind == "raw":
             self._raw_count += 1
             if self._raw_count % max(1, int(self.log_raw_every)) == 0:
@@ -391,6 +379,32 @@ class PawPrintLink:
         self._light = cmd_blink(color1, color2, speed)
         await self.write(self._light, f"blink {color1}/{color2} {speed}")
 
+    async def ping(self, timeout: float = 1.0) -> float | None:
+        """Heartbeat: re-send the current 0x50 and wait for the 0x51 reply.
+
+        Returns the round trip in seconds, or None for a miss (no reply in
+        time, write failed, or not connected). The mode is unchanged.
+        """
+        if not self.is_connected:
+            return None
+        waiter = asyncio.get_running_loop().create_future()
+        self._pong_waiters.append(waiter)
+        sent = time.monotonic()
+        try:
+            await self.write(cmd_mode(self.mode, self.indicator), "ping")
+            await asyncio.wait_for(asyncio.shield(waiter), timeout)
+            return time.monotonic() - sent
+        except asyncio.TimeoutError:
+            return None
+        except Exception as exc:
+            self.log.state(self.label, "ping_failed", note=type(exc).__name__)
+            return None
+        finally:
+            if waiter in self._pong_waiters:
+                self._pong_waiters.remove(waiter)
+            if not waiter.done():
+                waiter.cancel()
+
     async def request_battery(self) -> None:
         """Re-sending the current 0x50 makes the button answer with 0x51."""
         await self.write(cmd_mode(self.mode, self.indicator), "battery request")
@@ -408,3 +422,57 @@ class PawPrintLink:
                 await client.disconnect()
         except Exception:
             pass
+
+
+class PingMonitor:
+    """Pings each link every ``interval`` seconds.
+
+    After ``misses`` consecutive missed replies, ``on_lost(label)`` is called
+    once; when replies return, ``on_back(label)`` is called. The session console
+    wires B1 and B2 to a stop. A missed ping only ever leads toward stopping.
+    """
+    def __init__(self, links: dict[str, PawPrintLink], *, interval: float = 2.0, timeout: float = 1.0,
+                 misses: int = 2, on_lost: Callable[[str], None] | None = None,
+                 on_back: Callable[[str], None] | None = None):
+        if interval <= timeout:
+            raise ValueError("interval must be longer than timeout")
+        self.links = links
+        self.interval, self.timeout, self.misses = interval, timeout, max(1, int(misses))
+        self.on_lost, self.on_back = on_lost, on_back
+        self.missed = {label: 0 for label in links}
+        self.lost: set[str] = set()
+        self.latencies: dict[str, float | None] = {label: None for label in links}
+        self._running = False
+
+    async def _one(self, label: str, link: PawPrintLink) -> None:
+        latency = await link.ping(self.timeout)
+        self.latencies[label] = latency
+        if latency is None:
+            self.missed[label] += 1
+            if self.missed[label] >= self.misses and label not in self.lost:
+                self.lost.add(label)
+                link.log.state(label, "ping_lost", note=f"{self.missed[label]} missed")
+                if self.on_lost is not None:
+                    self.on_lost(label)
+        else:
+            self.missed[label] = 0
+            if label in self.lost:
+                self.lost.discard(label)
+                link.log.state(label, "ping_back")
+                if self.on_back is not None:
+                    self.on_back(label)
+
+    async def tick(self) -> None:
+        await asyncio.gather(*(self._one(label, link) for label, link in self.links.items()))
+
+    async def run(self) -> None:
+        self._running = True
+        loop = asyncio.get_running_loop()
+        next_at = loop.time()
+        while self._running:
+            await self.tick()
+            next_at += self.interval
+            await asyncio.sleep(max(0.0, next_at - loop.time()))
+
+    def stop(self) -> None:
+        self._running = False

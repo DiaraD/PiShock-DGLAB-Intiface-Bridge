@@ -10,12 +10,6 @@ from pishock_bridge.dglab_connection import RememberedDevice, pair_initial
 
 
 # ---------------------------------------------------------------- encoders vs the protocol docs
-def test_voltage_trigger_matches_documented_example():
-    # docs: event 7, high level, range 1.3-1.8 V, mapping 0.8 V
-    cmd = pp.cmd_mode(pp.mode_voltage(7, pullup=True, low_v=1.3, high_v=1.8, mapping_v=0.8))
-    assert cmd == bytes.fromhex("50010F070098D058000000000000000000")
-
-
 def test_press_release_matches_documented_example():
     # docs "configuration 1": event 20, trigger on release, +20/40 s/-50/40 s
     cmd = pp.cmd_mode(pp.mode_press(20, on_release=True, rise_time=20, drop_on_release=50,
@@ -34,14 +28,11 @@ def test_press_debounce_packing_and_lengths():
         pp.cmd_mode(bytes(14))
 
 
-def test_voltage_mapping_follows_the_documented_formula():
-    assert pp.byte_to_voltage(0) == 0.0
-    assert pp.byte_to_voltage(152) == 1.33
-    assert pp.byte_to_voltage(232) == 2.03
+def test_voltage_byte_decoding_and_no_voltage_mode():
+    # D0 frames carry the unused external-input byte; it is decoded for the log only.
+    assert pp.byte_to_voltage(0) == 0.0 and pp.byte_to_voltage(152) == 1.33
     assert pp.byte_to_voltage(233) == 2.1
-    for b in range(0, 233, 8):
-        assert pp.voltage_to_byte(pp.byte_to_voltage(b)) == b
-    assert pp.voltage_to_byte(1.07) == 120 and pp.voltage_to_byte(2.5) == 255
+    assert not hasattr(pp, "mode_voltage")       # the external voltage input is never configured
 
 
 def test_lights_and_reserved_pairing_pattern():
@@ -213,3 +204,57 @@ async def test_discover_filters_by_name():
                     "2": (Dev("Other", "A2"), Adv("Other"))}
     found = await pp.discover(1, scanner=Scanner)
     assert [b.address for b in found] == ["A1"]
+
+
+# ---------------------------------------------------------------- heartbeat
+class PongClient(FakeClient):
+    """Answers every 0x50 with a 0x51, unless muted."""
+    muted = False
+
+    async def write_gatt_char(self, char, data, response=True):
+        await super().write_gatt_char(char, data, response)
+        if data[0] == 0x50 and self.handler is not None and not self.muted:
+            asyncio.get_running_loop().call_later(0.01, self.handler, None, bytes.fromhex("51010364"))
+
+
+@pytest.mark.asyncio
+async def test_ping_round_trip_keeps_the_mode(tmp_path):
+    log = pp.EventLog(tmp_path / "p.csv")
+    link = pp.PawPrintLink("B1", "AA", log, client_factory=PongClient)
+    await link.connect()
+    await link.set_mode(pp.mode_press(1))
+    rtt = await link.ping(0.5)
+    assert rtt is not None and rtt < 0.5
+    assert link.client.calls[-1] == ("write", pp.cmd_mode(pp.mode_press(1)))   # same mode re-sent
+    link.client.muted = True
+    assert await link.ping(0.1) is None
+    await link.close()
+    assert await link.ping(0.1) is None                                        # not connected = miss
+    log.close()
+
+
+@pytest.mark.asyncio
+async def test_ping_monitor_reports_loss_once_and_recovery(tmp_path):
+    log = pp.EventLog(tmp_path / "m.csv")
+    b1 = pp.PawPrintLink("B1", "A1", log, client_factory=PongClient)
+    b2 = pp.PawPrintLink("B2", "A2", log, client_factory=PongClient)
+    await b1.connect()
+    await b2.connect()
+    lost, back = [], []
+    monitor = pp.PingMonitor({"B1": b1, "B2": b2}, interval=0.2, timeout=0.05, misses=2,
+                             on_lost=lost.append, on_back=back.append)
+    await monitor.tick()
+    b1.client.muted = True
+    await monitor.tick()
+    assert lost == []                  # one miss is not enough
+    await monitor.tick()
+    await monitor.tick()
+    assert lost == ["B1"]              # reported once
+    b1.client.muted = False
+    await monitor.tick()
+    assert back == ["B1"] and monitor.missed == {"B1": 0, "B2": 0}
+    with pytest.raises(ValueError):
+        pp.PingMonitor({}, interval=1.0, timeout=1.0)
+    await b1.close()
+    await b2.close()
+    log.close()

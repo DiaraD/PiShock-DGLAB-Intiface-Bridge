@@ -57,22 +57,20 @@ def status_file(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------- order and fallbacks
-def test_order_k_first_slow_tests_last():
-    assert status.ORDER[0] == "k"
-    assert status.ORDER[-2:] == ("j", "h")
-    assert len(status.ORDER) == 10
-    assert set(status.NOT_TESTED) == {"d", "e"}
+def test_order_k_first_slow_test_last():
+    assert status.ORDER == ("k", "ping", "stop", "crash", "j")
+    assert set(status.NOT_TESTED) == {"voltage"}
 
 
 def test_fallbacks_stay_until_pass(status_file):
-    assert len(status.active_fallbacks()) == 10
+    assert len(status.active_fallbacks()) == 5
     status.record("k", "fail", "x")
-    status.record("c", "inconclusive", "x")
-    status.record("ab", "skipped", "x")
-    assert {t for t, _ in status.active_fallbacks()} >= {"k", "c", "ab"}
+    status.record("ping", "inconclusive", "x")
+    status.record("crash", "skipped", "x")
+    assert {t for t, _ in status.active_fallbacks()} >= {"k", "ping", "crash"}
     status.record("k", "pass", "ok")
     assert "k" not in {t for t, _ in status.active_fallbacks()}
-    assert status.next_pending() == "c"
+    assert status.next_pending() == "ping"
     status.record("stop", "fail", "x", {"short_pulse_honoured": True})
     assert status.passed_tests() == {"k", "short_pulse"}
     assert status.measured("stop", "short_pulse_honoured") is None   # only from passed tests
@@ -130,104 +128,58 @@ def test_k_pass_fail_and_incomplete(make_log):
     assert an.analyse_k(rows_of(log)).result == "inconclusive"
 
 
-# ---------------------------------------------------------------- c
-def c_log(make_log, v_open=1.05, v10=0.82, v470=0.14):
+# ---------------------------------------------------------------- ping
+def ping_log(make_log, miss_every=0, eaten_press=False, spurious=False):
     log, clock = make_log()
     t = 0.0
-    for name, v in (("open", v_open), ("10k", v10), ("470", v470)):
-        mark(log, clock, t, "segment_start", f"c:{name}")
-        for i in range(40):
-            t += 0.1
-            rx(log, clock, t, "B6", "D0010100" "00000000" + f"{pp.voltage_to_byte(v):02x}")
-        mark(log, clock, t, "segment_end", f"c:{name}")
-        t += 1
+    n = 0
+
+    def pings_until(end, period):
+        nonlocal t, n
+        while t < end:
+            for button in ("B1", "B2"):
+                clock.at(t)
+                log.command(button, pp.cmd_mode(pp.mode_press(1)), "ping")
+                n += 1
+                if not (miss_every and n % miss_every == 0):
+                    rx(log, clock, t + 0.04, button, "51010364")
+            t += period
+
+    mark(log, clock, t, "segment_start", "ping:idle")
+    pings_until(180, 1.0)
+    mark(log, clock, t, "segment_end", "ping:idle")
+    if spurious:
+        rx(log, clock, t + 0.2, "B2", "5A010100")
+    for button, count in (("B2", 30), ("B1", 20)):
+        seg = f"ping:press:{button}"
+        mark(log, clock, t, "segment_start", seg)
+        start = t
+        for i in range(count):
+            press = start + 0.6 * i + 0.1
+            if not (eaten_press and button == "B1" and i == 5):
+                rx(log, clock, press, button, "5A010100")
+                rx(log, clock, press + 0.3, button, "5B0101")
+        pings_until(start + 0.6 * count + 1, 0.5)
+        mark(log, clock, t, "segment_end", seg)
+        mark(log, clock, t, "tally", f"{seg}={count}")
     return rows_of(log)
 
 
-def test_c_solves_the_divider(make_log):
-    result = an.analyse_c(c_log(make_log))
+def test_ping_analysis(make_log):
+    result = an.analyse_ping(ping_log(make_log))
     assert result.result == "pass", result.summary
-    assert 2500 <= result.measured["r_th_ohm"] <= 4000
-    assert result.measured["window_low_byte"] < pp.voltage_to_byte(1.05) < result.measured["window_high_byte"]
-    assert an.analyse_c(c_log(make_log, v_open=0.0, v10=0.0, v470=0.0)).result == "inconclusive"
-    assert an.analyse_c(c_log(make_log, v470=0.49)).result == "fail"
-
-
-# ---------------------------------------------------------------- a/b
-def test_ab_finds_the_shortest_reliable_pulse(make_log):
+    assert result.measured["rtt_ms_max"] == 40
+    missed = an.analyse_ping(ping_log(make_log, miss_every=97))
+    assert missed.result == "fail" and "unanswered" in missed.summary
+    eaten = an.analyse_ping(ping_log(make_log, eaten_press=True))
+    assert eaten.result == "fail" and "19 of 20" in eaten.summary
+    assert an.analyse_ping(ping_log(make_log, spurious=True)).result == "fail"
     log, clock = make_log()
-    t = 0.0
-    detected = {500: 50, 300: 50, 200: 50, 150: 50, 100: 41, 50: 22}
-    for width in an.AB_WIDTHS_MS:
-        mark(log, clock, t, "segment_start", f"ab:{width}")
-        for i in range(detected[width]):
-            t += 1.0
-            rx(log, clock, t, "B6", "5A010200")
-            rx(log, clock, t + width / 1000 + 0.02, "B6", "5B0102")
-        t += 2
-        mark(log, clock, t, "segment_end", f"ab:{width}")
-        mark(log, clock, t, "tally", f"ab:{width}=50")
-    result = an.analyse_ab(rows_of(log))
-    assert result.result == "pass"
-    assert result.measured["min_reliable_ms"] == 150 and result.measured["t_tick_ms"] == 450
-    assert result.measured["cancel_delay_ms_estimate"] == 20
+    assert an.analyse_ping(rows_of(log)).result == "inconclusive"
 
 
-# ---------------------------------------------------------------- f
-def f_log(make_log, jitter=0.05, gap_at=None):
-    log, clock = make_log()
-    mark(log, clock, 0, "segment_start", "f:run")
-    t = 0.5
-    for i in range(600):
-        if gap_at == i:
-            t += 1.0
-        rx(log, clock, t, "B6", "5A010200")
-        rx(log, clock, t + 0.3, "B6", "5B0102")
-        t += 1.0 + (jitter if i % 2 else -jitter)
-    mark(log, clock, 600.5, "segment_end", "f:run")
-    return rows_of(log)
-
-
-def test_f_evenness(make_log):
-    assert an.analyse_f(f_log(make_log)).result == "pass"
-    assert an.analyse_f(f_log(make_log, jitter=0.3)).result == "fail"
-    assert an.analyse_f(f_log(make_log, gap_at=100)).result == "fail"
-
-
-# ---------------------------------------------------------------- g
-def test_g_one_trigger_per_excursion(make_log):
-    def build(repeat_on=None):
-        log, clock = make_log()
-        t = 0.0
-        for i in range(1, an.G_HOLDS + 1):
-            seg = f"g:hold{i}"
-            mark(log, clock, t, "segment_start", seg)
-            rx(log, clock, t + 0.4, "B6", "5A010200")
-            if repeat_on == i:
-                rx(log, clock, t + 2.0, "B6", "5A010200")
-            mark(log, clock, t + 5, "release", seg)
-            rx(log, clock, t + 5.2, "B6", "5B0102")
-            mark(log, clock, t + 7.5, "segment_end", seg)
-            t += 8
-        return rows_of(log)
-    assert an.analyse_g(build()).result == "pass"
-    assert an.analyse_g(build(repeat_on=4)).result == "fail"
-
-
-# ---------------------------------------------------------------- i, stop, crash
-def test_i_stop_crash_from_observations(make_log):
-    log, clock = make_log()
-    t = 0.0
-    for color in an.I_COLORS:
-        mark(log, clock, t, "segment_start", f"i:{color}")
-        for k in range(10):
-            rx(log, clock, t + k + 0.5, "B6", "5A010200")
-        mark(log, clock, t + 10, "segment_end", f"i:{color}")
-        mark(log, clock, t + 11, "observation", f"i:{color}={'no' if color == 'red' else 'yes'}")
-        t += 12
-    result = an.analyse_i(rows_of(log))
-    assert result.result == "fail" and "red" in result.summary
-
+# ---------------------------------------------------------------- stop, crash
+def test_stop_crash_from_observations(make_log):
     log, clock = make_log("stop.csv")
     for i in range(1, 4):
         mark(log, clock, i, "observation", f"stop:trial{i}=yes")
@@ -244,7 +196,7 @@ def test_i_stop_crash_from_observations(make_log):
     assert result.result == "fail" and result.measured["excluded"] == ["coyote"]
 
 
-# ---------------------------------------------------------------- j, h
+# ---------------------------------------------------------------- j
 def test_j_identifies_percent_scale(make_log):
     log, clock = make_log()
     mark(log, clock, 0, "segment_start", "j:run")
@@ -254,24 +206,6 @@ def test_j_identifies_percent_scale(make_log):
     mark(log, clock, 7200, "segment_end", "j:run")
     result = an.analyse_j(rows_of(log))
     assert result.result == "pass" and result.measured["threshold_50pct"] == 50
-
-
-def test_h_detects_battery_rise_while_plugged(make_log):
-    def build(plugged_values, light="yes"):
-        log, clock = make_log()
-        mark(log, clock, 0, "segment_start", "h:plugged")
-        for k, v in enumerate(plugged_values):
-            rx(log, clock, 1 + k, "B6", f"510103{v:02x}")
-        rx(log, clock, 5, "B6", "5A010200")
-        mark(log, clock, 1800, "segment_end", "h:plugged")
-        mark(log, clock, 1801, "segment_start", "h:unplugged")
-        rx(log, clock, 1802, "B6", "51010350")
-        mark(log, clock, 3600, "segment_end", "h:unplugged")
-        mark(log, clock, 3601, "observation", f"h:light_unchanged={light}")
-        return rows_of(log)
-    assert an.analyse_h(build([90, 89])).result == "pass"
-    assert an.analyse_h(build([80, 85])).result == "fail"
-    assert an.analyse_h(build([90, 89], light="no")).result == "fail"
 
 
 # ---------------------------------------------------------------- runner
@@ -306,9 +240,9 @@ async def test_an_error_is_recorded_as_inconclusive(status_file, monkeypatch):
     async def proc(h, **_):
         raise ConnectionError("button not found")
 
-    monkeypatch.setitem(runner.PROCEDURES, "c", proc)
-    result = await runner.run_test("c", out=lambda *_: None)
+    monkeypatch.setitem(runner.PROCEDURES, "ping", proc)
+    result = await runner.run_test("ping", out=lambda *_: None)
     assert result.result == "inconclusive"
-    entry = status.load_status()["tests"]["c"]
+    entry = status.load_status()["tests"]["ping"]
     assert entry["result"] == "inconclusive" and "button not found" in entry["summary"]
-    assert "c" in {t for t, _ in status.active_fallbacks()}
+    assert "ping" in {t for t, _ in status.active_fallbacks()}
