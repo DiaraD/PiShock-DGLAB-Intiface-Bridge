@@ -31,7 +31,7 @@
 - Results come only from the CSV log, and every fallback stays in force until its test passes. See PAWPRINT_TESTS.md.
 
 ### Tests
-- 41 new automated tests: protocol vectors, link behaviour, PawPrint exclusion, guard states, driver clamps and holds, controller gating, a DG-LAB worker streaming in a session without Intiface, and every analysis on synthetic logs.
+- 42 new automated tests: protocol vectors, link behaviour, PawPrint exclusion, guard states, driver clamps and holds, controller gating, a DG-LAB worker streaming in a session without Intiface, and every analysis on synthetic logs, and error handling in the runner.
 
 ## 0.4.0 — 2026-11-25
 

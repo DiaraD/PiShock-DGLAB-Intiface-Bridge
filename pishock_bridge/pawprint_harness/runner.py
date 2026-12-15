@@ -496,6 +496,12 @@ async def run_test(test_id: str, minutes: float | None = None, out=print) -> ana
         status.record(test_id, "skipped", "Skipped by the operator.", {}, str(log.path))
         out(f"[{test_id}] skipped. Fallback stays in force: {spec.fallback}")
         return None
+    except Exception as exc:           # a failed connection or command: record it, keep the fallback
+        reason = f"{type(exc).__name__}: {str(exc)[:160]}"
+        log.marker("error", reason)
+        status.record(test_id, "inconclusive", f"The run stopped with an error ({reason}).", {}, str(log.path))
+        out(f"[{test_id}] stopped with an error ({reason}). Fallback stays in force: {spec.fallback}")
+        return analysis.Analysis("inconclusive", reason)
     finally:
         await h.close()
         log.close()

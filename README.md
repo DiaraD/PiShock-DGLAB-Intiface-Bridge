@@ -137,7 +137,7 @@ Everything is logged to CSV. The test harness for the ten open hardware question
 
 ## Verification status
 
-- **Automated tests: 186 passed** on Linux (the GUI tests need Tk and were skipped there).
+- **Automated tests: 187 passed** on Linux (the GUI tests need Tk and were skipped there).
 - Previously: **152 passed.** They cover all 24 official Coyote waveforms reproduced byte-for-byte, Custom per-step frequencies, the zero rules, "Shows as" re-registration, and 7 GUI tests driving the real window.
 - Developed on Linux with headless stand-ins for Tk and `websockets`. Your Windows build has since passed the 0.3.0 suite with real Tk; `build_windows.bat` re-runs everything with the real libraries.
 - Not verified on real PiShock or DG-LAB hardware or a real Intiface installation.

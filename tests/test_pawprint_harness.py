@@ -299,3 +299,16 @@ async def test_skip_keeps_the_fallback(status_file, monkeypatch):
     assert await runner.run_test("k", out=out.append) is None
     assert status.load_status()["tests"]["k"]["result"] == "skipped"
     assert ("k", status.SPECS["k"].fallback) in status.active_fallbacks()
+
+
+@pytest.mark.asyncio
+async def test_an_error_is_recorded_as_inconclusive(status_file, monkeypatch):
+    async def proc(h, **_):
+        raise ConnectionError("button not found")
+
+    monkeypatch.setitem(runner.PROCEDURES, "c", proc)
+    result = await runner.run_test("c", out=lambda *_: None)
+    assert result.result == "inconclusive"
+    entry = status.load_status()["tests"]["c"]
+    assert entry["result"] == "inconclusive" and "button not found" in entry["summary"]
+    assert "c" in {t for t, _ in status.active_fallbacks()}
