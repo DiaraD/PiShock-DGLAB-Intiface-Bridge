@@ -430,7 +430,23 @@ def new_log(test_id: str) -> pp.EventLog:
     return pp.EventLog(status.logs_directory() / f"{test_id}-{stamp}.csv")
 
 
+def resolve_log_path(given: Path | str) -> Path:
+    """Accept %APPDATA% / $env:APPDATA style paths, ~, or a bare file name from the logs folder."""
+    text = os.path.expandvars(str(given))
+    if text.startswith("$env:"):                    # PowerShell syntax typed inside quotes elsewhere
+        name, _, rest = text[5:].partition("\\")
+        text = os.environ.get(name, "$env:" + name) + ("\\" + rest if rest else "")
+    path = Path(text).expanduser()
+    if not path.exists():
+        candidate = status.logs_directory() / path.name
+        if candidate.exists():
+            return candidate
+        raise SystemExit(f"Log not found: {given}\nLogs are in {status.logs_directory()}")
+    return path
+
+
 def analyse_and_record(test_id: str, log_path: Path, out=print) -> analysis.Analysis:
+    log_path = resolve_log_path(log_path)
     rows = pp.read_log(log_path)
     result = analysis.analyse(test_id, rows)
     status.record(test_id, result.result, result.summary, result.measured, str(log_path))

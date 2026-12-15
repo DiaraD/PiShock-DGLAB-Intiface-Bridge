@@ -23,7 +23,7 @@ python -m pishock_bridge.pawprint_harness assign      # scan, then assign B1..B6
 python -m pishock_bridge.pawprint_harness run next    # the next test not yet passed
 python -m pishock_bridge.pawprint_harness run all     # everything still open, in order
 python -m pishock_bridge.pawprint_harness status      # results and the fallbacks still in force
-python -m pishock_bridge.pawprint_harness analyse k <log.csv>   # re-analyse a log
+python -m pishock_bridge.pawprint_harness analyse k k-20261215-221712.csv   # re-analyse a log (a file name from the logs folder is enough)
 ```
 
 - **Skipping:** type `skip` at any prompt; the test's fallback stays.

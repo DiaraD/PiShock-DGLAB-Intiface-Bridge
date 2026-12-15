@@ -297,3 +297,15 @@ def test_crash_segment_without_answers_is_not_a_pass(make_log):
     mark(log, clock, 1, "observation", "crash:coyote3:connect_failed=BleakDeviceNotFoundError")
     result = an.analyse_crash(rows_of(log))
     assert result.result == "inconclusive" and "could not connect" in result.summary
+
+
+def test_log_path_accepts_a_bare_name_or_environment_variables(status_file, tmp_path, monkeypatch):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "ping-1.csv").write_text("x")
+    assert runner.resolve_log_path("ping-1.csv") == logs / "ping-1.csv"
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    assert runner.resolve_log_path("%APPDATA%/logs/ping-1.csv").exists()
+    assert runner.resolve_log_path("$APPDATA/logs/ping-1.csv").exists()
+    with pytest.raises(SystemExit):
+        runner.resolve_log_path("missing.csv")
