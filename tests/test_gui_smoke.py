@@ -314,3 +314,95 @@ def test_control_and_scenes_pages_and_pawprint_tile(window, tmp_path):
     app._drain()
     tile = dash.sensor_tiles[PAW.address]
     assert tile['button'].cget('text') == '● Pressed' and tile['battery'].cget('text') == 'Battery 64%'
+
+
+def test_scene_editor_http_card_civet_and_coyote2_tiles(tmp_path, monkeypatch):
+    """Separate window with a Civet and a Coyote 2.0 remembered."""
+    import functools
+    import socket
+    import pishock_bridge.ui.app as app_module
+    from pishock_bridge.dglab_connection import DGMultiConnectionManager
+    from pishock_bridge.models import save_settings
+    monkeypatch.setenv('APPDATA', str(tmp_path))
+    monkeypatch.setattr(app_module, 'DGMultiConnectionManager',
+                        functools.partial(DGMultiConnectionManager, manager_factory=FakeBluetooth))
+    civet = RememberedDevice('AA:BB:CC:DD:EE:06', 'DG-LAB Civet edging sensor', 'Civet')
+    coy2 = RememberedDevice('AA:BB:CC:DD:EE:07', 'DG-LAB Coyote e-stim 2.0', 'Old Coyote')
+    s = Settings(dglab_auto_connect=False, dglab_remembered_devices=[OPO.serialize(), civet.serialize(),
+                                                                       coy2.serialize()])
+    save_settings(s)
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip('no display available for Tk')
+    from pishock_bridge.gui import MainWindow
+    app = MainWindow(root)
+    pump(root, 100)
+    try:
+        dash = app.pages['dashboard']
+        # Coyote 2.0 is a real output now: two channel tiles, and a swap switch that is saved
+        assert (coy2.address, 'A') in dash.channel_tiles and (coy2.address, 'B') in dash.channel_tiles
+        app.set_dg_swap(coy2.address, True)
+        assert load_settings().dglab_swap == {coy2.address: True}
+        assert app.hub.dglab_options()[coy2.address].swap_channels is True
+        assert any(o['id'] == f'dglab:{coy2.address}:A' for o in app.hub.describe_outputs())
+        # Civet tile follows live pressure
+        assert dash.sensor_tiles[civet.address]['kind'] == 'civet'
+        app.ble_connection_events.put(('device-status', (civet.address, 'Connected')))
+        pump(root, 200)
+        app._drain()                      # the next batch has only pressure readings
+        for kpa in (2.0, 6.5, 12.25):
+            app.ble_connection_events.put(('civet', (civet.address, 'pressure', {'kpa': kpa, 'squeezing': kpa > 10})))
+        pump(root, 200)
+        app._drain()
+        tile = dash.sensor_tiles[civet.address]
+        assert tile['value'].cget('text') == '12.2 kPa' or tile['value'].cget('text') == '12.3 kPa'
+        assert tile['state'].cget('text') == 'Squeeze'
+        app.set_sensor_option('civet', civet.address, 'squeeze_kpa', 15.0)
+        assert load_settings().civet == {civet.address: {'squeeze_kpa': 15.0}}
+
+        # HTTP card: turning it on creates a token and listens
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        assert app.apply_control_settings(http_enabled=True, http_port=port)
+        assert app.settings.api_token
+        control = app.pages['control']
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and control.http_chip.cget('text') != 'Listening':
+            pump(root, 50)
+            app._drain()
+            control.refresh_server()
+        assert control.http_chip.cget('text') == 'Listening'
+
+        # Scene editor: new → invalid → valid → save → listed → duplicate → delete
+        app.show_page('scenes')
+        scenes = app.pages['scenes']
+        scenes.new()
+        assert scenes.file_name.get() == 'new-scene-1'
+        scenes.text.delete('1.0', 'end')
+        scenes.text.insert('1.0', '{"steps": [{"do": "nope"}]}')
+        assert scenes.validate() is None and 'unknown' in scenes.check.cget('text')
+        scenes.text.delete('1.0', 'end')
+        scenes.text.insert('1.0', '{"name": "Mine", "steps": [{"do": "set", "output": '
+                                  f'"dglab:{OPO.address}:A", "level": 20}}]}}')
+        assert scenes.validate() is not None and 'Allow external control' in scenes.check.cget('text')
+        app.set_external(f'dglab:{OPO.address}:A', True)
+        scenes.validate()
+        assert 'ready to play' in scenes.check.cget('text')
+        scenes.file_name.set('my scene')
+        assert scenes.save()
+        folder = tmp_path / 'PiShockIntifaceBridge' / 'scenes'
+        assert (folder / 'my scene.json').exists()
+        scenes.file_name.set('../evil')
+        assert not scenes.save() and 'not saved' in app.last_error
+        scenes.duplicate('my scene')
+        assert scenes.file_name.get() == 'my scene copy'
+        monkeypatch.setattr('pishock_bridge.ui.pages.scenes.messagebox.askyesno', lambda *a, **k: True)
+        scenes.delete('my scene')
+        assert not (folder / 'my scene.json').exists()
+    finally:
+        try:
+            app.close()
+        except tk.TclError:
+            pass

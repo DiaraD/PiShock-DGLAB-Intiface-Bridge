@@ -18,13 +18,14 @@ from typing import Callable
 
 import websockets
 from .intiface import decode_lovense_command
-from .dglab_output import OPOSSUM, COYOTE3
+from .dglab_output import OPOSSUM, COYOTE3, COYOTE2
 from .models import LOVENSE_MODELS
 
 # Distinct labels in Intiface's standard device view (only compatibility names).
 VIRTUAL_MODELS = {
     OPOSSUM: {'A': ('L', 'Ambi'), 'B': ('L', 'Ambi')},
     COYOTE3: {'A': ('W', 'Domi'), 'B': ('W', 'Domi')},
+    COYOTE2: {'A': ('W', 'Domi'), 'B': ('W', 'Domi')},
 }
 
 

@@ -1,6 +1,8 @@
 # Scenes
 
-A scene is a JSON file of steps the bridge plays by itself: levels, ramps, pulses, waveform changes, waits, Pawprint button and motion waits, signals from other programs, loops and random branches.
+A scene is a JSON file of steps the bridge plays by itself: levels, ramps, pulses, waveform changes, waits, Pawprint presses and gestures, Civet pressure, signals from other programs, loops and random branches.
+
+The **Scenes** page has an editor: *New*, or *Edit* / *Duplicate* / *Delete* on a file. It checks the scene as you type (including whether its outputs allow external control) and has *Insert step* and *Insert ID* lists. *Save & play* saves and starts it.
 
 - Put scene files in the **scenes** folder (`%APPDATA%\PiShockIntifaceBridge\scenes`; *Scenes → Open folder*). *Add examples* writes two starter files.
 - Play them from the **Scenes** page, over the API (`scene.play` with a `name` or a whole `scene` object), over OSC (`/bridge/scene/play <name>`), or headless (`--play <name>`).
@@ -35,7 +37,9 @@ A scene is a JSON file of steps the bridge plays by itself: levels, ramps, pulse
 | `pattern` | `output`, `pattern`, `amplitude`? | DG-LAB waveform for the rest of the scene; `null` = the saved one |
 | `release` | `output` or `"all"` | Drop the scene's level |
 | `wait` | `seconds`, or `min` and `max` | Random wait between `min` and `max` |
-| `wait_for` | `event`, `timeout`?, `else`?, `sensor`?, `name`? | `event`: `press`, `release`, `motion`, `still` (Pawprint; `sensor` = an ID or `"any"`), or `signal` with a `name`. Only events from the moment the step starts count. On timeout it jumps to the `else` label, or simply continues |
+| `wait_for` | `event`, `timeout`?, `else`?, `sensor`?, `name`?, `above`?/`below`? | Pawprint: `press`, `release`, `single`, `double`, `long`, `motion`, `still`. Civet: `squeeze`, `relax`, or `pressure` with `above` and/or `below` (kPa). Or `signal` with a `name`. `sensor` = an ID or `"any"`. Only events from the moment the step starts count. On timeout it jumps to the `else` label, or simply continues |
+| `follow` | `sensor`, `output`, `seconds`, `in_min`, `in_max`, `out_min`, `out_max`, `missing`? | For `seconds`, maps the sensor's live value onto the output (10 updates/s): `in_min`..`in_max` → `out_min`..`out_max` %, clamped. Civet gives kPa; Pawprint gives acceleration 0–255 (or `"value": "voltage"`). Swap `out_min`/`out_max` to invert, e.g. less stimulation the harder the squeeze. Without fresh readings the level holds (`"missing": "zero"` drops it to 0) |
+| `zero` | `sensor` | Civet: take the current pressure as zero |
 | `goto` | `to`, `times`? | Jump to a label. With `times`, jumps that many times and then falls through (the counter resets afterwards, so nested loops work) |
 | `random` | `options` | Jump to one of the labels: `["a", "b"]` or `[{"label": "a", "weight": 3}, …]` |
 | `light` | `color`, `blink`?, `speed`?, `sensor`? | Pawprint shoulder light (all connected sensors unless `sensor` is given) |
@@ -64,6 +68,31 @@ A scene is a JSON file of steps the bridge plays by itself: levels, ramps, pulse
     {"do": "goto", "to": "round"}
   ]
 }
+```
+
+## Example: edging with the Civet
+
+```json
+{
+  "name": "Edge",
+  "steps": [
+    {"do": "zero", "sensor": "civet:11:22:33:44:55:77"},
+    {"label": "build"},
+    {"do": "ramp", "output": "dglab:AA:BB:CC:DD:EE:FF:A", "to": 60, "seconds": 30},
+    {"do": "wait_for", "event": "squeeze", "timeout": 120},
+    {"do": "release", "output": "dglab:AA:BB:CC:DD:EE:FF:A"},
+    {"do": "wait_for", "event": "relax"},
+    {"do": "wait", "seconds": 15},
+    {"do": "goto", "to": "build", "times": 4}
+  ]
+}
+```
+
+Or let the pressure steer the level directly for two minutes, high when relaxed and dropping to 0 at 30 kPa:
+
+```json
+{"do": "follow", "sensor": "civet:11:22:33:44:55:77", "output": "dglab:AA:BB:CC:DD:EE:FF:A",
+ "seconds": 120, "in_min": 5, "in_max": 30, "out_min": 60, "out_max": 0}
 ```
 
 ## Driving a scene from another program

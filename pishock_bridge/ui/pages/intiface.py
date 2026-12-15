@@ -4,7 +4,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk
 
-from ...dglab_output import OPOSSUM, COYOTE3
+from ...dglab_output import OUTPUT_KINDS
 from ...dglab_virtual import VIRTUAL_MODELS, dg_virtual_address
 from ...intiface import MODE_MODELS, model_key, virtual_address
 from ...models import MODES, LOVENSE_MODELS
@@ -87,7 +87,7 @@ class IntifacePage(Page):
                        model_key(device, mode), MODE_MODELS[mode][0], virtual_address(device, mode),
                        app.settings.is_enabled(device.uid, mode))
         for address, device in app.ble_manager.devices.items():
-            if device.kind not in (OPOSSUM, COYOTE3):
+            if device.kind not in OUTPUT_KINDS:
                 continue
             for channel in ('A', 'B'):
                 yield ((address, channel), device.label, f'DG-LAB channel {channel}', f'dg:{address}:{channel}',

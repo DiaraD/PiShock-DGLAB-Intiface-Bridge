@@ -4,6 +4,10 @@ Wire formats are from dungeonlab-open/dglab-bluetooth-protocol (2026):
 - Opossum B3 sets channel intensity; B0 streams 4x25ms samples per channel.
 - Coyote V3 B0 combines absolute channel intensities and 4x25ms waveform
   samples for BOTH channels. A non-output stream is valid (all zeros).
+- Coyote V2 (service 955A180B): PWM_AB2 holds both strengths (0..2047, the
+  app's number x7); PWM_A34/PWM_B34 take one [X, Y, Z] pulse set per 100 ms.
+  3-byte values are little-endian. The official Chinese table maps the high
+  strength field and PWM_A34 to channel B; a per-device swap is available.
 
 This module does not infer reactions from input history or dispatch special
 failure commands. The host's latest explicit level is translated into packets.
@@ -11,6 +15,7 @@ failure commands. The host's latest explicit level is translated into packets.
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import dataclass, field
 from typing import Callable
 from .dglab_patterns import ChannelProfile, samples_for_frame, frequencies_for_frame
@@ -23,6 +28,18 @@ WRITE_TIMEOUT = 3.0    # a GATT write that hangs this long is reported as an err
 OPOSSUM = 'Opossum vibration controller (V1)'
 COYOTE3 = 'DG-LAB Coyote e-stim 3.0'
 COYOTE2 = 'DG-LAB Coyote e-stim 2.0'
+COYOTES = (COYOTE3, COYOTE2)
+OUTPUT_KINDS = (OPOSSUM, COYOTE3, COYOTE2)
+
+V2_UUID = '955a{:04x}-0fe2-f5aa-a094-84b8d4f3e8ad'
+V2_SERVICE = V2_UUID.format(0x180B)
+V2_STRENGTH = V2_UUID.format(0x1504)   # PWM_AB2
+V2_WAVE_A34 = V2_UUID.format(0x1505)   # PWM_A34 (official table: channel B)
+V2_WAVE_B34 = V2_UUID.format(0x1506)   # PWM_B34 (official table: channel A)
+V2_BATTERY = V2_UUID.format(0x1500)
+V2_MAX = 2047
+V2_UNIT = 7          # device value per app intensity step
+V2_Z_FULL = 20       # pulse width 20 x 5 us = 100 us at waveform 100 %
 
 
 def _range(n: int, minimum: int, maximum: int, label: str) -> int:
@@ -95,6 +112,67 @@ def coyote3_b0_channel_profiles(a: int, b: int, *, profile_a: ChannelProfile,
             bytes(freq_b) + bytes(amplitude_b))
 
 
+def decode_v3_frequency(code: int) -> int:
+    """V3 wire frequency code (10..240) back to the period value 10..1000."""
+    code = max(10, min(240, int(code)))
+    if code <= 100:
+        return code
+    if code <= 200:
+        return (code - 100) * 5 + 100
+    return (code - 200) * 10 + 600
+
+
+def coyote2_strength(a: int, b: int, swap: bool = False) -> bytes:
+    """PWM_AB2: channel A and B strengths 0..2047 → 3 bytes, little-endian.
+
+    Official table: bits 21-11 = channel B, bits 10-0 = channel A.
+    """
+    _range(a, 0, V2_MAX, 'A strength')
+    _range(b, 0, V2_MAX, 'B strength')
+    high, low = (a, b) if swap else (b, a)
+    return ((high << 11) | low).to_bytes(3, 'little')
+
+
+def coyote2_wave(x: int, y: int, z: int) -> bytes:
+    """PWM_x34: X pulses (0..31), Y idle ms (0..1023), Z width x5 us (0..31)."""
+    _range(x, 0, 31, 'X')
+    _range(y, 0, 1023, 'Y')
+    _range(z, 0, 31, 'Z')
+    return ((z << 15) | (y << 5) | x).to_bytes(3, 'little')
+
+
+def coyote2_xy(frequency: int) -> tuple[int, int]:
+    """Official recommendation: X = sqrt(F/1000)*15, Y = F - X (F = 10..1000)."""
+    frequency = max(10, min(1000, int(frequency)))
+    x = max(1, min(31, round(math.sqrt(frequency / 1000) * 15)))
+    return x, max(0, min(1023, frequency - x))
+
+
+def coyote2_wave_char(channel: str, swap: bool = False) -> str:
+    """Physical channel → characteristic (official table: B34 drives A)."""
+    if channel not in ('A', 'B'):
+        raise ValueError('Channel must be A or B')
+    return (V2_WAVE_B34 if channel == 'A' else V2_WAVE_A34) if not swap else \
+           (V2_WAVE_A34 if channel == 'A' else V2_WAVE_B34)
+
+
+def coyote2_frame(level: int, profile: ChannelProfile, frame_index: int) -> tuple[bytes | None, tuple]:
+    """One 100 ms V2 pulse set for a channel: (packet or None when silent, 4 display samples)."""
+    if not level:
+        return None, (0, 0, 0, 0)
+    amplitudes = samples_for_frame(profile, frame_index)
+    codes = frequencies_for_frame(profile, frame_index)
+    z = round(sum(amplitudes) / 4 * V2_Z_FULL / 100)
+    period = round(sum(decode_v3_frequency(c) for c in codes) / 4)
+    x, y = coyote2_xy(period)
+    return coyote2_wave(x, y, max(0, min(31, z))), tuple(amplitudes)
+
+
+def coyote2_units(level: int, strength: int) -> int:
+    """Input level 0..20 and 'Strength at 100 %' (app units) → device value."""
+    return min(V2_MAX, round(level * strength / 20) * V2_UNIT)
+
+
 @dataclass(frozen=True)
 class OutputOptions:
     coyote_max_strength: int = 20   # device-native units 0..200, not percent
@@ -102,6 +180,7 @@ class OutputOptions:
     coyote_waveform: int = 30     # waveform intensity 0..100
     profiles: dict[str, ChannelProfile] = field(default_factory=dict)
     models: dict[str, str] = field(default_factory=dict)  # 'A'/'B' -> Lovense letter ("Shows as")
+    swap_channels: bool = False   # Coyote 2.0 only: if A and B turn out reversed on the hardware
 
     def validate(self):
         _range(self.coyote_max_strength, 0, 200, 'Coyote max strength')
@@ -123,7 +202,7 @@ class DGOutputDriver:
     """
     def __init__(self, client, kind: str, emit: Callable[[str], None],
                  options: OutputOptions | None = None, on_frame: Callable | None = None):
-        if kind not in {OPOSSUM, COYOTE3}:
+        if kind not in OUTPUT_KINDS:
             raise NotImplementedError(f'Output protocol not implemented: {kind}')
         self.client = client
         self.kind = kind
@@ -174,10 +253,16 @@ class DGOutputDriver:
             return samples_for_frame(profile, self.packet_count)
         return (100, 100, 100, 100)
 
-    async def _write(self, packet: bytes):
+    async def _write(self, packet: bytes, char: str = CHAR_WRITE, response: bool | None = None):
         await asyncio.wait_for(
-            self.client.write_gatt_char(CHAR_WRITE, packet, response=self._response),
+            self.client.write_gatt_char(char, packet, response=self._response if response is None else response),
             timeout=WRITE_TIMEOUT)
+
+    def _profiles(self) -> tuple[ChannelProfile, ChannelProfile]:
+        default = ChannelProfile(amplitude=self.options.coyote_waveform,
+                                 frequency=self.options.coyote_frequency,
+                                 strength=self.options.coyote_max_strength)
+        return self.options.profiles.get('A', default), self.options.profiles.get('B', default)
 
     async def _subscribe(self):
         """Best-effort notification subscription (only used for diagnostics)."""
@@ -197,7 +282,8 @@ class DGOutputDriver:
         if not hasattr(self.client, 'write_gatt_char'):
             raise ConnectionError('Bluetooth connection is read-only (Windows cache session); reconnect using Bleak for output')
         self._subscribed = False
-        await self._subscribe()
+        if self.kind != COYOTE2:   # V2 has no 0x150B notify characteristic
+            await self._subscribe()
         self.emit(f'{self.kind}: BLE output stream ready (100ms frames, two channels)')
         try:
             while self.client.is_connected:
@@ -208,6 +294,20 @@ class DGOutputDriver:
                     if self._last_levels != (a, b):
                         await self._write(opossum_b3(round(a * 10), round(b * 10)))
                     await self._write(opossum_b0(sample_a, sample_b))
+                elif self.kind == COYOTE2:
+                    pa, pb = self._profiles()
+                    swap = self.options.swap_channels
+                    if self._last_levels != (a, b):
+                        await self._write(coyote2_strength(coyote2_units(a, pa.strength),
+                                                           coyote2_units(b, pb.strength), swap),
+                                          V2_STRENGTH, True)
+                    packet_a, sample_a = coyote2_frame(a, pa, self.packet_count)
+                    packet_b, sample_b = coyote2_frame(b, pb, self.packet_count)
+                    # Each pulse set plays 100 ms; a silent channel simply gets none.
+                    if packet_a is not None:
+                        await self._write(packet_a, coyote2_wave_char('A', swap), True)
+                    if packet_b is not None:
+                        await self._write(packet_b, coyote2_wave_char('B', swap), True)
                 else:
                     if self.options.profiles:
                         default = ChannelProfile(amplitude=self.options.coyote_waveform,

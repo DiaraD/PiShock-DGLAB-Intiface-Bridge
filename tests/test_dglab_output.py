@@ -94,9 +94,41 @@ async def test_coyote_driver_writes_change_then_waveform():
     assert ble.writes[1][1][16:20] == bytes(4)
 
 
-def test_no_coyote_v2_unverified_output():
-    with pytest.raises(NotImplementedError):
-        DGOutputDriver(MockBLE(), COYOTE2, lambda _: None)
+def test_coyote_v2_encoders_follow_the_published_layout():
+    from pishock_bridge.dglab_output import (coyote2_strength, coyote2_wave, coyote2_xy, coyote2_wave_char,
+                                             decode_v3_frequency, V2_WAVE_A34, V2_WAVE_B34)
+    # [1, 9, 20]: steady 100 Hz at 100 us (protocol example); little-endian 3 bytes
+    assert coyote2_wave(1, 9, 20) == ((20 << 15) | (9 << 5) | 1).to_bytes(3, 'little') == bytes((0x21, 0x01, 0x0A))
+    # Strength: official table puts channel B in bits 21-11 and A in bits 10-0
+    assert coyote2_strength(7, 2047) == ((2047 << 11) | 7).to_bytes(3, 'little')
+    assert coyote2_strength(7, 2047, swap=True) == ((7 << 11) | 2047).to_bytes(3, 'little')
+    with pytest.raises(ValueError):
+        coyote2_strength(2048, 0)
+    # Official table: PWM_B34 (0x1506) drives A; swapping flips it
+    assert coyote2_wave_char('A') == V2_WAVE_B34 and coyote2_wave_char('A', swap=True) == V2_WAVE_A34
+    # Recommended split X = sqrt(F/1000)*15, Y = F - X
+    assert coyote2_xy(100) == (5, 95) and coyote2_xy(10) == (2, 8) and coyote2_xy(1000) == (15, 985)
+    assert [decode_v3_frequency(c) for c in (10, 100, 150, 200, 240)] == [10, 100, 350, 600, 1000]
+
+
+@pytest.mark.asyncio
+async def test_coyote_v2_driver_writes_strength_once_and_waveform_every_frame():
+    from pishock_bridge.dglab_output import V2_STRENGTH, V2_WAVE_A34, V2_WAVE_B34, coyote2_strength
+    from pishock_bridge.dglab_patterns import ChannelProfile
+    ble = MockBLE(limit=6)
+    profile = ChannelProfile(pattern='Steady', amplitude=100, frequency=10, strength=50)
+    driver = DGOutputDriver(ble, COYOTE2, lambda _: None,
+                            OutputOptions(profiles={'A': profile, 'B': profile}))
+    driver.update('A', 20)            # full level on A only
+    await driver.run()
+    assert ble.notifications == []    # V2 has no 0x150B notify characteristic
+    chars = [c for c, _v, _r in ble.writes]
+    assert chars[0] == V2_STRENGTH and chars.count(V2_STRENGTH) == 1      # strength only on change
+    assert ble.writes[0][1] == coyote2_strength(50 * 7, 0)                 # 'Strength at 100 %' x7
+    assert set(chars[1:]) == {V2_WAVE_B34}                                 # only channel A pulses
+    value = int.from_bytes(ble.writes[1][1], 'little')
+    assert value >> 15 == 20 and value & 31 >= 1                           # 100 % → Z = 20 (100 us)
+    assert all(response for _c, _v, response in ble.writes)
 
 
 def test_settings_channel_exposure_persists(tmp_path):

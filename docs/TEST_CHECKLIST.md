@@ -1,0 +1,70 @@
+# Full test checklist (v0.5.0)
+
+Everything below has passed the automated tests with stand-in devices. None of it has run on real hardware yet. Work through the sections that match what you own, and note anything marked **Report** — those are the points only real hardware can settle.
+
+**Safety first:** do every output test **off-body** (electrodes not attached, vibrator in hand) until the behaviour matches what you expect. Keep *Release all external* (Control page) and the hardware's own power button within reach.
+
+## 0. Build
+
+- [ ] Run `build_windows.bat`. All 175 tests should pass with the real libraries; the EXE appears in `dist\`.
+- [ ] Start the EXE. All pages open (Dashboard, PiShock, DG-LAB devices, Waveforms, Intiface, Control, Scenes, Activity log, Settings) in both themes without errors.
+
+## 1. Nothing old broke
+
+- [ ] Intiface: *Test connection* on the Intiface page succeeds.
+- [ ] PiShock: connect, *Test beep*, expose an output, drive it from your usual Intiface app. Vibration stops shortly after the app stops sending; a shock sends exactly one command.
+- [ ] Opossum / Coyote 3.0: reconnect by themselves, channels expose to Intiface, waveforms play as in 0.4.0.
+- [ ] *Connect to PiShock when the app starts* (Settings): restart the app; PiShock connects by itself.
+
+## 2. Coyote 2.0 (off-body first)
+
+- [ ] Scan finds it as *Coyote 2.0 (e-stim)*; *Remember & connect* works; it shows two channel tiles on the Dashboard.
+- [ ] Set *Strength at 100 %* low (e.g. 10). Expose channel A and drive it gently from Intiface. **Report:** does anything come out at all? If yes, from which socket?
+- [ ] If A plays on the B socket: turn on *Swap A/B* on its card and confirm it is now right. **Report** which setting was correct.
+- [ ] Compare the strength with the DG-LAB app: at level 100 % and *Strength at 100 %* = N, the felt strength should match N in the DG-LAB app. **Report** if it is far off (that would point to a byte-order problem).
+- [ ] Try *Steady*, *Pulse* and one official waveform (e.g. 潮汐 Tide). **Report** if they feel wrong compared to the DG-LAB app.
+- [ ] Set the level to 0: output stops within about 0.1 s.
+
+## 3. Pawprint
+
+- [ ] Scan finds it (`47L120300`); pair it. Its Dashboard tile shows *Released* and the battery.
+- [ ] Press and hold: *● Pressed*; release: *○ Released*.
+- [ ] Single, double and long press show briefly as "single/double/long press" on the tile. Try changing the long-press time and motion sensitivity; they apply at once.
+- [ ] Shake it: *Moving*; the bar and angle numbers move.
+- [ ] *Light* drop-down changes the shoulder light.
+- [ ] Switch it off: the tile goes offline; switch on: it reconnects by itself.
+
+## 4. Civet
+
+- [ ] Scan finds it (`47L124000`; press power five times if not); pair it.
+- [ ] With nothing applied, click *Zero*: reading goes to about 0 kPa.
+- [ ] Squeeze: kPa rises and the graph moves. At the *Squeeze at* threshold the chip shows *Squeeze*; easing off shows *Relaxed*. **Report** typical kPa values for a light and a firm squeeze, so the default threshold (10 kPa) can be tuned.
+- [ ] **Report** whether the battery shows (it depends on whether Windows lets the bridge read it).
+
+## 5. External control (Control page)
+
+- [ ] Every output has *Allow external control* off. Turn it on for one DG-LAB channel only.
+- [ ] WebSocket API on → the chip says *Listening*. Run `python examples/api_client.py --token <token> --output <id>`: the channel ramps up and down, and Pawprint/Civet events print.
+- [ ] Close the client: the level drops to 0.
+- [ ] Try an output that is **not** allowed: the request is refused with a clear message.
+- [ ] HTTP on → *Copy curl example* → run both commands in a terminal: status JSON, then a pulse.
+- [ ] OSC on: send `/bridge/dglab/<address>/A 0.5` from any OSC tool (or VRChat via the avatar map): the level follows. Turn on an OSC monitor at port 9421: Pawprint/Civet events arrive.
+- [ ] *Release all external* drops everything that came from the API, HTTP, OSC or a scene.
+- [ ] Turn *Allow external control* off while a level is held: it drops at once.
+
+## 6. Scenes
+
+- [ ] Scenes page → *Add examples* → *Edit* one: the editor shows it and says which outputs still need permission.
+- [ ] Replace the example IDs using *Insert ID*, save: it says *ready to play*. *Save & play*: the Now playing card follows the steps.
+- [ ] *Stop* ends it and its levels drop.
+- [ ] With the Pawprint: the *Press the paw* example waits for presses and blinks the light.
+- [ ] With the Civet: build a scene from *follow sensor* (insert the Civet ID) and check the output follows your squeeze, then try *wait for squeeze*.
+- [ ] A broken scene (delete a bracket) shows the JSON error and its line number, and cannot be saved.
+
+## 7. Headless
+
+- [ ] From a terminal in the source folder: `python main.py --headless --play example-warm-up` (after fixing its IDs). Devices connect, the scene plays, Ctrl+C stops cleanly.
+
+## What to send back
+
+For anything that failed: what you did, what happened, and the matching lines from the Activity log (*Copy* button, or `bridge.log` via *Settings → Open folder*). The log never contains your API key or token.

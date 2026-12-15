@@ -520,3 +520,149 @@ def iter_queue(q):
             items.append(q.get_nowait())
         except queue.Empty:
             return items
+
+
+# ---------------------------------------------------------------- v0.5 additions: HTTP, Civet, gestures, follow
+CIVET_ADDR = 'AA:BB:CC:DD:EE:04'
+
+
+def http(port, method, path, token='secret-token', body=None):
+    import http.client
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+    headers = {'Authorization': f'Bearer {token}'} if token else {}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers['Content-Type'] = 'application/json'
+    conn.request(method, path, body=data, headers=headers)
+    response = conn.getresponse()
+    payload = json.loads(response.read() or b'{}')
+    conn.close()
+    return response.status, payload
+
+
+def test_http_api_status_requests_and_auth(hub):
+    hub.settings.http_enabled = True
+    hub.settings.http_port = free_port()
+    hub.save()
+    assert wait_until(lambda: hub.server is not None and hub.server.http_port)
+    port = hub.server.http_port
+    assert http(port, 'GET', '/v1/status', token='nope')[0] == 401
+    assert http(port, 'GET', '/v1/status', token=None)[0] == 401
+    status, data = http(port, 'GET', '/v1/status')
+    assert status == 200 and any(o['id'] == DG_A for o in data['outputs'])
+    status, data = http(port, 'POST', '/v1/output.set', body={'output': DG_A, 'level': 50})
+    assert status == 400 and 'Allow external control' in data['error']
+    allow(hub, DG_A, SHOCK)
+    status, data = http(port, 'POST', '/v1/output.set', body={'output': DG_A, 'level': 50})
+    assert status == 200 and data['level'] == 50
+    assert hub.ble_manager.managers[OPOSSUM_ADDR].level('A') == 10
+    status, data = http(port, 'POST', '/v1/request', body={'type': 'output.pulse', 'output': SHOCK,
+                                                             'intensity': 25, 'seconds': 2})
+    assert status == 200 and data['sent'] and hub.service.pulses[-1] == ('11:22', 'shock', 25, 2000)
+    assert http(port, 'POST', '/v1/subscribe', body={})[0] == 400
+    assert http(port, 'GET', '/v1/output.set')[0] == 405
+    status, _ = http(port, 'POST', '/v1/output.release', body={})
+    assert status == 200 and hub.ble_manager.managers[OPOSSUM_ADDR].level('A') == 0
+
+
+def test_civet_protocol_and_session():
+    from pishock_bridge.dglab_civet import CivetSession, cmd_report, cmd_rotate, cmd_zero, parse_pressure
+    assert cmd_report() == bytes((0x50, 1, 0xD0)) + bytes(14) and len(cmd_report(False)) == 17
+    assert cmd_zero() == bytes.fromhex('66000000000000000000000002') and len(cmd_zero()) == 13
+    assert cmd_rotate(3)[10] == 3 and len(cmd_rotate(1)) == 13
+    frame = lambda raw: bytes((0xD0, 1)) + bytes(6) + bytes.fromhex(raw) + bytes(7)
+    assert parse_pressure(frame('1603')) == 7.9 and parse_pressure(frame('a806')) == 17.04   # protocol examples
+    assert parse_pressure(frame('ffff')) == -0.01 and parse_pressure(b'\x51\x00') is None
+    events = []
+    session = CivetSession(None, lambda k, d: events.append((k, d)), squeeze_kpa=10)
+    for raw in ('e803', '1004', 'ee02', '2003'):     # 10.00, 10.40, 7.50 (still > 8), 8.00 → 8.00 is not < 8
+        session.on_notify(None, frame(raw))
+    session.on_notify(None, frame('0a03'))             # 7.78 < 8: relax
+    kinds = [k for k, _ in events if k != 'pressure']
+    assert kinds == ['squeeze', 'relax']
+    assert [d['kpa'] for k, d in events if k == 'pressure'] == [10.0, 10.4, 7.5, 8.0, 7.78]
+
+
+def test_pawprint_gestures_reach_scenes_and_osc_ids(hub):
+    from pishock_bridge.dglab_pawprint import PawprintSession
+    clock = [0.0]
+    events = []
+    session = PawprintSession(None, lambda k, d: events.append((k, d)), clock=lambda: clock[0], long_press_ms=500)
+    # press, release, a second press only after the double window (→ single), then held (→ long)
+    for pressed in (1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0):
+        session.on_notify(None, bytes((0xD0, 1, 0, pressed, 0, 0, 0, 0, 0)))
+        clock[0] += 0.1
+    assert [d['gesture'] for k, d in events if k == 'gesture'] == ['single', 'long']
+    session.configure({'long_press_ms': 1200, 'motion_threshold': 90})
+    assert session.long_press_ms == 1200 and session.motion_threshold == 90
+
+
+@pytest.mark.asyncio
+async def test_scene_follow_civet_pressure_and_double_press(hub):
+    hub.ble_manager.devices[CIVET_ADDR] = RememberedDevice(CIVET_ADDR, 'DG-LAB Civet edging sensor', 'Civet')
+    hub.ble_manager.managers[CIVET_ADDR] = FakeDevice()
+    allow(hub, DG_A)
+    url = enable_api(hub)
+    ws, _ = await hello(url, subscribe=['scene.*'])
+    civet = f'civet:{CIVET_ADDR}'
+    scene = {'name': 'Edge', 'steps': [
+        {'do': 'zero', 'sensor': civet},
+        {'do': 'wait_for', 'event': 'double', 'timeout': 3},
+        {'do': 'follow', 'sensor': civet, 'output': DG_A, 'seconds': 0.6,
+         'in_min': 0, 'in_max': 20, 'out_min': 100, 'out_max': 0},
+        {'do': 'wait_for', 'event': 'pressure', 'above': 15, 'timeout': 3, 'else': 'late'},
+        {'do': 'emit', 'name': 'edge'},
+        {'do': 'wait_for', 'event': 'signal', 'name': 'end', 'timeout': 3},
+        {'label': 'late'}]}
+    assert (await request(ws, type='scene.play', scene=scene))['ok']
+    assert wait_until(lambda: hub.ble_manager.managers[CIVET_ADDR].sent[-1:] == [bytes.fromhex(
+        '66000000000000000000000002')])
+    await asyncio.sleep(0.1)
+    hub.dg_events.put(('device-status', (CIVET_ADDR, 'Connected')))
+    hub.dg_events.put(('civet', (CIVET_ADDR, 'pressure', {'kpa': 5.0, 'squeezing': False})))
+    hub.pump()
+    hub.bus.publish('pawprint.gesture', {'sensor': f'pawprint:{PAW_ADDR}', 'gesture': 'double'})
+    # 5 kPa of 0..20 mapped onto 100..0 % → 75 % → level 15
+    assert wait_until(lambda: hub.ble_manager.managers[OPOSSUM_ADDR].level('A') == 15)
+    [sensor] = [s for s in hub.describe_sensors() if s['id'] == civet]
+    assert sensor['kpa'] == 5.0 and sensor['connected']
+    await asyncio.sleep(0.7)       # follow ends, wait_for pressure begins
+    hub.dg_events.put(('civet', (CIVET_ADDR, 'pressure', {'kpa': 16.0, 'squeezing': True})))
+    hub.pump()
+    while True:
+        message = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        if message.get('topic') == 'scene.event':
+            assert message['data']['name'] == 'edge'
+            break
+    await request(ws, type='scene.signal', name='end')
+    assert wait_until(lambda: not hub.server.player.playing)
+    assert hub.ble_manager.managers[OPOSSUM_ADDR].level('A') == 0
+    zero = await request(ws, type='sensor.zero', sensor=civet)
+    assert zero['ok']
+    await ws.close()
+
+
+def test_coyote2_through_the_connection_manager_with_swap():
+    from pishock_bridge.dglab_output import (OutputOptions, V2_STRENGTH, V2_WAVE_A34, V2_WAVE_B34,
+                                             coyote2_strength)
+    from pishock_bridge.dglab_patterns import ChannelProfile
+
+    class V2BLE(PawBLE):
+        async def write_gatt_char(self, char, data, response=True):
+            self.writes.append((char, bytes(data)))
+
+    client = V2BLE()
+    device = RememberedDevice('AA:BB:CC:DD:EE:05', 'DG-LAB Coyote e-stim 2.0', 'Coyote 2')
+    profile = ChannelProfile(strength=40)
+    options = OutputOptions(profiles={'A': profile, 'B': profile}, swap_channels=True)
+    manager, _events = _manager(device, client, external={'A'})
+    manager.configure_outputs({'A': False, 'B': False}, 'ws://127.0.0.1:9', options, external={'A'})
+    try:
+        manager.set_level('A', 'api:1', 20)
+        assert wait_until(lambda: (V2_STRENGTH, coyote2_strength(40 * 7, 0, swap=True)) in client.writes, 5)
+        assert wait_until(lambda: any(c == V2_WAVE_A34 for c, _ in client.writes), 5)   # swapped: A → 0x1505
+        assert not any(c == V2_WAVE_B34 for c, _ in client.writes)
+    finally:
+        manager.shutdown()
+        manager.thread.join(timeout=3)

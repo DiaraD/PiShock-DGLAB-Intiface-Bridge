@@ -12,6 +12,7 @@ A 50 command must be sent right after connecting or the device may drop.
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 from typing import Callable
 
@@ -97,23 +98,62 @@ def parse_notification(frame: bytes) -> tuple[str, dict] | None:
     return None
 
 
+DOUBLE_WINDOW = 0.4    # s: a second press this soon after a release makes a double press
+
+
 class PawprintSession:
     """Runs one connected Pawprint: raw mode, notifications → events.
 
     ``publish(kind, data)`` receives: 'status' (battery), 'button'
-    (pressed True/False), 'motion' (acceleration crossing the threshold) and
-    'raw' (every reading, 10 per second). ``motion_threshold`` is in the
-    device's 0..255 acceleration units.
+    (pressed True/False), 'gesture' ('single', 'double' or 'long'), 'motion'
+    (acceleration crossing the threshold) and 'raw' (every reading, 10 per
+    second). ``motion_threshold`` is in the device's 0..255 acceleration units.
+    A 'single' is reported once the double-press window has passed.
     """
     def __init__(self, client, publish: Callable[[str, dict], None], color: int = 1,
-                 motion_threshold: int = 40):
+                 motion_threshold: int = 40, long_press_ms: int = 800, clock=time.monotonic):
         self.client, self.publish = client, publish
         self.color = color
         self.motion_threshold = motion_threshold
+        self.long_press_ms = long_press_ms
+        self.clock = clock
         self.commands: asyncio.Queue = asyncio.Queue()
         self.last: RawReading | None = None
         self.moving = False
         self.battery: int | None = None
+        self._press_at = 0.0
+        self._release_at = 0.0
+        self._long_sent = False
+        self._pending_single = False
+        self._swallow = False   # the second press of a double makes no further gesture
+
+    def configure(self, options: dict):
+        """Live settings from the app (thread-safe enough: plain attribute writes)."""
+        self.motion_threshold = int(options.get('motion_threshold', self.motion_threshold))
+        self.long_press_ms = int(options.get('long_press_ms', self.long_press_ms))
+
+    def _gestures(self, pressed: bool, changed: bool):
+        now = self.clock()
+        if self._pending_single and now - self._release_at > DOUBLE_WINDOW:
+            self._pending_single = False   # window over (also when a late second press arrives)
+            self.publish('gesture', {'gesture': 'single'})
+        if changed and pressed:
+            if self._pending_single and now - self._release_at <= DOUBLE_WINDOW:
+                self._pending_single = False
+                self._swallow = True
+                self.publish('gesture', {'gesture': 'double'})
+            else:
+                self._swallow = False
+            self._press_at, self._long_sent = now, False
+        elif changed and not pressed:
+            if not self._long_sent and not self._swallow:
+                self._pending_single, self._release_at = True, now
+            self._swallow = False
+        if pressed and not self._long_sent and not self._swallow \
+                and now - self._press_at >= self.long_press_ms / 1000:
+            self._long_sent = True
+            self._pending_single = False
+            self.publish('gesture', {'gesture': 'long'})
 
     def on_notify(self, _sender, frame):
         decoded = parse_notification(frame)
@@ -127,9 +167,12 @@ class PawprintSession:
             reading: RawReading = data['reading']
             previous = self.last
             self.last = reading
+            changed = False
             if previous is None or previous.pressed != reading.pressed:
                 if previous is not None or reading.pressed:
                     self.publish('button', {'pressed': reading.pressed})
+                    changed = True
+            self._gestures(reading.pressed, changed)
             moving = reading.acceleration >= self.motion_threshold
             if moving != self.moving:
                 self.moving = moving

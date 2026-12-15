@@ -3,7 +3,8 @@
 Public ids (used by the API, OSC and scene files):
   pishock:<hub>:<shocker>:<vibration|beep|shock>
   dglab:<AA:BB:CC:DD:EE:FF>:<A|B>
-  pawprint:<AA:BB:CC:DD:EE:FF>
+  pawprint:<AA:BB:CC:DD:EE:FF>   (button sensor)
+  civet:<AA:BB:CC:DD:EE:FF>      (edging/pressure sensor)
 
 Settings keys (``Settings.external_enabled`` / ``intiface_models``) keep the
 older scheme: "<hub>:<shocker>:<mode>" and "dg:<ADDRESS>:<A|B>".
@@ -60,12 +61,15 @@ def dglab_output(address: str, channel: str) -> OutputId:
     return OutputId('dglab', norm_address(address), channel)
 
 
-def sensor_id(address: str) -> str:
-    return f'pawprint:{norm_address(address)}'
+SENSOR_FAMILIES = ('pawprint', 'civet')
+
+
+def sensor_id(address: str, family: str = 'pawprint') -> str:
+    return f'{family}:{norm_address(address)}'
 
 
 def parse_sensor(text: str) -> str:
     family, _, address = str(text).partition(':')
-    if family != 'pawprint' or len(address) != 17:
-        raise ValueError(f'Bad sensor id {text!r} (pawprint:<address>)')
+    if family not in SENSOR_FAMILIES or len(address) != 17:
+        raise ValueError(f'Bad sensor id {text!r} (pawprint:<address> or civet:<address>)')
     return norm_address(address)

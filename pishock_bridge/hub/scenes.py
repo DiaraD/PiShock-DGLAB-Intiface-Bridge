@@ -37,8 +37,14 @@ from .ids import OutputId, parse_sensor
 
 SOURCE = 'scene'
 STEP_TYPES = {'set', 'ramp', 'pulse', 'pattern', 'release', 'wait', 'wait_for', 'goto', 'random',
-              'light', 'emit', 'log', 'stop'}
-EVENTS = {'press', 'release', 'motion', 'still', 'signal'}
+              'light', 'emit', 'log', 'stop', 'follow', 'zero'}
+EVENTS = {'press', 'release', 'motion', 'still', 'signal',           # Pawprint button/motion, signals
+          'single', 'double', 'long',                                 # Pawprint gestures
+          'squeeze', 'relax', 'pressure'}                             # Civet
+EVENT_TOPICS = {'press': 'pawprint.button', 'release': 'pawprint.button', 'motion': 'pawprint.motion',
+                'still': 'pawprint.motion', 'single': 'pawprint.gesture', 'double': 'pawprint.gesture',
+                'long': 'pawprint.gesture', 'squeeze': 'civet.squeeze', 'relax': 'civet.relax',
+                'pressure': 'civet.pressure'}
 MAX_STEPS = 2000
 MAX_SCENE_BYTES = 512_000
 NAME_RE = re.compile(r'^[\w\- .()]{1,80}$')
@@ -93,7 +99,7 @@ def validate_scene(scene) -> dict:
             continue
         if kind not in STEP_TYPES:
             raise SceneError(f'Step {index + 1}: unknown "do": {kind!r}')
-        if kind in ('set', 'ramp', 'pulse', 'pattern') or (kind == 'release' and step.get('output', 'all') != 'all'):
+        if kind in ('set', 'ramp', 'pulse', 'pattern', 'follow') or (kind == 'release' and step.get('output', 'all') != 'all'):
             try:
                 outputs.add(OutputId.parse(step.get('output')))
             except ValueError as exc:
@@ -123,6 +129,12 @@ def validate_scene(scene) -> dict:
                 raise SceneError(f'Step {index + 1}: "event" must be one of {", ".join(sorted(EVENTS))}')
             if step.get('event') == 'signal' and not step.get('name'):
                 raise SceneError(f'Step {index + 1}: a signal wait needs a "name"')
+            if step.get('event') == 'pressure':
+                if 'above' not in step and 'below' not in step:
+                    raise SceneError(f'Step {index + 1}: a pressure wait needs "above" or "below" (kPa)')
+                for key in ('above', 'below'):
+                    if key in step:
+                        _number(step, key, -100, 400, index=index)
             if 'timeout' in step:
                 _number(step, 'timeout', 0, 86400, index=index)
             if step.get('sensor', 'any') != 'any':
@@ -130,6 +142,23 @@ def validate_scene(scene) -> dict:
                     sensors.add(parse_sensor(step['sensor']))
                 except ValueError as exc:
                     raise SceneError(f'Step {index + 1}: {exc}') from None
+        elif kind == 'follow':
+            try:
+                sensors.add(parse_sensor(step.get('sensor')))
+            except ValueError as exc:
+                raise SceneError(f'Step {index + 1}: {exc}') from None
+            _number(step, 'seconds', 0.1, 86400, index=index)
+            low = _number(step, 'in_min', -100, 400, 0, index=index)
+            if _number(step, 'in_max', -100, 400, 40, index=index) == low:
+                raise SceneError(f'Step {index + 1}: "in_min" and "in_max" must differ')
+            _number(step, 'out_min', 0, 100, 0, index=index)
+            _number(step, 'out_max', 0, 100, 100, index=index)
+        elif kind == 'zero':
+            try:
+                address = parse_sensor(step.get('sensor'))
+            except ValueError as exc:
+                raise SceneError(f'Step {index + 1}: {exc}') from None
+            sensors.add(address)
         elif kind == 'light':
             if step.get('sensor', 'all') != 'all':
                 try:
@@ -175,6 +204,52 @@ def load_scene_file(name: str) -> dict:
     return data
 
 
+def _scene_path(name: str) -> Path:
+    name = name[:-5] if name.endswith('.json') else name
+    if not NAME_RE.fullmatch(name) or name.startswith('.') or name.strip() != name:
+        raise SceneError('Use letters, digits, spaces, - _ . ( ) for the file name (max 80)')
+    return scenes_directory() / f'{name}.json'
+
+
+def parse_scene_text(text: str) -> dict:
+    """JSON text → validated scene (raises SceneError with a line number for JSON errors)."""
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        line = getattr(exc, 'lineno', None)
+        raise SceneError(f'JSON error{f" on line {line}" if line else ""}: {getattr(exc, "msg", exc)}') from None
+    validate_scene(data)
+    return data
+
+
+def save_scene_file(name: str, text: str, overwrite: bool = True) -> Path:
+    """Validate and write a scene file (UTF-8, pretty-printed as given)."""
+    path = _scene_path(name)
+    parse_scene_text(text)
+    if len(text.encode('utf-8')) > MAX_SCENE_BYTES:
+        raise SceneError('Scene file is too large')
+    if path.exists() and not overwrite:
+        raise SceneError(f'"{path.stem}" already exists')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix('.tmp')
+    temp.write_text(text if text.endswith('\n') else text + '\n', encoding='utf-8')
+    temp.replace(path)
+    return path
+
+
+def delete_scene_file(name: str) -> None:
+    path = _scene_path(name)
+    if path.exists():
+        path.unlink()
+
+
+def read_scene_text(name: str) -> str:
+    path = _scene_path(name)
+    if not path.is_file():
+        raise SceneError(f'No scene named "{name}"')
+    return path.read_text(encoding='utf-8')
+
+
 def list_scene_files() -> list[str]:
     folder = scenes_directory()
     if not folder.is_dir():
@@ -193,10 +268,12 @@ class ScenePlayer:
         self.held: dict[str, int] = {}  # output -> percent held by this scene
         self.signals: asyncio.Queue | None = None
         self._refresh: asyncio.Task | None = None
+        self._active = False
 
     @property
     def playing(self) -> bool:
-        return self.task is not None and not self.task.done()
+        """True from start until the scene's levels have been released."""
+        return self._active
 
     def status(self) -> dict:
         if not self.playing:
@@ -226,6 +303,7 @@ class ScenePlayer:
         self.scene, self.owner, self.step_index = scene, owner, 0
         self.signals = asyncio.Queue()
         self.held.clear()
+        self._active = True
         self.task = asyncio.create_task(self._run())
         self._refresh = asyncio.create_task(self._refresh_vibration())
         self._publish('scene.state', {'playing': True, 'name': scene['name']})
@@ -246,6 +324,7 @@ class ScenePlayer:
         self.hub.release(SOURCE)
         self.hub.clear_patterns(SOURCE)
         self.held.clear()
+        self._active = False   # only now: levels are released before anyone sees "stopped"
         name = self.scene['name'] if self.scene else ''
         self._publish('scene.state', {'playing': False, 'name': name, 'reason': reason})
         self.hub.log(f'Scene "{name}" {reason}; its levels were released (no PiShock STOP is sent)',
@@ -341,8 +420,16 @@ class ScenePlayer:
                     names = [o.get('label') if isinstance(o, dict) else o for o in options]
                     weights = [float(o.get('weight', 1)) if isinstance(o, dict) else 1.0 for o in options]
                     next_index = labels[random.choices(names, weights=weights)[0]]
+                elif kind == 'follow':
+                    await self._follow(step)
+                elif kind == 'zero':
+                    try:
+                        self.hub.sensor_zero(step['sensor'])
+                    except (ConnectionError, LookupError) as exc:
+                        self.hub.log(f'Scene zero: {exc}', source='scene', level='warn')
                 elif kind == 'light':
-                    targets = ([s['id'] for s in self.hub.describe_sensors() if s['connected']]
+                    targets = ([s['id'] for s in self.hub.describe_sensors()
+                                if s['connected'] and s['id'].startswith('pawprint:')]
                                if step.get('sensor', 'all') == 'all' else [step['sensor']])
                     for sensor in targets:
                         try:
@@ -389,6 +476,23 @@ class ScenePlayer:
             await asyncio.sleep(seconds)
             self._set(output.public, previous)
 
+    async def _follow(self, step):
+        """Map a live sensor value onto an output for a while (10 updates/s)."""
+        output = OutputId.parse(step['output']).public
+        in_min, in_max = float(step.get('in_min', 0)), float(step.get('in_max', 40))
+        out_min, out_max = float(step.get('out_min', 0)), float(step.get('out_max', 100))
+        end = time.monotonic() + float(step['seconds'])
+        missing = step.get('missing', 'hold')
+        while time.monotonic() < end:
+            value = self.hub.sensor_value(step['sensor'], step.get('value'))
+            if value is None:
+                if missing == 'zero':
+                    self._set(output, 0)
+            else:
+                share = max(0.0, min(1.0, (float(value) - in_min) / (in_max - in_min)))
+                self._set(output, out_min + share * (out_max - out_min))
+            await asyncio.sleep(0.1)
+
     async def _wait_for(self, step) -> bool:
         """Wait for a sensor event or API signal; False on timeout."""
         event = step['event']
@@ -397,8 +501,7 @@ class ScenePlayer:
         while not self.signals.empty():  # only signals sent while waiting count
             self.signals.get_nowait()
         q, sink = self.hub.bus.subscribe_async(asyncio.get_running_loop())
-        topics = {'press': 'pawprint.button', 'release': 'pawprint.button',
-                  'motion': 'pawprint.motion', 'still': 'pawprint.motion'}
+        topics = EVENT_TOPICS
         deadline = None if timeout is None else time.monotonic() + timeout
         try:
             while True:
@@ -429,5 +532,14 @@ class ScenePlayer:
                         return True
                     if event == 'still' and data.get('moving') is False:
                         return True
+                    if event in ('single', 'double', 'long') and data.get('gesture') == event:
+                        return True
+                    if event in ('squeeze', 'relax'):
+                        return True
+                    if event == 'pressure' and data.get('kpa') is not None:
+                        kpa = float(data['kpa'])
+                        if ('above' in step and kpa >= float(step['above'])) or \
+                                ('below' in step and kpa <= float(step['below'])):
+                            return True
         finally:
             self.hub.bus.unsubscribe(sink)

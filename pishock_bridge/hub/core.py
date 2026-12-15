@@ -17,12 +17,14 @@ import datetime as dt
 import queue
 import threading
 import time
+from collections import deque
 from dataclasses import replace
 
 from .. import __version__
 from ..dglab_connection import DGMultiConnectionManager, RememberedDevice
-from ..dglab_output import OutputOptions, COYOTE3, OPOSSUM
+from ..dglab_output import OutputOptions, COYOTES, OUTPUT_KINDS
 from ..dglab_pawprint import PAWPRINT, cmd_light, COLORS
+from ..dglab_civet import CIVET, cmd_zero
 from ..dglab_patterns import ChannelProfile, replace_pattern
 from ..dglab_virtual import VIRTUAL_MODELS
 from ..models import MODES, MAX_DURATION_MS, Settings, config_directory, save_settings
@@ -95,7 +97,8 @@ class Hub:
     def ensure_server(self, force: bool = False):
         """Start the external-control thread when API/OSC is on (or a scene is played)."""
         with self.lock:
-            if self.server is None and (force or self.settings.api_enabled or self.settings.osc_enabled):
+            if self.server is None and (force or self.settings.api_enabled or self.settings.osc_enabled
+                                        or self.settings.http_enabled):
                 from .server import ExternalServer
                 self.server = ExternalServer(self)
                 self.server.start()
@@ -117,7 +120,7 @@ class Hub:
         if self.server is not None:
             for source in list(self.server.held):
                 self.server.held[source].levels.clear()
-        for source in ['scene', 'osc', *(self.server.clients if self.server else ())]:
+        for source in ['scene', 'osc', 'http', *(self.server.clients if self.server else ())]:
             self.release(source)
             self.clear_patterns(source)
         with self.lock:
@@ -163,10 +166,10 @@ class Hub:
                     external[address] = channels
             self.ble_manager.configure_outputs(
                 self.settings.dglab_enabled, self.settings.intiface_url, self.dglab_options(),
-                external=external, pawprint=self.settings.pawprint)
+                external=external, pawprint={**self.settings.civet, **self.settings.pawprint})
             if self.server is not None:
                 self.server.reconfigure()
-            elif self.settings.api_enabled or self.settings.osc_enabled:
+            elif self.settings.api_enabled or self.settings.osc_enabled or self.settings.http_enabled:
                 self.ensure_server()
 
     def saved_profile(self, address: str, channel: str) -> ChannelProfile:
@@ -177,7 +180,7 @@ class Hub:
             except (ValueError, TypeError):
                 pass
         device = self.ble_manager.devices.get(address)
-        if device and device.kind == COYOTE3:
+        if device and device.kind in COYOTES:
             return ChannelProfile(amplitude=self.settings.dglab_coyote_waveform,
                                   frequency=self.settings.dglab_coyote_frequency,
                                   strength=self.settings.dglab_coyote_strength)
@@ -197,7 +200,8 @@ class Hub:
             options[address] = OutputOptions(
                 self.settings.dglab_coyote_strength, self.settings.dglab_coyote_frequency,
                 self.settings.dglab_coyote_waveform,
-                profiles={ch: self.active_profile(address, ch) for ch in ('A', 'B')}, models=models)
+                profiles={ch: self.active_profile(address, ch) for ch in ('A', 'B')}, models=models,
+                swap_channels=bool(self.settings.dglab_swap.get(address)))
         return options
 
     def set_external(self, output: OutputId, allowed: bool):
@@ -311,11 +315,12 @@ class Hub:
         elif kind == 'intiface-state':
             address, channel, state = data
             self.dg_intiface[(norm_address(address), channel)] = state
-        elif kind == 'pawprint':
+        elif kind in ('pawprint', 'civet'):
             address, sub, payload = data
             address = norm_address(address)
             info = self.sensors.setdefault(address, {'connected': True, 'pressed': False, 'battery': None,
-                                                     'reading': None, 'moving': False})
+                                                     'reading': None, 'moving': False, 'kpa': None,
+                                                     'squeezing': False, 'gesture': None})
             info['connected'] = True
             if sub == 'status':
                 info['battery'] = payload.get('battery')
@@ -323,10 +328,19 @@ class Hub:
                 info['pressed'] = bool(payload.get('pressed'))
             elif sub == 'motion':
                 info['moving'] = bool(payload.get('moving'))
+            elif sub == 'gesture':
+                info['gesture'] = (payload.get('gesture'), time.monotonic())
             elif sub == 'raw':
                 info['reading'] = payload
                 info['reading_time'] = time.monotonic()
-            self.bus.publish(f'pawprint.{sub}', {'sensor': sensor_id(address), **payload})
+            elif sub == 'pressure':
+                info['kpa'] = payload.get('kpa')
+                info['squeezing'] = bool(payload.get('squeezing'))
+                info['reading_time'] = time.monotonic()
+                info.setdefault('history', deque(maxlen=150)).append(payload.get('kpa') or 0.0)
+            elif sub in ('squeeze', 'relax'):
+                info['squeezing'] = sub == 'squeeze'
+            self.bus.publish(f'{kind}.{sub}', {'sensor': sensor_id(address, kind), **payload})
             return
         self.bus.publish(f'dglab.{kind}', data)
 
@@ -358,7 +372,7 @@ class Hub:
     def all_outputs(self) -> list[OutputId]:
         result = [pishock_output(d.uid, mode) for d in self.settings.devices for mode in MODES]
         for address, device in list(self.ble_manager.devices.items()):
-            if device.kind in (OPOSSUM, COYOTE3):
+            if device.kind in OUTPUT_KINDS:
                 result += [dglab_output(address, ch) for ch in ('A', 'B')]
         return result
 
@@ -389,14 +403,30 @@ class Hub:
     def describe_sensors(self) -> list[dict]:
         items = []
         for address, device in list(self.ble_manager.devices.items()):
-            if device.kind != PAWPRINT:
+            if device.kind not in (PAWPRINT, CIVET):
                 continue
             info = self.sensors.get(address, {})
-            items.append({'id': sensor_id(address), 'kind': device.kind, 'name': device.label,
-                          'connected': self.dg_status.get(address) == 'Connected',
-                          'battery': info.get('battery'), 'pressed': info.get('pressed', False),
-                          'moving': info.get('moving', False), 'reading': info.get('reading')})
+            entry = {'kind': device.kind, 'name': device.label,
+                     'connected': self.dg_status.get(address) == 'Connected', 'battery': info.get('battery')}
+            if device.kind == PAWPRINT:
+                entry.update(id=sensor_id(address), pressed=info.get('pressed', False),
+                             moving=info.get('moving', False), reading=info.get('reading'))
+            else:
+                entry.update(id=sensor_id(address, 'civet'), kpa=info.get('kpa'),
+                             squeezing=info.get('squeezing', False))
+            items.append(entry)
         return items
+
+    def sensor_value(self, sensor_text: str, what: str | None = None) -> float | None:
+        """Current number from a sensor (Civet kPa; Pawprint acceleration 0..255), None if stale."""
+        family, _, _ = str(sensor_text).partition(':')
+        info = self.sensors.get(parse_sensor(sensor_text), {})
+        if not info.get('connected') or time.monotonic() - info.get('reading_time', 0) > 1.5:
+            return None
+        if family == 'civet':
+            return info.get('kpa')
+        reading = info.get('reading') or {}
+        return reading.get(what or 'acceleration')
 
     # ------------------------------------------------------------------ external control (any thread)
     def check_output(self, text: str) -> OutputId:
@@ -495,9 +525,22 @@ class Hub:
         if color not in COLORS or (blink is not None and blink not in COLORS):
             raise ValueError(f'Colours: {", ".join(COLORS)}')
         packet = cmd_light(COLORS[color], COLORS[blink] if blink else None, speed if blink else None)
+        device = self.ble_manager.devices[address]
+        if device.kind != PAWPRINT:
+            raise ValueError('Only the Pawprint has a light')
         if not self.ble_manager.sensor_command(address, packet):
             raise ConnectionError('Pawprint is not connected')
         return {'sensor': sensor_id(address), 'color': color}
+
+    def sensor_zero(self, sensor_text: str) -> dict:
+        """Civet: take the current pressure as zero."""
+        address = parse_sensor(sensor_text)
+        device = self.ble_manager.devices.get(address)
+        if device is None or device.kind != CIVET:
+            raise LookupError(f'No such Civet: {sensor_text}')
+        if not self.ble_manager.sensor_command(address, cmd_zero()):
+            raise ConnectionError('Civet is not connected')
+        return {'sensor': sensor_id(address, 'civet')}
 
     def snapshot(self) -> dict:
         return {'version': __version__, 'outputs': self.describe_outputs(), 'sensors': self.describe_sensors(),

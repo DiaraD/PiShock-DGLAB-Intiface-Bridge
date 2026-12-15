@@ -7,9 +7,11 @@
 - **Several sources per output:** each output follows the highest level any source holds (Intiface, each API client, OSC, a scene). For PiShock this goes through a mixer in front of the existing controller, so all PiShock rules are unchanged (max shock, durations, cooldowns, 0.8 s spacing, one shock command per trigger, no automatic STOP).
 - **Allow external control** per output (new Control page), separate from *Expose* for Intiface; off by default. Turning it off drops external levels at once.
 - **WebSocket API** (`ws://127.0.0.1:54830`, token): list devices, `output.set`, `output.pulse`, `output.pattern` (temporary DG-LAB waveform), `output.release`, `sensor.light`, `scene.*`, `patterns.list`, `emit`, and event subscriptions. A client's levels and waveform choices are released when it disconnects. Held PiShock vibration keeps repeating only while the client stays connected. See docs/API.md.
+- **HTTP** (`http://127.0.0.1:54831`, same token as `Authorization: Bearer …`): `GET /v1/status`, `POST /v1/<type>` with the same request types as the WebSocket API, for Streamer.bot, Home Assistant, curl and similar. Levels follow the OSC/HTTP hold time; a PiShock vibration set over HTTP repeats only during it.
 - **OSC** (UDP 9420 in, 9421 out): `/bridge/pishock/…`, `/bridge/dglab/…`, pulses, waveforms, scenes, signals, Pawprint light, and VRChat `/avatar/parameters/<Name>` mapped to outputs. Pawprint and scene events are sent back. Optional hold time.
 - API and OSC listen on this PC only unless *Allow other computers on my network* is on.
-- **Scene player:** JSON scenes with set, ramp, pulse, pattern, release, wait (fixed or random), wait_for (Pawprint press/release/motion/still or a named signal, with timeout and else-branch), goto (with repeat count), random, light, emit, log and stop. Output permissions are checked before a scene starts; its levels and waveform changes are undone when it ends. See docs/SCENES.md.
+- **Scene player:** JSON scenes with set, ramp, pulse, pattern, release, wait (fixed or random), wait_for (Pawprint press/release/single/double/long/motion/still, Civet squeeze/relax/pressure above or below, or a named signal, with timeout and else-branch), follow (a sensor steering an output), zero, goto (with repeat count), random, light, emit, log and stop.
+- **Scene editor** on the Scenes page: new, edit, duplicate, delete; checks the scene as you type, including whether its outputs allow external control; *Insert step* templates and *Insert ID* lists; *Save & play*. Output permissions are checked before a scene starts; its levels and waveform changes are undone when it ends. See docs/SCENES.md.
 - **Headless mode:** `python main.py --headless [--pishock] [--play <scene>] [--quiet]`.
 - New **Connect to PiShock when the app starts** option (Settings).
 
@@ -17,16 +19,30 @@
 - Recognised when scanning (`47L120300`, V1.1; `47L120100` is V1.0 firmware and should be updated in the DG-LAB app first), paired and remembered like the controllers.
 - Runs in raw sensor mode (the required 50 command is sent first), decodes the 100 ms reports (button, acceleration, X/Y/Z angle, external voltage) and battery, and turns them into press/release/motion events.
 - Dashboard tile: button, motion, battery, live acceleration and angle, and the shoulder-light colour.
+- **Gestures:** single, double (second press within 0.4 s) and long press (time adjustable, default 0.8 s). Motion sensitivity (Low/Medium/High) and long-press time are set on the tile and apply without reconnecting.
+
+### DG-LAB Civet edging sensor
+- Recognised when scanning (`47L124000`), paired and remembered like the others. Starts the 100 ms pressure reports after subscribing, decodes kPa (checked against the protocol's examples) and reads the battery every minute where the connection allows.
+- Events: `civet.pressure`, `civet.squeeze` (at the *Squeeze at* threshold) and `civet.relax` (below 80 % of it); *Zero* button, `sensor.zero` request, OSC `/bridge/sensor/zero/…` and scene step `zero`.
+- Dashboard tile: live kPa, squeeze state, battery, a 15-second pressure graph with the threshold line.
+
+### DG-LAB Coyote 2.0 output
+- The Coyote 2.0 is now a two-channel output like the 3.0: Intiface devices, waveforms (official Coyote waveforms included), *Strength at 100 %* (app units; the device value is ×7, capped at 2047), external control and scenes.
+- Per DG-LAB's protocol: strength on PWM_AB2 when it changes, one [X, Y, Z] pulse set per channel every 100 ms (pulse width from the waveform's four 25 ms slots, 100 % = 100 µs; X/Y from the frequency with DG-LAB's recommended split), 3-byte values little-endian.
+- DG-LAB's English and Chinese tables disagree about A/B; the bridge follows the Chinese original, and a *Swap A/B* switch on the device's Dashboard card reverses it.
+- The Windows paired-device fallback now also finds the Coyote 2.0's own GATT service.
 
 ### Fixes
 - A DG-LAB output writer that starts (first connection, or after a reconnect) now picks up the levels its sources still hold, instead of starting at 0.
 - After a lost Bluetooth link only Intiface input is cleared (its session re-sends); levels held by a connected API client, OSC or a playing scene resume. *Reconnect*, *Forget*, pairing and closing the app still clear everything.
+- A scene reports "stopped" only after its levels have been released (before, a status check right at the end could still see its output on).
+- Pawprint gestures: a second press that comes after the double-press window still reports the first press as a single.
 
 ### Interface
-- New **Control** page (permissions, API, OSC, network) and **Scenes** page; the Activity log has an *API · OSC · Scenes* filter.
+- New **Control** page (permissions, API, HTTP, OSC, network) and **Scenes** page with editor; the Activity log has an *API · OSC · Scenes* filter.
 
 ### Tests
-- 168 automated tests (was 152): the API end to end over a real WebSocket, OSC in and out over UDP, scenes with Pawprint waits, timeouts and signals, Pawprint protocol and session through the Bluetooth manager, external-only channels, the mixer, and a GUI test for the new pages and the Pawprint tile.
+- 175 automated tests (was 152): the WebSocket and HTTP APIs end to end, OSC in and out over UDP, scenes with Pawprint/Civet waits, gestures, follow, timeouts and signals, the Pawprint, Civet and Coyote 2.0 protocols (Coyote 2.0 and Pawprint also through the Bluetooth manager), external-only channels, the mixer, and GUI tests for the new pages, the scene editor and the sensor tiles.
 
 ## 0.4.0 — 2026-11-25
 

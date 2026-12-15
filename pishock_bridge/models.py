@@ -68,6 +68,8 @@ class Settings:
     dglab_coyote_frequency: int = 80  # V3 frequency encoding 10..240
     dglab_coyote_waveform: int = 30  # waveform amplitude 0..100
     dglab_patterns: dict = field(default_factory=dict)  # address -> A/B individual waveform profiles
+    dglab_swap: dict = field(default_factory=dict)  # address -> True: Coyote 2.0 channels reversed
+    civet: dict = field(default_factory=dict)  # address -> {"squeeze_kpa": 1..200}
     ui_geometry: str = ""  # last window size/position (cosmetic only)
     ui_dark: bool = True   # dark or light window theme (cosmetic only)
     # Lovense model letter each virtual device announces to Intiface ("Shows as").
@@ -82,6 +84,8 @@ class Settings:
     api_token: str = ""          # generated when the API is first enabled
     allow_lan: bool = False      # API/OSC listen on all interfaces instead of 127.0.0.1
     osc_enabled: bool = False
+    http_enabled: bool = False   # plain HTTP requests (same token and request types as the API)
+    http_port: int = 54831
     osc_listen_port: int = 9420
     osc_send_host: str = "127.0.0.1"
     osc_send_port: int = 9421
@@ -156,10 +160,10 @@ class Settings:
         if not isinstance(self.external_enabled, dict) or len(self.external_enabled) > 500 or any(
                 not isinstance(k, str) or not isinstance(v, bool) for k, v in self.external_enabled.items()):
             raise ValueError("Invalid external control settings")
-        for name in ("api_enabled", "allow_lan", "osc_enabled", "pishock_autoconnect"):
+        for name in ("api_enabled", "allow_lan", "osc_enabled", "http_enabled", "pishock_autoconnect"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"Invalid {name} setting")
-        for name in ("api_port", "osc_listen_port", "osc_send_port"):
+        for name in ("api_port", "osc_listen_port", "osc_send_port", "http_port"):
             value = getattr(self, name)
             if type(value) is not int or not (1024 <= value <= 65535 or (name == "osc_send_port" and value == 0)):
                 raise ValueError(f"{name} must be 1024–65535" + (" (or 0)" if name == "osc_send_port" else ""))
@@ -174,8 +178,15 @@ class Settings:
                 not isinstance(k, str) or not isinstance(v, str) or not 1 <= len(k) <= 128 or len(v) > 64
                 for k, v in self.osc_avatar_map.items()):
             raise ValueError("Invalid OSC avatar parameter map")
+        if not isinstance(self.dglab_swap, dict) or any(not isinstance(v, bool) for v in self.dglab_swap.values()):
+            raise ValueError("Invalid DG-LAB channel swap settings")
+        if not isinstance(self.civet, dict) or any(
+                not isinstance(v, dict) or not 1 <= v.get("squeeze_kpa", 10) <= 200 for v in self.civet.values()):
+            raise ValueError("Invalid Civet settings")
         if not isinstance(self.pawprint, dict) or any(
-                not isinstance(v, dict) or v.get("color", 1) not in range(1, 7) for v in self.pawprint.values()):
+                not isinstance(v, dict) or v.get("color", 1) not in range(1, 7)
+                or v.get("motion_threshold", 40) not in range(5, 256)
+                or v.get("long_press_ms", 800) not in range(300, 5001) for v in self.pawprint.values()):
             raise ValueError("Invalid Pawprint settings")
 
     def model_letter(self, key: str, default: str) -> str:

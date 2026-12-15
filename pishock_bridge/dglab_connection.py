@@ -28,7 +28,8 @@ class RememberedDevice:
         if not ADDRESS_RE.fullmatch(self.address):
             raise ValueError("Invalid Bluetooth address")
         if self.kind not in {"Opossum vibration controller (V1)", "DG-LAB Coyote e-stim 3.0",
-                             "DG-LAB Coyote e-stim 2.0", "DG-LAB Pawprint button sensor"}:
+                             "DG-LAB Coyote e-stim 2.0", "DG-LAB Pawprint button sensor",
+                             "DG-LAB Civet edging sensor"}:
             raise ValueError("Unrecognized DG-LAB device type")
         if not 1 <= len(self.label) <= 80:
             raise ValueError("Invalid device label")
@@ -158,12 +159,14 @@ async def connect_paired_windows(address: str):
         if result.status != GattCommunicationStatus.SUCCESS or not result.services:
             raise ConnectionError(f"Windows could not read device GATT services ({result.status})")
         import uuid
-        # The 180C service contains both the Opossum and Coyote 3.0 write and
-        # notify characteristics. The first returned service may be Battery.
-        service_uuid = uuid.UUID('0000180c-0000-1000-8000-00805f9b34fb')
-        service = next((svc for svc in result.services if svc.uuid == service_uuid), None)
+        # The 180C service holds the write/notify characteristics of the Opossum,
+        # Coyote 3.0, Pawprint and Civet; the Coyote 2.0 uses its own 955A180B
+        # service. The first returned service may be Battery.
+        wanted = (uuid.UUID('0000180c-0000-1000-8000-00805f9b34fb'),
+                  uuid.UUID('955a180b-0fe2-f5aa-a094-84b8d4f3e8ad'))
+        service = next((svc for want in wanted for svc in result.services if svc.uuid == want), None)
         if service is None:
-            raise ConnectionError('Paired controller does not expose DG-LAB 0x180C GATT service')
+            raise ConnectionError('Paired device does not expose a DG-LAB GATT service')
         session = await GattSession.from_device_id_async(service.device_id)
         if session is None:
             raise ConnectionError("Windows could not maintain a GATT session")
@@ -315,6 +318,12 @@ class DGConnectionManager:
     def configure_outputs(self, enabled: dict, url: str, options, external=(), pawprint=None):
         self.output_config = {'enabled': dict(enabled), 'url': url, 'options': options,
                               'external': set(external or ()), 'pawprint': dict(pawprint or {})}
+        sensor, loop = self._sensor, self._loop
+        if sensor is not None and loop is not None and hasattr(sensor, 'configure'):
+            try:   # sensor sensitivity etc. apply at once, without reconnecting
+                loop.call_soon_threadsafe(sensor.configure, dict(pawprint or {}))
+            except RuntimeError:
+                pass
         self.actions.put(('configure', None))
 
     def shutdown(self):
@@ -331,9 +340,10 @@ class DGConnectionManager:
         current = None
         active = None
         attempted = 0.0
-        from .dglab_output import DGOutputDriver, OPOSSUM, COYOTE3, TICK_SECONDS
+        from .dglab_output import DGOutputDriver, OPOSSUM, COYOTE3, OUTPUT_KINDS, TICK_SECONDS
         from .dglab_virtual import dg_virtual_session, VIRTUAL_MODELS
         from .dglab_pawprint import PAWPRINT, PawprintSession
+        from .dglab_civet import CIVET, CivetSession
         self._loop = asyncio.get_running_loop()
         virtual_models: dict[str, str] = {}
         sensor_task = None
@@ -492,7 +502,7 @@ class DGConnectionManager:
                                          f"({type(exc).__name__}: {str(exc)[:140]}); will retry"))
                 cfg = self.output_config
                 enabled = cfg['enabled']
-                supported = active is not None and active.kind in {OPOSSUM, COYOTE3}
+                supported = active is not None and active.kind in OUTPUT_KINDS
                 writable = current is not None and hasattr(current, 'write_gatt_char')
                 # Intiface sessions for exposed channels; the BLE writer also runs
                 # for channels only allowed for external control (API/OSC/scenes).
@@ -503,15 +513,22 @@ class DGConnectionManager:
                     if ch not in permitted:   # permission off: drop API/OSC/scene levels (kept while reconnecting)
                         self._clear_sources(keep='intiface', channel=ch)
                 writer_wanted = wanted | external
-                if (active is not None and active.kind == PAWPRINT and writable and current.is_connected
+                if (active is not None and active.kind in (PAWPRINT, CIVET) and writable and current.is_connected
                         and current is not failed_sensor_client):
                     if sensor_task is None or sensor_client is not current:
                         await stop_sensor()
                         addr = active.address
-                        sensor = PawprintSession(
-                            current, lambda kind, data, a=addr: self.events.put(('pawprint', (a, kind, data))),
-                            color=int(cfg.get('pawprint', {}).get('color', 1)),
-                            motion_threshold=int(cfg.get('pawprint', {}).get('motion_threshold', 40)))
+                        opts = cfg.get('pawprint', {})   # this device's sensor options
+                        if active.kind == PAWPRINT:
+                            sensor = PawprintSession(
+                                current, lambda kind, data, a=addr: self.events.put(('pawprint', (a, kind, data))),
+                                color=int(opts.get('color', 1)),
+                                motion_threshold=int(opts.get('motion_threshold', 40)),
+                                long_press_ms=int(opts.get('long_press_ms', 800)))
+                        else:
+                            sensor = CivetSession(
+                                current, lambda kind, data, a=addr: self.events.put(('civet', (a, kind, data))),
+                                squeeze_kpa=float(opts.get('squeeze_kpa', 10)))
                         sensor_task = asyncio.create_task(sensor.run())
                         sensor_client = current
                         self._sensor = sensor

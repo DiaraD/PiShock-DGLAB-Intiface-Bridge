@@ -10,7 +10,7 @@ from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 
 from ...dglab_audio import import_audio_file
-from ...dglab_output import OPOSSUM, COYOTE3
+from ...dglab_output import OPOSSUM, COYOTE3, COYOTES
 from ...dglab_patterns import (ChannelProfile, BASIC_PATTERNS, OFFICIAL, MAX_STEPS, official_for,
                                make_editable, replace_pattern, resize_steps, pattern_label)
 from ...dglab_virtual import VIRTUAL_MODELS, dg_virtual_address
@@ -35,7 +35,7 @@ class ChannelDial(tk.Frame):
         super().__init__(parent, bg=C.surface)
         self.page, self.app = page, page.app
         self.address, self.device, self.channel = address, device, channel
-        self.coyote = device.kind == COYOTE3
+        self.coyote = device.kind in COYOTES
         self.canvas = tk.Canvas(self, width=S(200), height=S(168), bg=C.surface, highlightthickness=0, bd=0,
                                 cursor='hand2')
         self.canvas.pack()
@@ -289,7 +289,7 @@ class WaveformsPage(Page):
         card = self.editor_card
         for child in card.body.winfo_children() + card.actions.winfo_children():
             child.destroy()
-        coyote = self.device.kind == COYOTE3
+        coyote = self.device.kind in COYOTES
         wave = OFFICIAL.get(profile.pattern)
         name = (f'{wave.name}  {wave.name_cn}' if wave else
                 'Audio clip' if profile.pattern == 'Audio Clip' else profile.pattern)
@@ -379,7 +379,7 @@ class WaveformsPage(Page):
                     'above 0')
         elif profile.pattern in OFFICIAL:
             text = f'Official DG-LAB waveform · {profile.duration_seconds():g} s loop'
-            if self.device.kind == COYOTE3:
+            if self.device.kind in COYOTES:
                 text += ' · frequencies from the waveform'
         elif profile.pattern == 'Custom':
             n = len(profile.custom_values())
@@ -395,7 +395,7 @@ class WaveformsPage(Page):
         except ValueError:
             return False
         self.app.stage_profile(self.address, self.channel, profile, source=self)
-        coyote = self.device.kind == COYOTE3
+        coyote = self.device.kind in COYOTES
         if rebuild:
             self.build_editor()
         else:
@@ -515,7 +515,7 @@ class WaveformsPage(Page):
                 profile = self.profile()
                 self.vars['strength'].set(str(profile.strength))
                 self.vars['amplitude'].set(str(profile.amplitude))
-                self.preview.set_profile(profile, show_freq=self.device.kind == COYOTE3 and profile.has_own_frequencies())
+                self.preview.set_profile(profile, show_freq=self.device.kind in COYOTES and profile.has_own_frequencies())
             else:
                 self.build_editor()
 

@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from ...hub.ids import dglab_output, pishock_output
-from ...dglab_output import OPOSSUM, COYOTE3
+from ...dglab_output import OUTPUT_KINDS
 from ...models import MODES
 from ..theme import C, F, S
 from ..widgets import Card, Switch, Tooltip, Chip
@@ -72,6 +72,30 @@ class ControlPage(Page):
         self.api_chip = Chip(row)
         self.api_chip.pack(side='right')
         self.api_status = wrap_label(api.body, '', style='Small.Card.TLabel', fill='x', pady=(S(6), 0))
+        self.gap()
+
+        # ------------------------------------------------------------ HTTP
+        http = Card(self.body, 'HTTP', 'Plain web requests for tools without WebSockets (Streamer.bot, '
+                                       'Home Assistant, curl). Same token and request types; no events.')
+        http.pack(fill='x')
+        self.http_on = tk.BooleanVar(value=app.settings.http_enabled)
+        Switch(http.actions, self.http_on, command=lambda: app.apply_control_settings(
+            http_enabled=self.http_on.get())).pack(side='right')
+        grid = tk.Frame(http.body, bg=C.surface)
+        grid.pack(fill='x')
+        self.http_port = tk.StringVar(value=str(app.settings.http_port))
+        self._field(grid, 0, 'Port', self.http_port, 7)
+        row = tk.Frame(http.body, bg=C.surface)
+        row.pack(fill='x', pady=(S(8), 0))
+        ttk.Button(row, text='Save', command=self.save_http).pack(side='left')
+        ttk.Button(row, text='Copy curl example', style='Ghost.TButton', command=self.copy_curl).pack(
+            side='left', padx=(S(8), 0))
+        self.http_chip = Chip(row)
+        self.http_chip.pack(side='right')
+        self.http_status = wrap_label(http.body, '', style='Small.Card.TLabel', fill='x', pady=(S(6), 0))
+        wrap_label(http.body, 'Levels set over HTTP hold until changed, released, or the OSC/HTTP hold time '
+                              'passes. A PiShock vibration set over HTTP repeats only during that hold time '
+                              '(one command if it is 0).', style='Faint.Card.TLabel', fill='x', pady=(S(4), 0))
         self.gap()
 
         # ------------------------------------------------------------ OSC
@@ -147,7 +171,7 @@ class ControlPage(Page):
             for mode in MODES:
                 yield pishock_output(device.uid, mode), device.name, f'PiShock {mode}'
         for address, device in app.ble_manager.devices.items():
-            if device.kind in (OPOSSUM, COYOTE3):
+            if device.kind in OUTPUT_KINDS:
                 for channel in ('A', 'B'):
                     yield dglab_output(address, channel), device.label, f'Channel {channel}'
 
@@ -211,6 +235,25 @@ class ControlPage(Page):
             return
         self.app.apply_control_settings(**changes)
 
+    def save_http(self):
+        try:
+            port = _int(self.http_port.get(), 'HTTP port')
+        except ValueError as exc:
+            self.app.set_error(str(exc))
+            return
+        self.app.apply_control_settings(http_port=port, http_enabled=self.http_on.get())
+
+    def copy_curl(self):
+        s = self.app.settings
+        host = '<this PC’s IP>' if s.allow_lan else '127.0.0.1'
+        output = next((o.public for o, _d, _n in self.outputs() if s.external_allowed(o.settings_key)),
+                      'dglab:AA:BB:CC:DD:EE:FF:A')
+        self.app.copy_text(
+            f'curl -H "Authorization: Bearer {s.api_token}" http://{host}:{s.http_port}/v1/status\n'
+            f'curl -X POST -H "Authorization: Bearer {s.api_token}" -H "Content-Type: application/json" '
+            f'-d "{{\\"output\\": \\"{output}\\", \\"intensity\\": 30, \\"seconds\\": 1}}" '
+            f'http://{host}:{s.http_port}/v1/output.pulse', 'curl example')
+
     def copy_token(self):
         if self.app.settings.api_token:
             self.app.copy_text(self.app.settings.api_token, 'API token')
@@ -228,7 +271,7 @@ class ControlPage(Page):
         self.osc_on.set(s.osc_enabled)
         self.lan.set(s.allow_lan)
         token = s.api_token
-        self.token_label.configure(text=(token[:4] + '•' * 10) if token else 'created when you turn the API on')
+        self.token_label.configure(text=(token[:4] + '•' * 10) if token else 'created when you turn the API or HTTP on')
         status = app.server_status or (app.hub.server.status() if app.hub.server else {})
         api = status.get('api', {})
         if not s.api_enabled:
@@ -245,6 +288,19 @@ class ControlPage(Page):
                                            + (f' · {names}' if names else ''))
         else:
             self.api_chip.set('Starting', 'busy')
+        http = status.get('http', {})
+        self.http_on.set(s.http_enabled)
+        if not s.http_enabled:
+            self.http_chip.set('Off', 'off')
+            self.http_status.configure(text='')
+        elif http.get('error'):
+            self.http_chip.set('Error', 'error')
+            self.http_status.configure(text=http['error'])
+        elif http.get('port'):
+            self.http_chip.set('Listening', 'ok')
+            self.http_status.configure(text=f'http://{"0.0.0.0" if s.allow_lan else "127.0.0.1"}:{http["port"]}/v1/…')
+        else:
+            self.http_chip.set('Starting', 'busy')
         osc = status.get('osc', {})
         if not s.osc_enabled:
             self.osc_chip.set('Off', 'off')

@@ -4,14 +4,14 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk
 
-from ...dglab_output import OPOSSUM, COYOTE3
+from ...dglab_output import OPOSSUM, COYOTE3, COYOTE2
 from ...dglab_patterns import ChannelProfile, BASIC_PATTERNS, official_for
 from ..theme import C, F, S
 from ..widgets import ScrollFrame
 
 SESSION_TEXT = {'registered': ('In Intiface', 'ok'), 'connecting': ('Connecting', 'busy'),
                 'offline': ('Offline', 'off')}
-FAMILY = {COYOTE3: 'coyote', OPOSSUM: 'opossum'}
+FAMILY = {COYOTE3: 'coyote', COYOTE2: 'coyote', OPOSSUM: 'opossum'}
 
 
 def channel_options(kind: str, profile: ChannelProfile) -> list[tuple[str, str]]:

@@ -1,14 +1,14 @@
 # External control: WebSocket API and OSC
 
-Since 0.5.0 the bridge is a small hub. Intiface is one way in; other programs can use the **WebSocket API** or **OSC**, and the built-in **scene player** can run a script of steps. All of them share the same outputs and rules.
+Since 0.5.0 the bridge is a small hub. Intiface is one way in; other programs can use the **WebSocket API**, plain **HTTP** or **OSC**, and the built-in **scene player** can run a script of steps. All of them share the same outputs and rules.
 
 ## Rules that always apply
 
 - **Nothing is reachable until you allow it.** Each output has an *Allow external control* switch on the **Control** page (off by default). *Expose* on the Dashboard is only for Intiface.
 - **Highest level wins.** When several sources drive one output (Intiface, each API client, OSC, a scene), the output follows the highest level any of them currently holds.
-- **Released when the source goes away.** An API client's levels and waveform choices are dropped when it disconnects, a scene's when it ends or is stopped. OSC levels hold until changed, until *Hold* seconds pass without a new message (if set), or until OSC is turned off.
+- **Released when the source goes away.** An API client's levels and waveform choices are dropped when it disconnects, a scene's when it ends or is stopped. OSC and HTTP levels hold until changed, until *Hold* seconds pass without a new message (if set), or until that interface is turned off.
 - **PiShock rules are unchanged:** max shock, durations, cooldowns, about 0.8 s between commands to one shocker, one shock command per trigger, and **never an automatic STOP**. A held vibration level keeps repeating only while its source is alive (an open API connection, OSC, or a playing scene).
-- **Local only by default.** The API and OSC listen on `127.0.0.1`. *Allow other computers on my network* opens them to your LAN. The API needs a token; OSC has no password.
+- **Local only by default.** The API, HTTP and OSC listen on `127.0.0.1`. *Allow other computers on my network* opens them to your LAN. The API and HTTP need the token; OSC has no password.
 - **Release all external** on the Control page stops the scene and drops every API/OSC/scene level at once (it does not send a PiShock STOP).
 
 ## IDs
@@ -18,6 +18,9 @@ Since 0.5.0 the bridge is a small hub. Intiface is one way in; other programs ca
 | PiShock output | `pishock:<hub>:<shocker>:<vibration\|beep\|shock>` | `pishock:12345:67890:vibration` |
 | DG-LAB channel | `dglab:<bluetooth address>:<A\|B>` | `dglab:AA:BB:CC:DD:EE:FF:A` |
 | Pawprint sensor | `pawprint:<bluetooth address>` | `pawprint:11:22:33:44:55:66` |
+| Civet sensor | `civet:<bluetooth address>` | `civet:11:22:33:44:55:77` |
+
+DG-LAB outputs are the two channels of an Opossum, Coyote 3.0 or Coyote 2.0.
 
 *Copy IDs* on the Control page copies all of them.
 
@@ -36,7 +39,7 @@ Turn it on under **Control → WebSocket API**. Default address `ws://127.0.0.1:
 
 The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensors`, `pishock` and `scene`. Each output lists `id`, `name`, `kind`, `allowed`, `ready` and, for DG-LAB, `level` and `pattern`. A wrong token closes the connection (code 4003).
 
-`subscribe` is optional; the default `["*"]` sends every event except the 10-per-second streams `dglab.output-frame` and `pawprint.raw` (ask for those by name).
+`subscribe` is optional; the default `["*"]` sends every event except the 10-per-second streams `dglab.output-frame`, `pawprint.raw` and `civet.pressure` (ask for those by name).
 
 ### 2. Requests
 
@@ -49,6 +52,7 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 | `output.release` | `output`? | Drop your level on one output, or on all |
 | `patterns.list` | – | Waveform names for `output.pattern`: `basic`, and the official `coyote` / `opossum` ones |
 | `sensor.light` | `sensor`, `color`, `blink`?, `speed`? | Pawprint shoulder light: `off yellow red purple blue cyan green white`; with `blink`, flashes between `color` and `blink` (`speed`: `slow`, `fast`) |
+| `sensor.zero` | `sensor` | Civet: take the current pressure as zero |
 | `scene.play` | `scene` (object) **or** `name` | Play a scene (see [SCENES.md](SCENES.md)); `"stop_on_disconnect": false` keeps it running after you leave |
 | `scene.stop` / `scene.status` / `scene.list` | – | |
 | `scene.signal` | `name` | Wakes a `wait_for` step waiting for that signal |
@@ -65,9 +69,13 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 | Topic | Data |
 |---|---|
 | `pawprint.button` | `sensor`, `pressed` (`reason: "disconnected"` when released by a lost link) |
+| `pawprint.gesture` | `sensor`, `gesture`: `single`, `double` or `long` (a single is reported once the 0.4 s double-press window has passed; the long-press time is set on the Dashboard) |
 | `pawprint.motion` | `sensor`, `moving`, `acceleration` (0–255) |
 | `pawprint.status` | `sensor`, `battery` (%) |
 | `pawprint.raw` *(only if asked)* | `sensor`, `pressed`, `acceleration`, `angle` [x, y, z], `voltage`, `sequence` — every 100 ms |
+| `civet.squeeze` / `civet.relax` | `sensor`, `kpa` — pressure reached the *Squeeze at* threshold / fell below 80 % of it |
+| `civet.pressure` *(only if asked)* | `sensor`, `kpa`, `squeezing` — every 100 ms |
+| `civet.status` | `sensor`, `battery` (%) |
 | `scene.state` | `playing`, `name`, `reason` |
 | `scene.step` | `name`, `step`, `do`, `label` |
 | `scene.event` | `name`, `scene`, `data` — from an `emit` step |
@@ -85,6 +93,18 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 ```
 python examples/api_client.py --token <token> --output dglab:AA:BB:CC:DD:EE:FF:A
 ```
+
+## HTTP
+
+For tools that can only make web requests (Streamer.bot, Home Assistant, Node-RED, curl). Turn it on under **Control → HTTP** (default `http://127.0.0.1:54831`). It uses the same token, sent as `Authorization: Bearer <token>`, and answers JSON with the same fields as the WebSocket replies.
+
+| Request | Does |
+|---|---|
+| `GET /v1/status` | Snapshot: outputs, sensors, PiShock, scene |
+| `POST /v1/<type>` with the fields as JSON | Any request type from the table above, e.g. `POST /v1/output.pulse` `{"output": "…", "intensity": 30, "seconds": 1}` |
+| `POST /v1/request` with `{"type": …, …}` | The same, with the type in the body |
+
+Errors come back as HTTP 400 with `{"ok": false, "error": "…"}` (401 for a wrong token). There are no events over HTTP; use the WebSocket API for those. HTTP has no connection that ends, so its levels follow the OSC/HTTP *Hold* time: they hold until changed or released, or until *Hold* seconds pass without a new request. A PiShock vibration set over HTTP repeats only during that hold time (one command if it is 0). *Copy curl example* on the Control page gives ready-to-run commands.
 
 ## OSC
 
@@ -105,7 +125,8 @@ Values: a **float is 0–1**, an **int is 0–100**, `True`/`False` is 100/0 %. 
 | `/bridge/scene/play` | scene file name |
 | `/bridge/scene/stop` | – (or `True`; `False`/0 is ignored, for buttons) |
 | `/bridge/scene/signal` | signal name |
-| `/bridge/sensor/light/<address>` | colour, blink colour? |
+| `/bridge/sensor/light/<address>` | colour, blink colour? (Pawprint) |
+| `/bridge/sensor/zero/<address>` | – (Civet: current pressure becomes zero) |
 | `/avatar/parameters/<Name>` | level — only for names mapped on the Control page (`Name = output id`) |
 
 The VRChat mapping lets avatar parameters drive outputs directly: map e.g. `TailTouch = dglab:AA:BB:CC:DD:EE:FF:A`, and point VRChat's OSC output at the bridge's listen port (VRChat sends to 9000 by default, so either set the bridge's *Listen port* to 9000 or use an OSC router).
@@ -118,6 +139,10 @@ The VRChat mapping lets avatar parameters drive outputs directly: map e.g. `Tail
 | `/bridge/pawprint/<address>/moving` | `True`/`False` |
 | `/bridge/pawprint/<address>/battery` | int % |
 | `/bridge/pawprint/<address>/acceleration` | float 0–255, every 100 ms |
+| `/bridge/pawprint/<address>/gesture` | `single`, `double` or `long` |
+| `/bridge/civet/<address>/pressure` | float kPa, every 100 ms |
+| `/bridge/civet/<address>/squeeze` | `True`/`False` |
+| `/bridge/civet/<address>/battery` | int % |
 | `/bridge/scene/playing` | `True`/`False` |
 | `/bridge/scene/step` | int |
 | `/bridge/scene/event` | name from an `emit` step |

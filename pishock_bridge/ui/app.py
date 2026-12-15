@@ -668,7 +668,7 @@ class MainWindow:
         candidate = replace(self.settings)
         for key, value in changes.items():
             setattr(candidate, key, value)
-        if candidate.api_enabled and not candidate.api_token:
+        if (candidate.api_enabled or candidate.http_enabled) and not candidate.api_token:
             candidate.api_token = new_token()
         try:
             candidate.validate()
@@ -687,6 +687,20 @@ class MainWindow:
         self.apply_control_settings(api_token=new_token())
         self.log('New API token created; clients using the old one were disconnected', source='api')
 
+    def set_dg_swap(self, address: str, value: bool):
+        if value:
+            self.settings.dglab_swap[address] = True
+        else:
+            self.settings.dglab_swap.pop(address, None)
+        self.log(f'{address}: channels A/B {"swapped" if value else "normal"}', source='dglab')
+        self.persist()
+
+    def set_sensor_option(self, family: str, address: str, key: str, value):
+        """Pawprint / Civet options (applied to a connected sensor at once)."""
+        store = self.settings.pawprint if family == 'pawprint' else self.settings.civet
+        store.setdefault(address, {})[key] = value
+        self.persist()
+
     def set_autoconnect(self, value: bool):
         self.settings.pishock_autoconnect = bool(value)
         self.persist(push=False)
@@ -701,6 +715,14 @@ class MainWindow:
             self.hub.sensor_light(sensor_id(address), colour)
         except (ValueError, LookupError, ConnectionError) as exc:
             self.log(f'Pawprint light: {exc}', source='dglab', level='warn')
+
+    def sensor_zero(self, address: str):
+        from ..hub.ids import sensor_id
+        try:
+            self.hub.sensor_zero(sensor_id(address, 'civet'))
+            self.log('Civet pressure zeroed', source='dglab')
+        except (ValueError, LookupError, ConnectionError) as exc:
+            self.log(f'Civet zero: {exc}', source='dglab', level='warn')
 
     def play_scene_file(self, name: str):
         from ..hub.scenes import load_scene_file, SceneError
@@ -997,7 +1019,7 @@ class MainWindow:
                 address, channel, state = data
                 self.dg_intiface[(norm(address), channel)] = state
                 changed_live = True
-            elif kind == 'pawprint':
+            elif kind in ('pawprint', 'civet'):
                 changed_live = True
             elif kind == 'status':
                 self.log(data, source='dglab', level=self._classify(data))

@@ -24,10 +24,11 @@ from .ids import OutputId, norm_address, sensor_id
 from .osc import OSCError, decode, encode_message
 from .scenes import SceneError, ScenePlayer, list_scene_files, load_scene_file
 
-QUIET_TOPICS = ('dglab.output-frame', 'pawprint.raw')   # 10 Hz streams: only when asked for
+QUIET_TOPICS = ('dglab.output-frame', 'pawprint.raw', 'civet.pressure')   # 10 Hz streams: only when asked for
 MAX_MESSAGE = 512_000
 HELLO_TIMEOUT = 5.0
 REFRESH_SECONDS = 0.5     # keep held PiShock vibration levels fresh
+HTTP_MAX_BODY = 512_000
 
 
 def new_token() -> str:
@@ -73,9 +74,10 @@ class ExternalServer:
         self.ready = threading.Event()
         self.player: ScenePlayer | None = None
         self.api_task = self.osc_task = None
-        self.api_config = self.osc_config = None
-        self.api_port = self.osc_port = None    # actual bound ports (0 = auto in tests)
-        self.api_error = self.osc_error = ''
+        self.api_config = self.osc_config = self.http_config = None
+        self.api_port = self.osc_port = self.http_port = None    # actual bound ports
+        self.api_error = self.osc_error = self.http_error = ''
+        self.http_server = None
         self.clients: dict[str, dict] = {}       # source -> {'name', 'peer', 'since'}
         self.held: dict[str, Held] = {}          # source -> Held
         self.osc_transport = None
@@ -138,6 +140,7 @@ class ExternalServer:
         if self.player:
             await self.player.stop('stopped (bridge closing)')
         await self._stop_api()
+        await self._stop_http()
         self._stop_osc()
         for source in list(self.held):
             self.hub.release(source)
@@ -152,6 +155,10 @@ class ExternalServer:
         if api != self.api_config:
             self.api_config = api
             asyncio.ensure_future(self._restart_api())
+        http = (host, s.http_port) if s.http_enabled else None
+        if http != self.http_config:
+            self.http_config = http
+            asyncio.ensure_future(self._restart_http())
         osc = (host, s.osc_listen_port, s.osc_send_host, s.osc_send_port) if s.osc_enabled else None
         if osc != self.osc_config:
             self.osc_config = osc
@@ -161,6 +168,7 @@ class ExternalServer:
         return {'api': {'enabled': self.api_config is not None, 'port': self.api_port, 'error': self.api_error,
                         'clients': [dict(c, source=src) for src, c in self.clients.items()]},
                 'osc': {'enabled': self.osc_config is not None, 'port': self.osc_port, 'error': self.osc_error},
+                'http': {'enabled': self.http_config is not None, 'port': self.http_port, 'error': self.http_error},
                 'scene': self.player.status() if self.player else {'playing': False}}
 
     def _status_changed(self):
@@ -337,6 +345,8 @@ class ExternalServer:
         if kind == 'sensor.light':
             return hub.sensor_light(message.get('sensor'), str(message.get('color', 'off')), message.get('blink'),
                                     str(message.get('speed', 'slow')))
+        if kind == 'sensor.zero':
+            return hub.sensor_zero(message.get('sensor'))
         if kind == 'scene.list':
             return {'scenes': list_scene_files()}
         if kind == 'scene.play':
@@ -400,18 +410,109 @@ class ExternalServer:
             hold = float(self.hub.settings.osc_hold_seconds or 0)
             for source, held in list(self.held.items()):
                 for output, (percent, stamp) in list(held.levels.items()):
-                    if source == 'osc' and hold > 0 and now - stamp > hold:
+                    if source in ('osc', 'http') and hold > 0 and now - stamp > hold:
                         held.levels.pop(output, None)
                         try:
                             self.hub.release(source, output)
                         except Exception:
                             pass
                         continue
+                    if source == 'http' and hold <= 0:
+                        continue   # no live connection to vouch for it: one PiShock command only
                     if output.startswith('pishock:') and output.endswith(':vibration'):
                         try:
                             self.hub.set_level(output, source, percent)
                         except Exception:
                             held.levels.pop(output, None)
+
+    # ------------------------------------------------------------------ HTTP
+    async def _stop_http(self):
+        server, self.http_server = self.http_server, None
+        if server is not None:
+            server.close()
+            await server.wait_closed()
+        self.http_port = None
+
+    async def _restart_http(self):
+        await self._stop_http()
+        self.http_error = ''
+        if self.http_config is not None:
+            host, port = self.http_config
+            try:
+                self.http_server = await asyncio.start_server(self._http_client, host, port,
+                                                              limit=HTTP_MAX_BODY + 8192)
+                self.http_port = self.http_server.sockets[0].getsockname()[1]
+                self.held.setdefault('http', Held())
+                self.hub.log(f'HTTP API listening on http://{"127.0.0.1" if host != "0.0.0.0" else host}:'
+                             f'{self.http_port}', source='api')
+            except OSError as exc:
+                self.http_error = f'Could not listen on port {port}: {exc}'
+                self.hub.log(self.http_error, source='api', level='error')
+        self._status_changed()
+
+    async def _http_client(self, reader, writer):
+        status, payload = 400, {'ok': False, 'error': 'Bad request'}
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
+            lines = head.decode('latin-1').split('\r\n')
+            method, target, _version = lines[0].split(' ', 2)
+            headers = {}
+            for line in lines[1:]:
+                if ':' in line:
+                    key, value = line.split(':', 1)
+                    headers[key.strip().lower()] = value.strip()
+            length = int(headers.get('content-length', '0') or 0)
+            if length > HTTP_MAX_BODY or length < 0:
+                status, payload = 413, {'ok': False, 'error': 'Body too large'}
+            else:
+                body = await asyncio.wait_for(reader.readexactly(length), 5) if length else b''
+                status, payload = await self._http_route(method.upper(), target, headers, body)
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError):
+            pass
+        except Exception as exc:   # never let one bad request kill the listener
+            status, payload = 500, {'ok': False, 'error': f'Internal error: {exc}'}
+        data = json.dumps(payload, default=str).encode()
+        reason = {200: 'OK', 400: 'Bad Request', 401: 'Unauthorized', 404: 'Not Found',
+                  405: 'Method Not Allowed', 413: 'Payload Too Large', 500: 'Internal Server Error'}.get(status, 'OK')
+        try:
+            writer.write(f'HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n'
+                         f'Content-Length: {len(data)}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n'
+                         .encode() + data)
+            await writer.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+
+    async def _http_route(self, method: str, target: str, headers: dict, body: bytes) -> tuple[int, dict]:
+        path = target.split('?', 1)[0].rstrip('/') or '/'
+        token = self.hub.settings.api_token
+        given = headers.get('authorization', '')
+        given = given[7:].strip() if given.lower().startswith('bearer ') else headers.get('x-bridge-token', '')
+        if not token or not secrets.compare_digest(given, token):
+            return 401, {'ok': False, 'error': 'Send the token as "Authorization: Bearer <token>"'}
+        if path == '/v1/status':
+            if method != 'GET':
+                return 405, {'ok': False, 'error': 'Use GET'}
+            return 200, {'ok': True, **self.hub.snapshot(), 'scene': self.player.status()}
+        if not path.startswith('/v1/'):
+            return 404, {'ok': False, 'error': 'Try GET /v1/status or POST /v1/request'}
+        if method != 'POST':
+            return 405, {'ok': False, 'error': 'Use POST with a JSON body'}
+        try:
+            message = json.loads(body or b'{}')
+            if not isinstance(message, dict):
+                raise ValueError('Send a JSON object')
+        except ValueError as exc:
+            return 400, {'ok': False, 'error': f'Bad JSON: {exc}'}
+        kind = message.get('type') if path == '/v1/request' else path[4:]
+        if kind in ('subscribe', 'hello'):
+            return 400, {'ok': False, 'error': 'Events need the WebSocket API'}
+        try:
+            result = await self.handle('http', kind, message)
+            return 200, {'ok': True, 'type': kind, **(result or {})}
+        except (ValueError, LookupError, PermissionError, ConnectionError, SceneError, TimeoutError) as exc:
+            return 400, {'ok': False, 'type': kind, 'error': str(exc) or type(exc).__name__}
 
     # ------------------------------------------------------------------ OSC
     def _stop_osc(self):
@@ -479,6 +580,13 @@ class ExternalServer:
         raise ValueError('value must be a number or bool')
 
     @staticmethod
+    def _osc_address(text: str) -> str:
+        address = text.replace('-', ':').upper()
+        if len(address) == 12 and ':' not in address:
+            address = ':'.join(address[i:i + 2] for i in range(0, 12, 2))
+        return address
+
+    @staticmethod
     def _osc_output(parts: list[str]) -> str:
         """['pishock', hub, shocker, mode] or ['dglab', ADDRESS, ch] → public id."""
         if parts and parts[0] == 'dglab' and len(parts) == 3:
@@ -518,11 +626,10 @@ class ExternalServer:
             elif parts[1:3] == ['scene', 'signal'] and args:
                 self.player.signal(str(args[0]))
             elif parts[1:3] == ['sensor', 'light'] and len(parts) == 4 and args:
-                address = parts[3].replace('-', ':').upper()
-                if len(address) == 12:
-                    address = ':'.join(address[i:i + 2] for i in range(0, 12, 2))
-                self.hub.sensor_light(sensor_id(address), str(args[0]),
+                self.hub.sensor_light(sensor_id(self._osc_address(parts[3])), str(args[0]),
                                       str(args[1]) if len(args) > 1 and args[1] else None)
+            elif parts[1:3] == ['sensor', 'zero'] and len(parts) == 4:
+                self.hub.sensor_zero(sensor_id(self._osc_address(parts[3]), 'civet'))
         except (ValueError, LookupError, PermissionError, ConnectionError, SceneError, TimeoutError, IndexError) as exc:
             self._osc_complaint(address, exc)
 
@@ -552,9 +659,19 @@ class ExternalServer:
         try:
             while True:
                 topic, data = await events.get()
-                if topic.startswith('pawprint.') and isinstance(data, dict):
+                if topic.startswith('civet.') and isinstance(data, dict):
+                    base = '/bridge/civet/' + data['sensor'].split(':', 1)[1].replace(':', '')
+                    if topic == 'civet.pressure' and data.get('kpa') is not None:
+                        self._osc_send(target, base + '/pressure', float(data['kpa']))
+                    elif topic in ('civet.squeeze', 'civet.relax'):
+                        self._osc_send(target, base + '/squeeze', topic == 'civet.squeeze')
+                    elif topic == 'civet.status' and data.get('battery') is not None:
+                        self._osc_send(target, base + '/battery', int(data['battery']))
+                elif topic.startswith('pawprint.') and isinstance(data, dict):
                     base = '/bridge/pawprint/' + data['sensor'].split(':', 1)[1].replace(':', '')
-                    if topic == 'pawprint.button':
+                    if topic == 'pawprint.gesture':
+                        self._osc_send(target, base + '/gesture', str(data.get('gesture', '')))
+                    elif topic == 'pawprint.button':
                         self._osc_send(target, base + '/button', bool(data.get('pressed')))
                     elif topic == 'pawprint.motion':
                         self._osc_send(target, base + '/moving', bool(data.get('moving')))

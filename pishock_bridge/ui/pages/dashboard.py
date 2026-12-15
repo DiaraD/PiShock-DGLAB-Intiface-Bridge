@@ -5,14 +5,15 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from ...dglab_output import OPOSSUM, COYOTE3
+from ...dglab_output import OPOSSUM, COYOTE3, COYOTE2, OUTPUT_KINDS
 from ...dglab_pawprint import PAWPRINT, COLORS
+from ...dglab_civet import CIVET
 from ...dglab_patterns import replace_pattern, pattern_label
 from ...dglab_virtual import VIRTUAL_MODELS, dg_virtual_address
 from ...intiface import model_for, virtual_address
 from ...models import MODES, LOVENSE_MODELS
 from ..theme import C, F, S, MODE_COLOURS
-from ..widgets import Card, Chip, Switch, LevelBar, section_label
+from ..widgets import Card, Chip, Switch, LevelBar, Segmented, Stepper, section_label
 from ..waveform import MiniWave
 from .base import Page, responsive, wrap_label, link, SESSION_TEXT, channel_options
 
@@ -213,9 +214,19 @@ class DashboardPage(Page):
             if device.kind == PAWPRINT:
                 self._sensor_tile(card.body, address)
                 continue
+            if device.kind == CIVET:
+                self._civet_tile(card.body, address)
+                continue
             ttk.Button(card.actions, text='Edit waveforms', style='Ghost.TButton',
                        command=lambda a=address: self._edit(a)).pack(side='left')
-            if device.kind not in (OPOSSUM, COYOTE3):
+            if device.kind == COYOTE2:
+                swap_row = tk.Frame(card.body, bg=C.surface)
+                swap_row.pack(fill='x', pady=(0, S(8)))
+                swap = tk.BooleanVar(value=bool(app.settings.dglab_swap.get(address)))
+                Switch(swap_row, swap, command=lambda a=address, v=swap: app.set_dg_swap(a, v.get())).pack(side='left')
+                tk.Label(swap_row, text='Swap A/B (turn on if channel A plays on the B socket)', bg=C.surface,
+                         fg=C.muted, font=F.small).pack(side='left', padx=(S(8), 0))
+            if device.kind not in OUTPUT_KINDS:
                 wrap_label(card.body, 'Bluetooth connection only — output for this protocol version '
                                       'is not implemented, so no Intiface devices are created.', fill='x')
                 continue
@@ -287,25 +298,118 @@ class DashboardPage(Page):
         bar.pack(side='left', fill='x', expand=True)
         reading = tk.Label(mid, text='', bg=C.surface2, fg=C.faint, font=F.mono, anchor='e', width=30)
         reading.pack(side='left', padx=(S(10), 0))
-        note = tk.Label(tile, text='Press, release and motion go to scenes, API clients and OSC '
-                                   '(set those up on the Control page).', bg=C.surface2, fg=C.faint,
-                        font=F.small, justify='left', anchor='w')
+        gesture = tk.Label(top, text='', bg=C.surface2, fg=C.accent, font=F.small)
+        gesture.pack(side='left', padx=(S(8), 0))
+        options = app.settings.pawprint.get(address, {})
+        row = tk.Frame(tile, bg=C.surface2)
+        row.pack(fill='x', pady=(S(8), 0))
+        tk.Label(row, text='Motion sensitivity', bg=C.surface2, fg=C.faint, font=F.small).pack(side='left')
+        threshold = options.get('motion_threshold', 40)
+        current = 'high' if threshold <= 20 else ('low' if threshold >= 80 else 'medium')
+        Segmented(row, [('low', 'Low'), ('medium', 'Medium'), ('high', 'High')], current,
+                  lambda v, a=address: app.set_sensor_option('pawprint', a, 'motion_threshold',
+                                                             {'low': 80, 'medium': 40, 'high': 20}[v]),
+                  bg=C.surface2).pack(side='left', padx=(S(8), S(16)))
+        tk.Label(row, text='Long press', bg=C.surface2, fg=C.faint, font=F.small).pack(side='left')
+        long_var = tk.StringVar(value=f'{options.get("long_press_ms", 800) / 1000:g}')
+
+        def set_long(*_args, a=address, v=long_var):
+            try:
+                ms = round(float(v.get().replace(',', '.')) * 1000)
+            except ValueError:
+                return
+            if 300 <= ms <= 5000:
+                app.set_sensor_option('pawprint', a, 'long_press_ms', ms)
+        Stepper(row, long_var, 0.3, 5, 0.1, onchange=set_long, unit='s', width=4, bg=C.surface2,
+                fmt=lambda v: f'{v:.1f}').pack(side='left', padx=(S(8), 0))
+        note = tk.Label(tile, text='Press, release, single/double/long press and motion go to scenes, API '
+                                   'clients and OSC (set those up on the Control page).', bg=C.surface2,
+                        fg=C.faint, font=F.small, justify='left', anchor='w')
         note.pack(fill='x', pady=(S(6), 0))
         note.bind('<Configure>', lambda e: note.configure(wraplength=max(S(120), e.width - S(4))))
-        self.sensor_tiles[address] = {'button': button, 'motion': motion, 'battery': battery, 'bar': bar,
-                                      'reading': reading}
+        self.sensor_tiles[address] = {'kind': 'pawprint', 'button': button, 'motion': motion, 'battery': battery,
+                                      'bar': bar, 'reading': reading, 'gesture': gesture}
+
+    def _civet_tile(self, parent, address):
+        app = self.app
+        tile = tk.Frame(parent, bg=C.surface2, padx=S(12), pady=S(10))
+        tile.pack(fill='x')
+        top = tk.Frame(tile, bg=C.surface2)
+        top.pack(fill='x')
+        value = tk.Label(top, text='— kPa', bg=C.surface2, fg=C.faint, font=F.title, width=10, anchor='w')
+        value.pack(side='left')
+        state = Chip(top, bg=C.surface2)
+        state.pack(side='left', padx=(S(8), 0))
+        battery = tk.Label(top, text='', bg=C.surface2, fg=C.muted, font=F.small)
+        battery.pack(side='left', padx=(S(8), 0))
+        ttk.Button(top, text='Zero', style='Small.TButton',
+                   command=lambda a=address: app.sensor_zero(a)).pack(side='right')
+        graph = tk.Canvas(tile, height=S(60), bg=C.graph_bg, highlightthickness=0)
+        graph.pack(fill='x', pady=(S(8), 0))
+        row = tk.Frame(tile, bg=C.surface2)
+        row.pack(fill='x', pady=(S(8), 0))
+        tk.Label(row, text='Squeeze at', bg=C.surface2, fg=C.faint, font=F.small).pack(side='left')
+        squeeze = tk.StringVar(value=f'{app.settings.civet.get(address, {}).get("squeeze_kpa", 10):g}')
+
+        def set_squeeze(*_args, a=address, v=squeeze):
+            try:
+                kpa = round(float(v.get().replace(',', '.')), 1)
+            except ValueError:
+                return
+            if 1 <= kpa <= 200:
+                app.set_sensor_option('civet', a, 'squeeze_kpa', kpa)
+        Stepper(row, squeeze, 1, 200, 1, onchange=set_squeeze, unit='kPa', width=5, bg=C.surface2).pack(
+            side='left', padx=(S(8), 0))
+        note = tk.Label(tile, text='Pressure, squeeze and relax go to scenes (e.g. “follow” to map pressure onto '
+                                   'an output), API clients and OSC.', bg=C.surface2, fg=C.faint, font=F.small,
+                        justify='left', anchor='w')
+        note.pack(fill='x', pady=(S(6), 0))
+        note.bind('<Configure>', lambda e: note.configure(wraplength=max(S(120), e.width - S(4))))
+        self.sensor_tiles[address] = {'kind': 'civet', 'value': value, 'state': state, 'battery': battery,
+                                      'graph': graph}
+
+    def _draw_civet(self, tile, info, live):
+        graph = tile['graph']
+        graph.delete('all')
+        w = max(graph.winfo_width(), S(200))
+        h = max(graph.winfo_height(), S(60))
+        threshold = self.app.settings.civet.get(self._address_of(tile), {}).get('squeeze_kpa', 10)
+        history = list(info.get('history', ())) if live else []
+        top = max([threshold * 1.5, 5.0, *history])
+        y = h - h * threshold / top
+        graph.create_line(0, y, w, y, fill=C.warning, dash=(3, 3))
+        if len(history) >= 2:
+            step = w / (len(history) - 1)
+            points = []
+            for i, kpa in enumerate(history):
+                points += [i * step, h - h * max(0.0, kpa) / top]
+            graph.create_line(*points, fill=C.accent, width=2)
+
+    def _address_of(self, tile):
+        return next((a for a, t in self.sensor_tiles.items() if t is tile), '')
 
     def refresh_sensors(self):
         for address, tile in getattr(self, 'sensor_tiles', {}).items():
             info = self.app.sensors.get(address, {})
             live = info.get('connected') and self.app.dg_status.get(address) == 'Connected'
+            battery = info.get('battery')
+            tile['battery'].configure(text=f'Battery {battery}%' if live and battery is not None else '')
+            if tile['kind'] == 'civet':
+                fresh = live and info.get('kpa') is not None and time.monotonic() - info.get('reading_time', 0) <= 1.5
+                tile['value'].configure(text=f'{info["kpa"]:.1f} kPa' if fresh else '— kPa',
+                                        fg=C.text if fresh else C.faint)
+                tile['state'].set('Squeeze' if fresh and info.get('squeezing') else ('Relaxed' if fresh else 'Offline'),
+                                  'warn' if fresh and info.get('squeezing') else ('ok' if fresh else 'off'))
+                self._draw_civet(tile, info, fresh)
+                continue
+            last = info.get('gesture')
+            tile['gesture'].configure(text=f'{last[0]} press' if live and last and time.monotonic() - last[1] < 2.5
+                                      else '')
             pressed = bool(live and info.get('pressed'))
             tile['button'].configure(text='● Pressed' if pressed else ('○ Released' if live else 'Button'),
                                      fg=C.accent if pressed else (C.text if live else C.faint))
             moving = bool(live and info.get('moving'))
             tile['motion'].configure(text='Moving' if moving else 'Still', fg=C.warning if moving else C.faint)
-            battery = info.get('battery')
-            tile['battery'].configure(text=f'Battery {battery}%' if live and battery is not None else '')
             raw = info.get('reading') if live else None
             fresh = raw and time.monotonic() - info.get('reading_time', 0) <= 1.5
             tile['bar'].set(round(raw['acceleration'] / 2.55) if fresh else 0, C.warning)

@@ -3,24 +3,26 @@
 A **Windows 10/11 desktop app** that connects PiShock shockers (via the PiShock cloud API) and DG-LAB controllers and sensors (via Bluetooth LE) to the programs that drive them:
 
 - **Intiface Central** — every output shows up as its own device, so apps such as **OSC Goes Brrr** can select and drive each one separately.
-- **Anything else** — a local **WebSocket API** and **OSC** let a scene player, a game, TouchDesigner, VRChat or your own script set levels, send pulses, switch waveforms and receive events.
-- **Scenes** — the bridge can play a written sequence of steps itself, including waiting for the DG-LAB **Pawprint** button.
+- **Anything else** — a local **WebSocket API**, plain **HTTP** and **OSC** let a scene player, a game, Streamer.bot, TouchDesigner, VRChat or your own script set levels, send pulses, switch waveforms and receive events.
+- **Scenes** — the bridge can play a written sequence of steps itself (with an editor in the app), including waiting for the DG-LAB **Pawprint** button or reacting to **Civet** pressure.
 
 | Hardware | How it connects | Appears in Intiface as (default) |
 |---|---|---|
 | PiShock shocker | PiShock cloud WebSocket | Up to 3 devices: Vibration (Lovense Hush), Beep (Lush), Shock (Domi) |
 | DG-LAB Opossum vibration controller (V1) | Bluetooth LE | Channel A + Channel B (Lovense Ambi each) |
 | DG-LAB Coyote 3.0 e-stim | Bluetooth LE | Channel A + Channel B (Lovense Domi each) |
-| DG-LAB Coyote 2.0 | Bluetooth LE (connect only) | Not exposed — output protocol not implemented |
-| DG-LAB Pawprint button sensor (PPS) | Bluetooth LE | Not an output: button, motion and battery go to scenes, the API and OSC |
+| DG-LAB Coyote 2.0 e-stim | Bluetooth LE | Channel A + Channel B (Lovense Domi each) — new in 0.5.0, see *Coyote 2.0* below |
+| DG-LAB Pawprint button sensor (PPS) | Bluetooth LE | Not an output: button, gestures, motion and battery go to scenes, the API and OSC |
+| DG-LAB Civet edging sensor | Bluetooth LE | Not an output: pressure (kPa), squeeze/relax and battery go to scenes, the API and OSC |
 
 The Lovense names are **compatibility labels only**. Each output has its own stable address, and on the **Intiface** page you can choose which Lovense model it shows as.
 
 **New in 0.5.0:**
-- The bridge is now a hub with Intiface as one way in: a **WebSocket API** and **OSC** for other programs ([docs/API.md](docs/API.md)), with per-output *Allow external control* switches (off by default).
-- A **scene player** with ramps, pulses, waveform changes, random waits, loops, signals and Pawprint waits ([docs/SCENES.md](docs/SCENES.md)).
-- **DG-LAB Pawprint** support: pair it like a controller; the Dashboard shows the button, motion and battery, and scenes, API clients and OSC receive the events.
+- The bridge is now a hub with Intiface as one way in: a **WebSocket API**, **HTTP** and **OSC** for other programs ([docs/API.md](docs/API.md)), with per-output *Allow external control* switches (off by default).
+- A **scene player** with ramps, pulses, waveform changes, random waits, loops, signals, Pawprint and Civet waits, and *follow* (a sensor steering an output) ([docs/SCENES.md](docs/SCENES.md)), plus a **scene editor** in the app.
+- New devices: **Coyote 2.0** output, **Pawprint** (press, single/double/long press, motion) and **Civet** (pressure).
 - New **Control** and **Scenes** pages, a *Connect at launch* option, and `--headless` mode.
+- A hands-on [test checklist](docs/TEST_CHECKLIST.md) for trying everything with real hardware.
 
 See [CHANGELOG.md](CHANGELOG.md).
 
@@ -41,7 +43,7 @@ The Dashboard shows a three-step checklist until something is configured.
 
 1. **Intiface page** — in Intiface Central, enable the Device WebSocket Server. Under *Manage Websocket Devices*, add protocol `lovense` with Device Address **`LVSDevice`** (exactly that). Click **Test connection**; it registers a temporary, non-physical device for a few seconds and never sends output.
 2. **PiShock page** (optional) — enter your username and API key, then **Save** and **Connect**. The key is encrypted with Windows DPAPI and never logged. Select a shocker and switch on the outputs to expose; **Test beep** confirms you have the right ID.
-3. **DG-LAB devices page** (optional) — put the controller in pairing mode (Opossum: press power five times; Coyote 3.0: switch it on; Pawprint: switch it on) and close the DG-LAB phone app. Click **Scan**, select it, then **Remember & connect**. Remembered devices reconnect by themselves later. A Pawprint named `47L120100` has old firmware; update it in the DG-LAB app first.
+3. **DG-LAB devices page** (optional) — put the device in pairing mode (Opossum: press power five times; Coyote 3.0 / 2.0 and Pawprint: switch it on; Civet: press power five times until the Bluetooth icon is yellow) and close the DG-LAB phone app. Click **Scan**, select it, then **Remember & connect**. Remembered devices reconnect by themselves later. A Pawprint named `47L120100` has old firmware; update it in the DG-LAB app first.
 4. Switch on **Expose** for each DG-LAB channel you want in Intiface.
 5. **Control page** (optional) — to let other programs in, switch on *Allow external control* for the outputs they may use, then turn on the WebSocket API and/or OSC.
 
@@ -52,8 +54,8 @@ The Dashboard shows a three-step checklist until something is configured.
 - **DG-LAB devices** — remembered controllers (reconnect, rename, forget, auto-reconnect), pairing and scan comparison.
 - **Waveforms** — laid out like the DG-LAB app (details below).
 - **Intiface** — the Device WebSocket address, connection test, setup checklist, and every virtual device with its address, live state and a **Shows as** drop-down.
-- **Control** — *Allow external control* per output, the WebSocket API (port, token, connected clients), OSC (ports, hold time, VRChat avatar-parameter map), LAN access, and *Release all external*.
-- **Scenes** — play, stop and signal scene files; *Add examples*; a short step reference.
+- **Control** — *Allow external control* per output, the WebSocket API (port, token, connected clients), HTTP (port, curl example), OSC (ports, hold time, VRChat avatar-parameter map), LAN access, and *Release all external*.
+- **Scenes** — play, stop and signal scene files; an editor with live checking, step templates and ID lists; *Add examples*; a short step reference.
 - **Activity log** — filter by *Problems*, *PiShock*, *DG-LAB*, *Intiface* or *API · OSC · Scenes*. Credentials are never logged.
 - **Settings** (bottom of the sidebar) — PiShock timing & limits with *Reset to defaults*, *Connect to PiShock when the app starts*, the theme (dark/light), and the folder holding `settings.json` and `bridge.log`.
 
@@ -65,7 +67,9 @@ How it fits together:
 - **Allow external control** (Control page) is separate from **Expose** (Intiface). Both are off by default.
 - All PiShock rules still apply to every source, and the bridge still never sends an automatic STOP.
 - The API and OSC listen on this PC only unless you allow your network. The API needs a token (shown on the Control page; it is stored in `settings.json`). OSC has no password.
-- **Pawprint:** the bridge runs it in raw sensor mode (100 ms reports) and turns that into *press*, *release*, *motion* and *battery* events. Scenes can wait for them; API clients and OSC receive them. Its shoulder light can be set from the Dashboard, a scene or the API.
+- **Pawprint:** the bridge runs it in raw sensor mode (100 ms reports) and turns that into *press*, *release*, *single/double/long press*, *motion* and *battery* events. Motion sensitivity and long-press time are set on its Dashboard tile. Scenes can wait for the events; API clients and OSC receive them. Its shoulder light can be set from the Dashboard, a scene or the API.
+- **Civet:** pressure in kPa every 100 ms, with *squeeze* (at the *Squeeze at* threshold on its Dashboard tile) and *relax* events; *Zero* takes the current pressure as zero. Scenes can wait for squeezes or pressure levels, or let the pressure steer an output with *follow*.
+- **Coyote 2.0:** works like the Coyote 3.0 (Expose, waveforms including the official Coyote ones, *Strength at 100 %* in the same units as the DG-LAB app). It takes one pulse set per 100 ms, so each waveform's four 25 ms slots are averaged. DG-LAB's published documents disagree about which socket is A and which is B; if they come out reversed, turn on *Swap A/B* on its Dashboard card.
 - **Headless:** `python main.py --headless [--pishock] [--play <scene>]` runs the same hub without a window, with the app's settings. (The packaged `.exe` is a windowed program, so in headless mode it writes only to `bridge.log`; run it from Python to see the console.)
 
 Full reference: [docs/API.md](docs/API.md) (WebSocket API and OSC) and [docs/SCENES.md](docs/SCENES.md). Examples: [`examples/api_client.py`](examples/api_client.py) and [`examples/scenes/`](examples/scenes).
@@ -123,16 +127,19 @@ The official waveforms reproduce DG-LAB's frames exactly: the same frequency and
 | API/OSC: "Could not listen on port …" | Another program uses that port; pick another on the Control page. |
 | Scene: "unknown output" | The scene's output IDs don't match your devices; use *Copy IDs* on the Control page. |
 | Pawprint pairs but shows no presses | Check its firmware (`47L120300` is V1.1); close the DG-LAB phone app; click *Reconnect*. |
+| Coyote 2.0: channel A plays on the B socket | Turn on *Swap A/B* on its Dashboard card. |
+| Coyote 2.0: connects but nothing is felt | Raise *Strength at 100 %*; check the log for write errors. Please report it — the 2.0 driver follows the published protocol but hasn't been tried on hardware. |
+| Civet reads a constant offset | Click *Zero* on its Dashboard tile with no pressure applied. |
 
 ## Verification status
 
-- **Automated tests: 168 passed.** They cover the WebSocket API end to end (token, permissions, levels, pulses, vibration freshness, release on disconnect), OSC in and out, scenes (Pawprint waits, timeouts, signals, loops, permission checks), the Pawprint protocol through the Bluetooth manager with a fake link, all 24 official Coyote waveforms byte-for-byte, the zero rules, "Shows as" re-registration, and 8 GUI tests driving the real window.
+- **Automated tests: 175 passed.** They cover the WebSocket and HTTP APIs end to end (token, permissions, levels, pulses, vibration freshness, release on disconnect), OSC in and out, scenes (Pawprint and Civet waits, gestures, follow, timeouts, signals, loops, permission checks), the Pawprint, Civet and Coyote 2.0 protocols (the latter through the Bluetooth manager with a fake link), all 24 official Coyote waveforms byte-for-byte, the zero rules, "Shows as" re-registration, and 9 GUI tests driving the real window (including the scene editor).
 - Developed on Linux with headless stand-ins for Tk and `websockets`. Your Windows build has since passed the 0.3.0 suite with real Tk; `build_windows.bat` re-runs everything with the real libraries.
-- Not verified on real PiShock or DG-LAB hardware (including the Pawprint) or a real Intiface installation.
+- Not verified on real PiShock or DG-LAB hardware (including the Pawprint, Civet and Coyote 2.0) or a real Intiface installation — see [docs/TEST_CHECKLIST.md](docs/TEST_CHECKLIST.md).
 
 ## Protocol and data sources
 
-- [DG-LAB Pawprint protocol](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/paw-prints/README.md) · [Opossum](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/opossum-vibrate-controller/README.md) · [Coyote 3.0](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/coyote/v3/README.md) · [Coyote 2.0](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/coyote/v2/README.md)
+- [DG-LAB Pawprint protocol](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/paw-prints/README.md) · [Civet](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/civet-edging-sensor/README.md) · [Opossum](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/opossum-vibrate-controller/README.md) · [Coyote 3.0](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/coyote/v3/README.md) · [Coyote 2.0](https://github.com/dungeonlab-open/dglab-bluetooth-protocol/blob/main/coyote/v2/README.md)
 - [DG-LAB official waveform data (dglab-kit-python, GPL-3.0)](https://github.com/dungeonlab-open/dglab-kit-python)
 - [Buttplug Lovense protocol](https://buttplug.io/stpihkal/protocols/lovense/) · Buttplug device config (single-vibrator Lovense models)
 
@@ -141,9 +148,9 @@ The official waveforms reproduce DG-LAB's frames exactly: the same frequency and
 | Path | Purpose |
 |---|---|
 | `pishock_bridge/ui/` | Interface: `app.py` (window, events, persistence), `pages/` (one module per page), `widgets.py`, `waveform.py` (tiles, preview, step editor), `theme.py` |
-| `pishock_bridge/hub/` | The hub: `core.py` (devices, live state, permissions), `server.py` (WebSocket API, OSC), `scenes.py` (scene player), `osc.py`, `bus.py` (events), `ids.py` |
+| `pishock_bridge/hub/` | The hub: `core.py` (devices, live state, permissions), `server.py` (WebSocket API, HTTP, OSC), `scenes.py` (scene player and files), `osc.py`, `bus.py` (events), `ids.py` |
 | `pishock_bridge/mixer.py` | Highest-level-wins mixing of control sources for PiShock |
-| `pishock_bridge/dglab_pawprint.py` | Pawprint protocol and sensor session |
+| `pishock_bridge/dglab_pawprint.py`, `dglab_civet.py` | Pawprint and Civet protocols and sensor sessions |
 | `pishock_bridge/headless.py` | `main.py --headless` |
 | `pishock_bridge/gui.py` | Entry point kept for `main.py` / PyInstaller |
 | `pishock_bridge/pishock.py`, `controller.py` | PiShock cloud broker and command policy |

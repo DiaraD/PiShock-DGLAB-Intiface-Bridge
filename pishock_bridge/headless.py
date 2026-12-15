@@ -42,8 +42,8 @@ def main(argv: list[str] | None = None) -> int:
         say(warning, level='warn')
     hub.start()
     server = hub.ensure_server(force=True)
-    if not settings.api_enabled and not settings.osc_enabled:
-        say('API and OSC are both off (turn them on in the app under Control); '
+    if not (settings.api_enabled or settings.osc_enabled or settings.http_enabled):
+        say('API, HTTP and OSC are all off (turn them on in the app under Control); '
             'only Intiface and --play scenes will work', level='warn')
 
     if args.pishock or settings.pishock_autoconnect:
