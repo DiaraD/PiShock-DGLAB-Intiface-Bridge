@@ -1,0 +1,32 @@
+# Relay configuration (copy to relay.toml and fill in). Every output the relay
+# may drive needs a ceiling: the relay clamps every write to it.
+
+# --- Open WebUI (the Master model) ---
+openwebui_url = "http://localhost:3000"
+api_key = "sk-..."                       # Open WebUI: Settings > Account > API keys
+master_model_id = "master"               # the model id as Open WebUI lists it
+chat_title = "Session"
+chat_poll_s = 1.0                        # a stop word typed in the chat lands within this
+
+# --- Bridge (v0.5.0 WebSocket API, Control page) ---
+bridge_ws_url = "ws://127.0.0.1:54830"
+bridge_token = ""
+
+# --- Devices (ids from "Copy IDs" on the bridge's Control page) ---
+beacon = "pawprint:AA:BB:CC:DD:EE:06"
+civet = ""
+level_outputs = ["dglab:AA:BB:CC:DD:EE:FF:A"]
+pulse_output = "pishock:12345:67890:shock"
+pulse_intensity = 10                     # percent, default when the Master gives none
+pulse_seconds = 0.3                      # the stop test showed 300 ms is honoured
+pulse_min_interval_s = 10.0
+
+[buttons]
+B1 = "pawprint:AA:BB:CC:DD:EE:01"         # stop
+B2 = "pawprint:AA:BB:CC:DD:EE:02"         # response / check-in
+B3 = "pawprint:AA:BB:CC:DD:EE:03"
+B4 = "pawprint:AA:BB:CC:DD:EE:04"
+
+[ceilings]                               # percent, per output
+"dglab:AA:BB:CC:DD:EE:FF:A" = 40
+"pishock:12345:67890:shock" = 15

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased: relay (steps 1–2 of 6)
+
+- New `relay/` package: the console between the bridge and the Master model (see RELAY.md).
+- **State machine (`relay/core.py`)**, all local and independent of the model:
+  - stop on B1, chat stop words, missed check-ins, B1/B2 silence or disconnect, or bridge loss
+  - pause on bursts, sustained tension, other sensors dropping, or the Master's request
+  - random check-ins; ceilings on every write; pulses capped and spaced
+  - resume only on the participant's full-sentence confirmation
+  - defaults when the Master is silent; fail-safe on internal errors
+- **Open WebUI conductor (`relay/chat.py`)**: creates the session chat, writes context lines, triggers and reads the Master's reply, and notices what the participant types. It supports both server-side and tree write modes and picks one automatically.
+- **Reply grammar (`relay/commands.py`)** as in the spec; unknown parts are logged, never fatal.
+- `python -m relay check-chat` and `python -m relay demo` (mock bridge).
+- 35 tests, including a fake Open WebUI for both write modes.
+
 ## 0.5.0 — 2026-12-15
 
 ### A hub, not only an Intiface bridge

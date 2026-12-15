@@ -7,3 +7,5 @@ dist/
 *.dpapi
 settings.json
 *.log
+relay.toml
+relay_sessions/

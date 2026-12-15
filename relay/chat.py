@@ -1,0 +1,211 @@
+"""Open WebUI conductor: the session chat is the console screen.
+
+The relay creates one chat bound to the Master model, writes its context
+lines into it, triggers the Master's reply and reads it back from the saved
+chat. It also notices what the participant types into that chat in the web
+UI, and the replies the web UI itself triggers for those messages.
+
+Two ways of writing into a chat exist, depending on the Open WebUI version
+(docs.openwebui.com, "Chats" and "Backend-Controlled API Flow"):
+
+* ``server``: /api/chat/completions with ``chat_id``, ``parent_id``,
+  ``user_message``, ``id`` and ``session_id``; the server inserts the user
+  message and the reply placeholder itself.
+* ``tree``: the relay inserts the user message and the placeholder into the
+  chat's message tree (POST /api/v1/chats/{id}), then calls
+  /api/chat/completions with ``chat_id``, ``id`` and the full ``messages``.
+
+``mode="auto"`` tries ``server`` once, checks that the message landed, and
+otherwise uses ``tree`` for the rest of the session. ``python -m relay
+check-chat`` reports which one your server needs.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+from .config import RelayConfig
+
+
+class ChatError(RuntimeError):
+    pass
+
+
+class OpenWebUIConductor:
+    def __init__(self, cfg: RelayConfig, mode: str = "auto", reply_poll_s: float = 0.25,
+                 reply_wait_s: float = 60.0):
+        if mode not in ("auto", "server", "tree"):
+            raise ValueError("mode must be auto, server or tree")
+        self.base = cfg.openwebui_url.rstrip("/")
+        self.key = cfg.api_key
+        self.model = cfg.master_model_id
+        self.title = cfg.chat_title
+        self.mode = mode
+        self.reply_poll_s = reply_poll_s
+        self.reply_wait_s = reply_wait_s
+        self.chat_id: str | None = None
+        self.session_id = str(uuid.uuid4())
+        self.seen: set[str] = set()       # message ids already handled
+        self.own: set[str] = set()        # ids the relay wrote or whose reply it asked for
+        self._lock = asyncio.Lock()       # one writer at a time (tree mode rewrites the chat)
+        self.last_latency: float | None = None
+
+    # ------------------------------------------------------------ HTTP
+    def _request(self, method: str, path: str, body: dict | None = None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        request = urllib.request.Request(self.base + path, data=data, method=method, headers={
+            "Authorization": f"Bearer {self.key}", "Content-Type": "application/json",
+            "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read()[:300].decode("utf-8", "replace")
+            raise ChatError(f"{method} {path}: HTTP {exc.code} {detail}") from None
+        except urllib.error.URLError as exc:
+            raise ChatError(f"{method} {path}: {exc.reason}") from None
+        return json.loads(raw) if raw.strip() else None
+
+    async def _call(self, method: str, path: str, body: dict | None = None):
+        return await asyncio.to_thread(self._request, method, path, body)
+
+    async def _chat(self) -> dict:
+        record = await self._call("GET", f"/api/v1/chats/{self.chat_id}")
+        if not isinstance(record, dict) or "chat" not in record:
+            raise ChatError("unexpected chat record")
+        chat = record["chat"]
+        chat.setdefault("history", {"messages": {}, "currentId": None})
+        chat["history"].setdefault("messages", {})
+        return chat
+
+    # ------------------------------------------------------------ tree helpers
+    @staticmethod
+    def _path(chat: dict, leaf: str | None) -> list[dict]:
+        messages, out = chat["history"]["messages"], []
+        while leaf and leaf in messages:
+            out.append(messages[leaf])
+            leaf = messages[leaf].get("parentId")
+        return list(reversed(out))
+
+    def _add(self, chat: dict, message: dict) -> None:
+        history = chat["history"]
+        parent = message.get("parentId")
+        if parent and parent in history["messages"]:
+            children = history["messages"][parent].setdefault("childrenIds", [])
+            if message["id"] not in children:
+                children.append(message["id"])
+        message.setdefault("childrenIds", [])
+        history["messages"][message["id"]] = message
+        chat.setdefault("messages", []).append(message)
+
+    def _user_message(self, text: str, parent: str | None, child: str | None = None) -> dict:
+        return {"id": str(uuid.uuid4()), "parentId": parent, "childrenIds": [child] if child else [],
+                "role": "user", "content": text, "timestamp": int(time.time()), "models": [self.model]}
+
+    def _placeholder(self, assistant_id: str, parent: str) -> dict:
+        return {"id": assistant_id, "parentId": parent, "childrenIds": [], "role": "assistant",
+                "content": "", "done": False, "model": self.model, "modelName": self.model,
+                "modelIdx": 0, "timestamp": int(time.time())}
+
+    async def _save(self, chat: dict) -> None:
+        await self._call("POST", f"/api/v1/chats/{self.chat_id}", {"chat": chat})
+
+    # ------------------------------------------------------------ conductor API
+    async def start(self) -> None:
+        now = int(time.time())
+        body = {"chat": {"title": self.title, "models": [self.model], "messages": [],
+                         "history": {"messages": {}, "currentId": None}, "timestamp": now * 1000}}
+        record = await self._call("POST", "/api/v1/chats/new", body)
+        self.chat_id = (record or {}).get("id")
+        if not self.chat_id:
+            raise ChatError("Open WebUI did not return a chat id")
+
+    async def post(self, text: str) -> None:
+        """A relay line in the chat, without asking the Master to reply."""
+        async with self._lock:
+            chat = await self._chat()
+            message = self._user_message(text, chat["history"].get("currentId"))
+            self._add(chat, message)
+            chat["history"]["currentId"] = message["id"]
+            await self._save(chat)
+            self.own.add(message["id"])
+            self.seen.add(message["id"])
+
+    async def decide(self, line: str) -> str | None:
+        """Write the context line, trigger the Master, return its finished reply."""
+        started = time.perf_counter()
+        async with self._lock:
+            assistant_id = await self._push(line)
+        deadline = time.perf_counter() + self.reply_wait_s
+        while time.perf_counter() < deadline:
+            await asyncio.sleep(self.reply_poll_s)
+            message = (await self._chat())["history"]["messages"].get(assistant_id)
+            if message and message.get("done") and (message.get("content") or message.get("error")):
+                self.seen.add(assistant_id)
+                self.last_latency = time.perf_counter() - started
+                return message.get("content") or None
+        return None
+
+    async def _push(self, line: str) -> str:
+        chat = await self._chat()
+        leaf = chat["history"].get("currentId")
+        assistant_id = str(uuid.uuid4())
+        if self.mode in ("auto", "server"):
+            user = self._user_message(line, leaf, assistant_id)
+            body = {"model": self.model, "chat_id": self.chat_id, "parent_id": leaf, "id": assistant_id,
+                    "user_message": {k: user[k] for k in ("id", "role", "content", "parentId", "timestamp")},
+                    "messages": [{"role": "user", "content": line}], "session_id": self.session_id,
+                    "stream": False}
+            await self._call("POST", "/api/chat/completions", body)
+            if user["id"] in (await self._chat())["history"]["messages"]:
+                self.mode = "server"
+                self.own.update((user["id"], assistant_id))
+                self.seen.add(user["id"])
+                return assistant_id
+            if self.mode == "server":
+                raise ChatError("the server did not store the message (try mode 'tree')")
+            self.mode = "tree"
+            chat = await self._chat()
+            leaf = chat["history"].get("currentId")
+        user = self._user_message(line, leaf, assistant_id)
+        self._add(chat, user)
+        self._add(chat, self._placeholder(assistant_id, user["id"]))
+        chat["history"]["currentId"] = assistant_id
+        await self._save(chat)
+        self.own.update((user["id"], assistant_id))
+        self.seen.add(user["id"])
+        history = [{"role": m["role"], "content": m.get("content", "")}
+                   for m in self._path(chat, user["id"]) if m.get("content")]
+        body = {"model": self.model, "chat_id": self.chat_id, "id": assistant_id, "messages": history,
+                "session_id": self.session_id, "stream": False,
+                "background_tasks": {"title_generation": False, "tags_generation": False,
+                                     "follow_up_generation": False}}
+        await self._call("POST", "/api/chat/completions", body)
+        return assistant_id
+
+    async def poll(self) -> list[tuple[str, str]]:
+        """New messages from the web UI: what the participant typed, and finished
+        replies the web UI triggered for them."""
+        if not self.chat_id:
+            return []
+        messages = (await self._chat())["history"]["messages"].values()
+        out = []
+        for message in sorted(messages, key=lambda m: m.get("timestamp", 0)):
+            mid = message.get("id")
+            if not mid or mid in self.seen or mid in self.own:
+                continue
+            if message.get("role") == "user":
+                self.seen.add(mid)
+                out.append(("user", message.get("content", "")))
+            elif message.get("role") == "assistant" and message.get("done"):
+                self.seen.add(mid)
+                if message.get("content"):
+                    out.append(("assistant", message["content"]))
+        return out
+
+    async def close(self) -> None:
+        return None
