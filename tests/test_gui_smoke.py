@@ -97,7 +97,7 @@ def window(tmp_path, monkeypatch):
 def test_pages_build_and_navigate(window):
     app = window
     assert set(app.pages) == {'dashboard', 'pishock', 'dglab', 'waveforms', 'intiface', 'control', 'scenes',
-                              'log', 'settings'}
+                              'voice', 'log', 'settings'}
     for name in app.pages:
         app.show_page(name)
         pump(app.root)
@@ -478,3 +478,51 @@ def test_scene_editor_http_card_civet_and_coyote2_tiles(tmp_path, monkeypatch):
             app.close()
         except tk.TclError:
             pass
+
+
+def test_voice_page_install_settings_voices_and_audio_events(window, tmp_path):
+    import sys
+    from test_play_install import Fakes
+    from pishock_bridge.play.install import Installer
+    app = window
+    fakes = Fakes()
+    app._voice_installer = Installer(tmp_path / 'voice', run=fakes.run, download=fakes.download, gpu=fakes.gpu,
+                                     reference=fakes.reference)
+    app.show_page('voice')
+    page = app.pages['voice']
+    page.installer = app._voice_installer
+    page.refresh()
+    pump(app.root)
+    assert 'Not installed' in page.install_text.get()
+    assert str(page.install_button['state']) == 'normal' and str(page.repair_button['state']) == 'disabled'
+    page.start_install(False)
+    deadline = time.monotonic() + 5
+    while not page.job.done.is_set() and time.monotonic() < deadline:
+        pump(app.root, 50)
+    pump(app.root, 500)
+    assert page.job.error is None, page.job.lines[-5:]
+    assert 'Installed' in page.install_text.get() and 'RTX 4090' in page.install_text.get()
+    play = load_settings().play
+    assert play['enabled'] and play['engine'] == 'chatterbox' and play['offline'] and 'blend' in play['voices']
+    assert app.hub.audio is not None                       # speech started (its worker can't run here: degrades)
+    assert str(page.install_button['state']) == 'disabled' and str(page.repair_button['state']) == 'normal'
+    # settings: invalid values are refused, valid ones saved and applied
+    assert not app.apply_play_settings(output='earbuds')
+    assert page.apply(output='headphones') and load_settings().play['output'] == 'headphones'
+    page._new_voice('warm', {'reference_wav': str(tmp_path / 'warm.wav')})
+    assert set(load_settings().play['voices']) == {'blend', 'warm'}
+    pump(app.root)
+    names = [w.cget('text') for row in page.voice_rows.winfo_children() for w in row.winfo_children()
+             if isinstance(w, tk.Widget) and w.winfo_class() == 'TLabel']
+    assert any('blend' in n for n in names) and any('warm' in n for n in names)
+    page.apply(default_voice='warm')
+    page.remove_voice('warm')
+    assert set(load_settings().play['voices']) == {'blend'} and load_settings().play['default_voice'] == 'blend'
+    # microphone events reach the page
+    app.hub.bus.publish('hear.level', {'db': -35.0, 'muted': False})
+    app.hub.bus.publish('hear.text', {'text': 'I am still here.'})
+    pump(app.root, 300)
+    assert page.level_text.cget('text') == '-35 dB' and 'still here' in page.heard.get()
+    page.speak()                                           # never raises, even without a working voice
+    page.apply(enabled=False)
+    assert app.hub.audio is None

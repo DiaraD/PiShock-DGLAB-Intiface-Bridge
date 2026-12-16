@@ -3,8 +3,9 @@
     python -m pishock_bridge.play audition [--engine chatterbox] [--python PATH] [--mic]
     python -m pishock_bridge.play check            which engines the speech environment has
     python -m pishock_bridge.play make-cues        regenerate the three cue WAVs
-    python -m pishock_bridge.play make-reference   record the Kokoro voice blend as a reference
+    python -m pishock_bridge.play make-reference   record a Kokoro voice (or blend) as a reference
                                                    clip for Chatterbox (keeps the same voice)
+    python -m pishock_bridge.play install [--repair]   the same install as the Voice page's button
 
 Settings come from the "play" section of the bridge's settings.json; options
 here override them for this run only.
@@ -16,7 +17,6 @@ import json
 import queue
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -137,34 +137,37 @@ def check(args) -> int:
 
 
 def make_reference(args) -> int:
-    """Speak a neutral ~10 s passage with the Kokoro blend and save it as Chatterbox's voice reference."""
+    """Speak a neutral ~10 s passage with Kokoro and save it as a voice reference for Chatterbox."""
+    from .install import InstallError, record_reference
+    from .player import worker_env
     cfg = load_config(args)
     out = Path(args.out).resolve()
-    text = ("Good. Settle in and listen to me. We'll take this slowly, one step at a time. "
-            "When I tell you to press, you press. When I tell you to hold, you hold. "
-            "You're doing well so far, so let's keep it that way.")
-    with tempfile.TemporaryDirectory() as tmp:
-        from .player import worker_path
-        proc = subprocess.Popen([cfg.python, str(worker_path()), "tts", "--engine", "kokoro",
-                                 "--voice", cfg.voice, "--outdir", tmp],
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        ready = json.loads(proc.stdout.readline() or "{}")
-        if not ready.get("ready"):
-            print(f"Kokoro is not available: {ready.get('error')}")
-            proc.kill()
-            return 1
-        proc.stdin.write(json.dumps({"id": "reference", "text": text, "speed": 0.95}) + "\n")
-        proc.stdin.flush()
-        reply = json.loads(proc.stdout.readline() or "{}")
-        proc.stdin.write('{"op": "quit"}\n')
-        proc.stdin.flush()
-        proc.wait(timeout=10)
-        if "path" not in reply:
-            print(f"Failed: {reply.get('error')}")
-            return 1
-        out.parent.mkdir(parents=True, exist_ok=True)
-        Path(reply["path"]).replace(out)
-    print(f"Saved {out} ({reply['seconds']} s). Set \"reference_wav\" to this path in the play settings.")
+    voice = args.voice or cfg.voice
+    try:
+        seconds = record_reference(cfg.kokoro_python or cfg.python, voice, out, worker_env(cfg))
+    except (InstallError, OSError, ValueError) as exc:
+        print(f"Failed: {exc}")
+        return 1
+    print(f"Saved {out} ({seconds:.1f} s). Add it as a voice on the Voice page, or in the play settings:")
+    print(json.dumps({"voices": {out.stem: {"voice": voice, "reference_wav": str(out)}}}, indent=2))
+    return 0
+
+
+def install(args) -> int:
+    from .install import Installer, InstallError
+
+    def progress(index, total, text, fraction):
+        if fraction is None:
+            print(f"[{index + 1}/{total}] {text}")
+    installer = Installer(log=print, progress=progress)
+    print(f"Installing the voice into {installer.home}")
+    try:
+        installer.install(repair=args.repair)
+    except InstallError as exc:
+        print(f"FAILED: {exc}")
+        return 1
+    print("Installed. Add this to the \"play\" settings (the Voice page does it for you):")
+    print(json.dumps(installer.play_settings(), indent=2))
     return 0
 
 
@@ -183,6 +186,8 @@ def main(argv=None) -> int:
             p.add_argument("--mic", action="store_true", help="also test the microphone words")
         if name == "make-reference":
             p.add_argument("--out", default=str(Path.home() / "bridge-voice-reference.wav"))
+    inst = sub.add_parser("install", help="install Chatterbox, Whisper and Kokoro into a private environment")
+    inst.add_argument("--repair", action="store_true", help="run every step again")
     sub.add_parser("make-cues")
     args = parser.parse_args(argv)
     if args.command == "audition":
@@ -191,6 +196,8 @@ def main(argv=None) -> int:
         return check(args)
     if args.command == "make-reference":
         return make_reference(args)
+    if args.command == "install":
+        return install(args)
     from .cues import make_cues
     for path in make_cues():
         print(f"wrote {path}")

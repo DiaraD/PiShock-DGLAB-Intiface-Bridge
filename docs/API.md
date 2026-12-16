@@ -52,10 +52,16 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 | `output.release` | `output`? | Drop your level on one output, or on all |
 | `pishock.stop` | `output`? | PiShock STOP (`m=e`) to that output's shocker, or to every shocker. Needs no *Allow external control*; cuts a running pulse. The reply has `stopped` {shocker: sent} |
 | `stop.all` | – | Same as *Release all external*: every API/OSC/scene level, the scene, and a PiShock STOP to every shocker |
-| `play.speak` | `text`, `tone`? | Speak a short line (2–5 s; at most 400 characters). `tone`: `scold`, `praise`, `command`, `tease`, `neutral` (also `cold`/`flat` → neutral, `playful` → tease). Lines are spoken in order. The reply has `queued` and the line's `speech` id; progress comes as `play.speaking` / `play.spoken`. With audio off: `queued: false` |
-| `play.sound` | `name` | Cue sound: `checkin` (two-tone beep), `tick` (click), `count` (low pip). Plays at once and cuts off a line being spoken; the remaining lines follow |
-| `play.mic` | `action`: `enable`, `disable` or `state` | Microphone words on or off for this run; the reply has `enabled`, `running`, `muted` |
-| `play.status` | – | `tts`, `detail`, `engine`, `voice`, `mic`, `backend` |
+| `play.speak` | `text`, `tone`?, `voice`? | Speak a short line (at most 400 characters). `tone`: `scold`, `praise`, `command`, `tease`, `neutral` (also `cold`/`flat` → neutral, `playful` → tease). Lines play in order; a line made before plays at once, a new one takes a moment to make. The reply has `queued` and the line's `speech` id; progress comes as `play.speaking` / `play.spoken`. With audio off: `queued: false` |
+| `play.prepare` | `lines` [{`text`, `tone`}], `voice`?, `takes`? (1–5) | Make lines ahead of time, in the background (e.g. during a break). Live lines go first. The reply has `queued` and `ready`; each finished line comes as `play.prepared` |
+| `play.bank` | `action`? (`list` or `clear`), `voice`? | Lines ready to play at once: `lines` [{`text`, `tone`, `voice`, `takes`, `seconds`}], `pending`, `bytes` |
+| `play.voice` | `name`? | Without a name: `voices` and `current`. With one: switch to that voice |
+| `play.sound` | `name` | Cue sound: `checkin` (two-tone beep), `tick` (click), `count` (low pip). Plays at once and cuts off a line being spoken; the next line waits until it is over |
+| `play.metronome` | `action`? (`start`, `stop`, `state`), `bpm` (20–300), `beats`? or `seconds`?, `accent_every`? | Even ticks kept by the bridge; they play under speech. Without `beats`/`seconds`: up to an hour or until stopped |
+| `play.countdown` | `action`? (`start`, `stop`), `start` (1–10), `interval_s`? (0.5–5), `voice`? (default true) | Count down to one in the voice (prepared numbers) or with the count cue; events `play.countdown` |
+| `play.mic` | `action`: `enable`, `disable` or `state` | Microphone on or off for this run; the reply has `enabled`, `running`, `muted`, `output` |
+| `play.output` | `mode`: `speaker` or `headphones` | For this run. Speaker: the microphone is muted while the bridge plays. Headphones: never |
+| `play.status` | – | `tts`, `detail`, `engine`, `device` (`cuda`/`cpu`), `vram_gb`, `voice`, `voices`, `output`, `mic`, `muted`, `metronome`, `bank_lines`, `pending` |
 | `patterns.list` | – | Waveform names for `output.pattern`: `basic`, and the official `coyote` / `opossum` ones |
 | `sensor.light` | `sensor`, `color`, `blink`?, `speed`? | Pawprint shoulder light: `off yellow red purple blue cyan green white`; with `blink`, flashes between `color` and `blink` (`speed`: `slow`, `fast`) |
 | `sensor.zero` | `sensor` | Civet: take the current pressure as zero |
@@ -88,10 +94,16 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 | `civet.pressure` *(only if asked)* | `sensor`, `kpa`, `level`, `baseline`, `squeezing`, every 100 ms |
 | `civet.status` | `sensor`, and `battery` (%), or `recalibrate` + `reason`, or `baseline_shift` (kPa) |
 | `civet.calibrate` / `civet.test` / `civet.leak` | `sensor`, `phase`, `prompt`, `seconds_left`, `progress`, …; finally `phase: done` with the result (`calibration`; `rows` + `recommended` + `recording`; `leak` + `recording`) or `phase: failed` with `error` |
-| `play.speaking` | `id`, `text`, `tone` — a line starts playing |
+| `play.speaking` | `id`, `text`, `tone`, `voice`, `cached` (it was ready) — a line starts playing |
 | `play.spoken` | `id`, `interrupted` (cut off by a cue), and `error` if it could not be spoken |
-| `play.state` | `tts`, `mic`, `detail` — when speech or the microphone becomes ready or unavailable |
-| `hear.close` / `hear.zero` / `hear.hold` | `word` — the participant said exactly that word (microphone on). Nothing is sent for anything else, and nothing while the bridge is speaking or for 0.5 s after |
+| `play.prepared` | `text`, `tone`, `voice`, `takes`, `pending` (lines still to make) |
+| `play.state` | `tts`, `mic`, `detail` — speech or the microphone became ready or unavailable |
+| `play.voice` / `play.output` | `voice` / `output` — after a switch |
+| `play.metronome` | `running`, `bpm`, and `beats` (start) or `played` (end) |
+| `play.countdown` | `n`, `spoken` for each number; finally `done: true` (or `done: false, stopped: true`) |
+| `hear.text` | `text`, `seconds`, `confidence` (0–1) — a sentence the participant said (microphone on). Nothing while the bridge plays through the PC speaker, or for 0.5 s after |
+| `hear.close` / `hear.zero` / `hear.hold` | `word` — the participant said exactly that word |
+| `hear.level` *(only if asked)* | `db` (about −90 silent to 0 loudest), `muted` — about 10 per second while the microphone is on |
 | `scene.state` | `playing`, `name`, `reason` |
 | `scene.step` | `name`, `step`, `do`, `label` |
 | `scene.event` | `name`, `scene`, `data` — from an `emit` step |

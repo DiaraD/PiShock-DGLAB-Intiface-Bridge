@@ -24,7 +24,7 @@ from .ids import OutputId, norm_address, parse_sensor, sensor_id
 from .osc import OSCError, decode, encode_message
 from .scenes import SceneError, ScenePlayer, list_scene_files, load_scene_file
 
-QUIET_TOPICS = ('dglab.output-frame', 'pawprint.raw', 'pawprint.heartbeat', 'civet.pressure')   # 10 Hz streams: only when asked for
+QUIET_TOPICS = ('dglab.output-frame', 'pawprint.raw', 'pawprint.heartbeat', 'hear.level', 'civet.pressure')   # 10 Hz streams: only when asked for
 MAX_MESSAGE = 512_000
 HELLO_TIMEOUT = 5.0
 REFRESH_SECONDS = 0.5     # keep held PiShock vibration levels fresh
@@ -355,7 +355,21 @@ class ExternalServer:
             hub.release_all_external()
             return {}
         if kind == 'play.speak':
-            return self.hub.play_speak(message.get('text'), message.get('tone', 'neutral'))
+            return self.hub.play_speak(message.get('text'), message.get('tone', 'neutral'), message.get('voice'))
+        if kind == 'play.prepare':
+            return self.hub.play_prepare(message.get('lines'), message.get('voice'), message.get('takes'))
+        if kind == 'play.bank':
+            return self.hub.play_bank(message.get('action', 'list'), message.get('voice'))
+        if kind == 'play.voice':
+            return self.hub.play_voice(message.get('name'))
+        if kind == 'play.metronome':
+            options = {k: message[k] for k in ('bpm', 'beats', 'seconds', 'accent_every') if k in message}
+            return self.hub.play_metronome(message.get('action', 'start'), **options)
+        if kind == 'play.countdown':
+            options = {k: message[k] for k in ('start', 'interval_s', 'voice') if k in message}
+            return self.hub.play_countdown(message.get('action', 'start'), **options)
+        if kind == 'play.output':
+            return self.hub.play_output(message.get('mode'))
         if kind == 'play.sound':
             return self.hub.play_sound(message.get('name'))
         if kind == 'play.mic':
