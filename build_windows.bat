@@ -15,7 +15,7 @@ python -m pip install -r requirements-build.txt
 if errorlevel 1 goto fail
 python -m pytest -q
 if errorlevel 1 goto fail
-python -m PyInstaller --clean --noconfirm --onefile --windowed --name PiShock-Intiface-Bridge --collect-submodules pishock_bridge --collect-submodules websockets --collect-submodules bleak --collect-submodules winrt --collect-all soundfile main.py
+python -m PyInstaller --clean --noconfirm --onefile --windowed --name PiShock-Intiface-Bridge --collect-submodules pishock_bridge --collect-submodules websockets --collect-submodules bleak --collect-submodules winrt --collect-all soundfile --add-data "pishock_bridge\play\worker.py;pishock_bridge\play" --add-data "pishock_bridge\play\cues;pishock_bridge\play\cues" main.py
 if errorlevel 1 goto fail
 echo.
 echo Build finished: dist\PiShock-Intiface-Bridge.exe

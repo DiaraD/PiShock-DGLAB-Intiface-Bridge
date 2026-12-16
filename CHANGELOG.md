@@ -14,6 +14,16 @@
 - `python -m relay check-chat` and `python -m relay demo` (mock bridge).
 - 35 tests, including a fake Open WebUI for both write modes.
 
+## Unreleased — speech, cue sounds and microphone
+
+- **The bridge can speak** (`play.speak`), play three cue sounds (`play.sound`: `checkin`, `tick`, `count`) and, optionally, hear three words (`hear.close`, `hear.zero`, `hear.hold`). Everything is off until `"play": {"enabled": true}` is set in settings.json. See docs/PLAY.md.
+- Voices run in a separate local Python environment (default `G:\AI\piper`), so the bridge itself stays small. Two engines:
+  - **Kokoro** (default, voice blend `bm_fable,bm_george`): tones differ by speed and volume.
+  - **Chatterbox** (optional): an emotion dial per tone, so a scold sounds angry and praise sounds warm. It can keep the Kokoro voice by cloning a reference clip made with `make-reference`.
+- Lines are spoken in order; a cue cuts off a line that is playing. The microphone is muted while anything plays and for 0.5 s after.
+- Audio never holds up the devices: it runs on its own thread, every failure is logged and turns into silence, and `stop.all` doesn't touch it.
+- `python -m pishock_bridge.play audition` speaks ten test lines (two per tone), plays the cues, and with `--mic` reports the words it hears.
+
 ## Unreleased — fixes from the hardware tests
 
 - **Pawprint presses are exact now.**

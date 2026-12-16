@@ -93,6 +93,9 @@ class Settings:
     osc_avatar_map: dict = field(default_factory=dict)  # VRChat parameter name -> output id
     pawprint: dict = field(default_factory=dict)  # address -> {"color": 1..6}
     pishock_autoconnect: bool = False  # connect PiShock at launch (needs a saved key)
+    # Speech, cue sounds and microphone (see pishock_bridge/play). Off unless "enabled": true.
+    # Checked when audio starts, not here: a typo must switch audio off, not reset every setting.
+    play: dict = field(default_factory=dict)
 
     def validate(self) -> None:
         # v0.3.1: every value may be 0. A duration of 0 (or max shock 0 %) means
@@ -197,6 +200,8 @@ class Settings:
                 or v.get("long_press_ms", 800) not in range(300, 5001)
                 or v.get("detection", "trigger") not in ("trigger", "raw") for v in self.pawprint.values()):
             raise ValueError("Invalid Pawprint settings")
+        if not isinstance(self.play, dict):
+            raise ValueError("Invalid play settings")
 
     def model_letter(self, key: str, default: str) -> str:
         """Lovense model letter for a virtual device ("Shows as" in the app)."""

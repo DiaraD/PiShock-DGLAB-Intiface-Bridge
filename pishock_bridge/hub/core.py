@@ -94,11 +94,15 @@ class Hub:
         self.civet_runs: dict[str, tuple[str, object]] = {}      # address -> (kind, run)
         self.civet_results: dict[str, dict] = {}                 # address -> last test outcome
         self.save_error: str | None = None
+        self.audio = None              # play.player.Player while play.enabled
+        self._audio_config: dict | None = None
+        self._audio_lock = threading.Lock()
 
     # ------------------------------------------------------------------ lifecycle
     def start(self):
         self.push()
         self.ble_manager.start()
+        self.audio_sync()
 
     def ensure_server(self, force: bool = False):
         """Start the external-control thread when API/OSC is on (or a scene is played)."""
@@ -158,6 +162,9 @@ class Hub:
         self.log('All external levels released; PiShock STOP sent to every connected shocker', source='hub')
 
     def shutdown(self, wait: float = 2.5):
+        audio, self.audio = self.audio, None
+        if audio is not None:
+            audio.stop(wait=1.0)
         if self.server is not None:
             self.server.stop()
             self.server = None
@@ -165,6 +172,68 @@ class Hub:
         if self.service:
             self.service.stop()
             self.service = None
+
+    # ------------------------------------------------------------------ audio (play/hear)
+    # Audio runs on its own thread; nothing here waits on it, and StopAll never touches it.
+    def audio_sync(self, player_factory=None):
+        """Start, restart or stop the audio subsystem to match settings.play."""
+        with self._audio_lock:
+            self._audio_sync(player_factory)
+
+    def _audio_sync(self, player_factory=None):
+        wanted = dict(self.settings.play or {})
+        if wanted == self._audio_config and (self.audio is not None) == bool(wanted.get('enabled')):
+            return
+        self._audio_config = wanted
+        old, self.audio = self.audio, None
+        if old is not None:
+            threading.Thread(target=old.stop, daemon=True, name='PlayStop').start()
+        if not wanted.get('enabled'):
+            return
+        from ..play.config import PlayConfig
+        try:
+            cfg = PlayConfig.from_dict(wanted)
+        except (ValueError, TypeError) as exc:
+            self.log(f'Audio is off: {exc}', source='play', level='warn')
+            return
+        if player_factory is None:
+            from ..play.player import Player as player_factory
+        try:
+            player = player_factory(cfg, self.bus.publish,
+                                    lambda text, level='info': self.log(text, source='play', level=level))
+            player.start()
+            self.audio = player
+        except Exception as exc:
+            self.log(f'Audio could not start: {exc}', source='play', level='warn')
+
+    def play_speak(self, text, tone='neutral') -> dict:
+        text = str(text or '').strip()
+        if not text:
+            raise ValueError('"text" is required')
+        if len(text) > 400:
+            raise ValueError('"text" is too long (400 characters at most; lines should be short)')
+        if self.audio is None:
+            self.bus.publish('play.spoken', {'id': None, 'interrupted': False, 'error': 'audio off'})
+            return {'queued': False, 'reason': 'audio off'}
+        return {'queued': True, 'speech': self.audio.speak(text, str(tone or 'neutral'))}
+
+    def play_sound(self, name) -> dict:
+        from ..play.config import CUES
+        if name not in CUES:
+            raise ValueError(f'"name" must be one of {", ".join(CUES)}')
+        if self.audio is None:
+            return {'played': False, 'reason': 'audio off'}
+        return {'played': self.audio.sound(name)}
+
+    def play_mic(self, action='state') -> dict:
+        if action not in ('enable', 'disable', 'state'):
+            raise ValueError('"action" must be enable, disable or state')
+        if self.audio is None:
+            return {'enabled': False, 'running': False, 'muted': False, 'reason': 'audio off'}
+        return self.audio.mic(action)
+
+    def play_status(self) -> dict:
+        return self.audio.status() if self.audio is not None else {'tts': False, 'detail': 'audio off'}
 
     def log(self, text: str, source: str = 'hub', level: str = 'info'):
         self.bus.publish('hub.log', {'text': text, 'source': source, 'level': level})
@@ -200,6 +269,7 @@ class Hub:
                 self.server.reconfigure()
             elif self.settings.api_enabled or self.settings.osc_enabled or self.settings.http_enabled:
                 self.ensure_server()
+        self.audio_sync()
 
     def saved_profile(self, address: str, channel: str) -> ChannelProfile:
         saved = self.settings.dglab_patterns.get(address, {}).get(channel)
