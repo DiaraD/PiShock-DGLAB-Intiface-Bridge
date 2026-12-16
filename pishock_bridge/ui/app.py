@@ -181,7 +181,7 @@ class MainWindow:
 
     def build_ui(self):
         from .pages import (DashboardPage, PiShockPage, DGLabPage, WaveformsPage, IntifacePage, LogPage,
-                            SettingsPage, ControlPage, ScenesPage)
+                            SettingsPage, ControlPage, ScenesPage, VoicePage)
         for child in self.root.winfo_children():
             child.destroy()
         self.listeners.clear()
@@ -209,7 +209,8 @@ class MainWindow:
         for name, icon, text in (('dashboard', '◉', 'Dashboard'), ('pishock', '⚡', 'PiShock'),
                                  ('dglab', '⦿', 'DG-LAB devices'), ('waveforms', '∿', 'Waveforms'),
                                  ('intiface', '⇄', 'Intiface'), ('control', '⌘', 'Control'),
-                                 ('scenes', '▶', 'Scenes'), ('log', '☰', 'Activity log')):
+                                 ('scenes', '▶', 'Scenes'), ('voice', '♪', 'Voice'),
+                                 ('log', '☰', 'Activity log')):
             button = NavButton(side, icon, text, lambda n=name: self.show_page(n))
             button.pack(fill='x')
             self.nav[name] = button
@@ -264,6 +265,7 @@ class MainWindow:
             'intiface': IntifacePage(self, self.page_host),
             'control': ControlPage(self, self.page_host),
             'scenes': ScenesPage(self, self.page_host),
+            'voice': VoicePage(self, self.page_host),
             'log': LogPage(self, self.page_host),
             'settings': SettingsPage(self, self.page_host),
         }
@@ -273,7 +275,7 @@ class MainWindow:
 
     TITLES = {'dashboard': 'Dashboard', 'pishock': 'PiShock', 'dglab': 'DG-LAB devices',
               'waveforms': 'Waveforms', 'intiface': 'Intiface', 'control': 'Control (API · OSC)',
-              'scenes': 'Scenes', 'log': 'Activity log', 'settings': 'Settings'}
+              'scenes': 'Scenes', 'voice': 'Voice', 'log': 'Activity log', 'settings': 'Settings'}
 
     def show_page(self, name: str):
         self.page_name = name
@@ -688,6 +690,25 @@ class MainWindow:
         self.emit('server')
         return ok
 
+    def voice_installer(self):
+        if getattr(self, '_voice_installer', None) is None:
+            from ..play.install import Installer
+            self._voice_installer = Installer()
+        return self._voice_installer
+
+    def apply_play_settings(self, **changes) -> bool:
+        """Validate and save speech/microphone settings; audio follows at once."""
+        from ..play.config import PlayConfig
+        candidate = {**(self.settings.play or {}), **changes}
+        try:
+            PlayConfig.from_dict(candidate)
+        except (ValueError, TypeError) as exc:
+            self.set_error(f'Not saved: {exc}')
+            return False
+        self.settings.play = candidate
+        self.clear_error()
+        return self.persist()
+
     def new_api_token(self):
         from ..hub.server import new_token
         self.apply_control_settings(api_token=new_token())
@@ -974,6 +995,8 @@ class MainWindow:
                 self.emit('server')
             elif topic in ('civet.calibrate', 'civet.test', 'civet.leak'):
                 self.emit('civet-run', topic, data)
+            elif topic.startswith(('play.', 'hear.')):
+                self.emit('audio', topic, data)
             elif topic.startswith('scene.'):
                 if topic == 'scene.error':
                     self.log(f'Scene "{data["name"]}" step {data["step"]}: {data["error"]}', source='scene',

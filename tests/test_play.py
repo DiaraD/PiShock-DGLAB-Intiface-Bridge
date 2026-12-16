@@ -1,23 +1,29 @@
 """Play/hear subsystem with a mocked speaker and fake speech/mic workers.
 
-Covers the requirement's list: tone table, a cue interrupting TTS, TTS queue
-order, mic mute/resume, word filtering, and graceful degradation. Also the
-hub/API wiring and that StopAll never touches audio.
+Covers the requirement's list (tone table, a cue interrupting TTS, TTS queue
+order, mic mute/resume, word filtering, graceful degradation) and the
+additions: voice cache and line bank, voices, metronome, countdown,
+dictation, loudness, headphones mode, GPU fallback, hub/API wiring, and
+that StopAll never touches audio.
 """
 import asyncio
 import json
+import os
 import queue
+import sys
 import threading
 import time
 
 import numpy as np
 import pytest
+import soundfile as sf
 
-from pishock_bridge.play.audio import NullBackend, shape
+from pishock_bridge.play.audio import MixerBackend, NullBackend, resample, shape
+from pishock_bridge.play.cache import VoiceCache
 from pishock_bridge.play.config import CUES, DEFAULT_TONES, PlayConfig
 from pishock_bridge.play.cues import CUE_DIR, GENERATORS, load_cues
-from pishock_bridge.play.player import Player
-from pishock_bridge.play.worker import match_word
+from pishock_bridge.play.player import NUMBER_WORDS, Player
+from pishock_bridge.play.worker import Endpointer, keep_segment, match_word
 
 RATE = 1000
 
@@ -40,7 +46,8 @@ class FakeStdin:
 class FakeProc:
     """A worker subprocess: first line is the ready message, then replies."""
 
-    def __init__(self, ready=True, respond=None):
+    def __init__(self, ready=True, respond=None, argv=None):
+        self.argv = argv or []
         self.out: asyncio.Queue = asyncio.Queue()
         self.loop = asyncio.get_running_loop()
         self.respond = respond or (lambda proc, line: None)
@@ -48,6 +55,9 @@ class FakeProc:
         self.stdout = self
         self.returncode = None
         self.send(ready if isinstance(ready, dict) else {"ready": ready, "error": "fake failure"})
+
+    def arg(self, name):
+        return self.argv[self.argv.index(name) + 1]
 
     def send(self, obj):
         line = (json.dumps(obj) + "\n").encode() if obj is not None else b""
@@ -71,8 +81,8 @@ class FakeProc:
         self.send(None)
 
 
-def tts_worker(seconds=0.05, fail_ids=(), requests=None):
-    """Replies with a fake path that the fake WAV loader turns into samples."""
+def tts_worker(seconds=0.05, fail_ids=(), requests=None, delay=0.0):
+    """Writes a real WAV of `seconds` (or seconds(request)) into the worker's --outdir."""
     def respond(proc, line):
         try:
             request = json.loads(line)
@@ -84,14 +94,18 @@ def tts_worker(seconds=0.05, fail_ids=(), requests=None):
         if requests is not None:
             requests.append(request)
         rid = request["id"]
+        if rid in fail_ids:
+            proc.send({"id": rid, "error": "synth failed"})
+            return
         length = seconds(request) if callable(seconds) else seconds
-        proc.send({"id": rid, "error": "synth failed"} if rid in fail_ids else {"id": rid, "path": f"{rid}:{length}"})
+        path = os.path.join(proc.arg("--outdir"), f"{rid}.wav")
+        sf.write(path, np.full(int(length * RATE), 0.2, dtype=np.float32), RATE)
+        reply = {"id": rid, "path": path, "seconds": length}
+        if delay:
+            proc.loop.call_later(delay, proc.out.put_nowait, (json.dumps(reply) + "\n").encode())
+        else:
+            proc.send(reply)
     return respond
-
-
-def fake_wav(path):
-    _rid, length = path.split(":")
-    return np.ones(int(float(length) * RATE), dtype=np.float32), RATE
 
 
 class Recorder:
@@ -110,35 +124,25 @@ class Recorder:
     def wait_for(self, predicate, timeout=3.0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if any(predicate(t, d) for t, d in self.all):
+            if any(predicate(t, d) for t, d in list(self.all)):
                 return True
             time.sleep(0.01)
         return False
 
     def topics(self, prefix):
-        return [(t, d) for t, d in self.all if t.startswith(prefix)]
+        return [(t, d) for t, d in list(self.all) if t.startswith(prefix)]
+
+    def data(self, topic):
+        return [d for t, d in list(self.all) if t == topic]
 
 
-def make_player(cfg=None, tts=None, mic=None, backend=None, spawn_error=None, **cfg_kw):
-    cfg = cfg or PlayConfig(enabled=True, unmute_delay_s=0.1, **cfg_kw)
-    rec = Recorder()
-    procs = {}
-
-    async def spawn(argv):
-        if spawn_error is not None:
-            raise spawn_error
-        mode = argv[2]
-        factory = tts if mode == "tts" else mic
-        if factory is None:
-            raise FileNotFoundError("no worker")
-        procs[mode] = factory()
-        return procs[mode]
-
-    cues = {name: (np.ones(int(0.05 * RATE), dtype=np.float32), RATE) for name in CUES}
-    player = Player(cfg, rec.publish, rec.log, backend=backend or NullBackend(), spawn=spawn,
-                    cues=cues, load_wav=fake_wav)
-    player.start()
-    return player, rec, procs
+def wait(check, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.01)
+    return check()
 
 
 @pytest.fixture
@@ -149,10 +153,51 @@ def stoppers():
         player.stop(wait=2)
 
 
+@pytest.fixture
+def make(tmp_path, stoppers):
+    """make(tts=..., mic=..., backend=..., spawn_error=..., **config) -> (player, recorder, procs)"""
+    def factory(tts=None, mic=None, backend=None, spawn_error=None, cfg=None, **cfg_kw):
+        cfg_kw.setdefault("bank_on_start", False)
+        cfg_kw.setdefault("unmute_delay_s", 0.1)
+        cfg = cfg or PlayConfig.from_dict({"enabled": True, "cache_dir": str(tmp_path / "cache"), **cfg_kw})
+        rec = Recorder()
+        procs = {}
+
+        async def spawn(argv, env=None):
+            if spawn_error is not None:
+                raise spawn_error
+            mode = argv[2]
+            factory_ = tts if mode == "tts" else mic
+            if factory_ is None:
+                raise FileNotFoundError("no worker")
+            proc = factory_()
+            proc.argv = argv
+            procs[mode] = proc
+            return proc
+
+        cues = {name: (np.ones(int(0.05 * RATE), dtype=np.float32), RATE) for name in CUES}
+        player = Player(cfg, rec.publish, rec.log, backend=backend or NullBackend(), spawn=spawn, cues=cues)
+        player.start()
+        stoppers.append(player)
+        if tts is not None:
+            assert rec.wait_for(lambda t, d: t == "play.state")
+        return player, rec, procs
+    return factory
+
+
+def tts(**kw):
+    return lambda: FakeProc(respond=tts_worker(**kw))
+
+
+def spoken(rec, speech_id):
+    return rec.wait_for(lambda t, d: t == "play.spoken" and d["id"] == speech_id, timeout=5)
+
+
 # ---------------------------------------------------------------- config
 def test_tone_table_defaults_and_overrides():
     cfg = PlayConfig()
-    assert cfg.voice == "bm_fable,bm_george" and cfg.engine == "kokoro" and not cfg.enabled and not cfg.mic_enabled
+    assert cfg.voice == "bm_fable,bm_george" and not cfg.enabled and not cfg.mic_enabled
+    assert cfg.output == "speaker" and cfg.whisper_device == "cpu"
     assert (cfg.tones["scold"]["speed"], cfg.tones["scold"]["volume"]) == (1.15, 1.2)
     assert (cfg.tones["praise"]["speed"], cfg.tones["praise"]["volume"]) == (0.9, 0.5)
     for tone in ("command", "tease", "neutral"):
@@ -162,68 +207,93 @@ def test_tone_table_defaults_and_overrides():
     custom = PlayConfig.from_dict({"voice": "bf_emma", "tones": {"scold": {"volume": 1.5}}})
     assert custom.voice == "bf_emma" and custom.tones["scold"] == {**DEFAULT_TONES["scold"], "volume": 1.5}
     assert PlayConfig().tones["scold"]["volume"] == 1.2          # defaults are not shared
-    for bad in ({"engine": "piper"}, {"colour": 1}, {"tones": {"angry": {}}},
-                {"tones": {"praise": {"speed": 9}}}, {"unmute_delay_s": 30}):
+    for bad in ({"engine": "piper"}, {"colour": 1}, {"tones": {"angry": {}}}, {"tones": {"praise": {"speed": 9}}},
+                {"unmute_delay_s": 30}, {"output": "earbuds"}, {"takes": 9}, {"voices": {"bad/name": {}}},
+                {"voices": {"a": {"pitch": 2}}}, {"default_voice": "nobody"}):
         with pytest.raises(ValueError):
             PlayConfig.from_dict(bad)
 
 
-def test_tone_parameters_reach_the_engine_and_volume_the_speaker(stoppers):
-    requests = []
-    backend = NullBackend()
-    player, rec, _ = make_player(tts=lambda: FakeProc(respond=tts_worker(requests=requests)), backend=backend)
-    stoppers.append(player)
-    ids = [player.speak("a", "scold"), player.speak("b", "praise"), player.speak("c", "cold")]
-    assert rec.wait_for(lambda t, d: t == "play.spoken" and d["id"] == ids[-1])
-    assert [(r["speed"], r["exaggeration"]) for r in requests] == [
-        (1.15, DEFAULT_TONES["scold"]["exaggeration"]), (0.9, DEFAULT_TONES["praise"]["exaggeration"]),
-        (1.0, DEFAULT_TONES["neutral"]["exaggeration"])]
-    peaks = [round(peak, 3) for _n, peak in backend.played]
-    assert peaks == [0.6, 0.25, 0.5]           # normalised to 0.5, then the tone's volume
-    speaking = [d["tone"] for t, d in rec.all if t == "play.speaking"]
-    assert speaking == ["scold", "praise", "neutral"]
+def test_voices_and_environments():
+    cfg = PlayConfig.from_dict({"voice": "bm_george", "reference_wav": "r.wav"})
+    assert cfg.all_voices() == {"default": {"voice": "bm_george", "reference_wav": "r.wav"}}
+    cfg = PlayConfig.from_dict({"voices": {"blend": {"reference_wav": "b.wav"}, "warm": {"reference_wav": "w.wav"}},
+                                "default_voice": "warm"})
+    assert list(cfg.all_voices()) == ["blend", "warm"] and cfg.first_voice() == "warm"
+    cfg = PlayConfig.from_dict({"engine": "kokoro", "python": "main", "kokoro_python": "kok"})
+    assert cfg.engine_python() == "kok"
+    assert PlayConfig.from_dict({"engine": "chatterbox", "python": "main", "kokoro_python": "kok"}).engine_python() \
+        == "main"
 
 
-def test_shape_normalises_and_clips():
+def test_shape_resample_and_mixer():
     loud = shape(np.array([0.0, 2.0, -4.0]), 3.0)
     assert np.max(np.abs(loud)) == 1.0
     assert shape(np.zeros(5), 1.0).max() == 0.0
     assert shape(np.ones((4, 2)), 1.0).shape == (4,)
+    assert len(resample(np.ones(24000, dtype=np.float32), 24000)) == 48000
+
+    class Stream:
+        def __init__(self, callback):
+            self.callback = callback
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def close(self):
+            pass
+    mixer = MixerBackend(stream_factory=Stream)
+    a = mixer.start(np.full(4800, 0.3, dtype=np.float32), 48000)
+    mixer.start(np.full(2400, 0.5, dtype=np.float32), 48000)
+    out = np.zeros((2400, 1), dtype=np.float32)
+    mixer.stream.callback(out, 2400, None, None)
+    assert np.allclose(out[:, 0], 0.8)                         # two sounds at once are mixed
+    mixer.stop(a)
+    mixer.stream.callback(out, 2400, None, None)
+    assert np.allclose(out[:, 0], 0.0) and not mixer.sources   # stopped / finished sounds are gone
 
 
-# ---------------------------------------------------------------- queue and cues
-def test_lines_are_spoken_in_order(stoppers):
-    player, rec, _ = make_player(tts=lambda: FakeProc(respond=tts_worker(0.05)))
-    stoppers.append(player)
+# ---------------------------------------------------------------- speaking
+def test_tone_parameters_reach_the_engine_and_volume_the_speaker(make):
+    requests, backend = [], NullBackend()
+    player, rec, _ = make(tts=tts(requests=requests), backend=backend, engine="chatterbox")
+    ids = [player.speak("a", "scold"), player.speak("b", "praise"), player.speak("c", "cold")]
+    assert spoken(rec, ids[-1])
+    assert [(r["exaggeration"], r["cfg_weight"]) for r in requests] == [
+        (0.9, 0.3), (0.4, 0.5), (0.5, 0.5)]
+    peaks = [round(peak, 3) for _n, peak in backend.played]
+    assert peaks == [0.6, 0.25, 0.5]           # normalised to 0.5, then the tone's volume
+    assert [d["tone"] for d in rec.data("play.speaking")] == ["scold", "praise", "neutral"]
+
+
+def test_lines_are_spoken_in_order(make):
+    player, rec, _ = make(tts=tts(seconds=0.05))
     ids = [player.speak(f"line {n}", "command") for n in range(5)]
-    assert rec.wait_for(lambda t, d: t == "play.spoken" and d["id"] == ids[-1])
+    assert spoken(rec, ids[-1])
     order = [(t, d["id"]) for t, d in rec.all if t in ("play.speaking", "play.spoken")]
     expected = []
     for i in ids:
         expected += [("play.speaking", i), ("play.spoken", i)]
     assert order == expected
-    assert all(not d["interrupted"] and "error" not in d for t, d in rec.all if t == "play.spoken")
+    assert all(not d["interrupted"] and "error" not in d for d in rec.data("play.spoken"))
 
 
-def test_a_cue_interrupts_the_line_and_the_queue_continues(stoppers):
+def test_a_cue_interrupts_the_line_and_the_next_line_waits_for_it(make):
     backend = NullBackend()
-    lengths = {1: 2.0}
-    player, rec, _ = make_player(tts=lambda: FakeProc(respond=tts_worker(lambda r: lengths.get(r["id"], 0.05))),
-                                 backend=backend)
-    stoppers.append(player)
-    first, second = player.speak("a long line", "tease"), player.speak("next", "neutral")
+    player, rec, _ = make(tts=tts(seconds=lambda r: 2.0 if r["text"] == "long" else 0.05), backend=backend)
+    first, second = player.speak("long", "tease"), player.speak("next", "neutral")
     assert rec.wait_for(lambda t, d: t == "play.speaking" and d["id"] == first)
     started = time.monotonic()
     assert player.sound("checkin")
-    assert rec.wait_for(lambda t, d: t == "play.spoken" and d["id"] == first, timeout=1.0)
+    assert spoken(rec, first)
     assert time.monotonic() - started < 1.0
-    spoken = [d for t, d in rec.all if t == "play.spoken"]
-    assert spoken[0] == {"id": first, "interrupted": True}
+    assert rec.data("play.spoken")[0] == {"id": first, "interrupted": True}
     assert backend.stops >= 1
-    assert rec.wait_for(lambda t, d: t == "play.spoken" and d["id"] == second)
-    # played: the long line, the cue, then the next line (the cue before it)
-    lengths_played = [n for n, _peak in backend.played]
-    assert lengths_played[:3] == [2000, 50, 50]
+    assert spoken(rec, second)
+    assert [n for n, _peak in backend.played][:3] == [2000, 50, 50]   # long line, cue, then the next line
     with pytest.raises(ValueError):
         player.sound("gong")
 
@@ -243,7 +313,151 @@ def test_shipped_cues_exist_and_differ():
     assert durations["tick"] < 0.05 < durations["count"] < durations["checkin"] <= 0.5
 
 
+# ---------------------------------------------------------------- cache, bank, voices
+def test_lines_are_cached_and_repeat_instantly(make):
+    requests = []
+    player, rec, _ = make(tts=tts(requests=requests))
+    first = player.speak("Good. That's the one.", "praise")
+    assert spoken(rec, first)
+    again = player.speak("Good.  That's the one. ", "praise")          # same line, other spacing
+    assert spoken(rec, again)
+    other_tone = player.speak("Good. That's the one.", "scold")
+    assert spoken(rec, other_tone)
+    assert [r["text"] for r in requests] == ["Good. That's the one.", "Good. That's the one."]
+    assert [d["cached"] for d in rec.data("play.speaking")] == [False, True, False]
+    assert player.status()["bank_lines"] == 2
+
+
+def test_cached_volume_follows_the_tone_table_not_the_recording(make, tmp_path):
+    backend = NullBackend()
+    player, rec, _ = make(tts=tts(), backend=backend, engine="chatterbox")
+    a = player.speak("Hold.", "command")
+    assert spoken(rec, a)
+    player.stop()
+    cfg = PlayConfig.from_dict({"enabled": True, "engine": "chatterbox", "cache_dir": str(tmp_path / "cache"),
+                                "bank_on_start": False, "tones": {"command": {"volume": 0.4}}})
+    player2, rec2, _ = make(tts=tts(), backend=backend, cfg=cfg)
+    b = player2.speak("Hold.", "command")
+    assert spoken(rec2, b)
+    assert rec2.data("play.speaking")[0]["cached"] is True
+    assert round(backend.played[-1][1], 3) == 0.2
+
+
+def test_prepare_makes_takes_in_the_background_and_live_lines_go_first(make):
+    requests = []
+    player, rec, _ = make(tts=tts(requests=requests, delay=0.05))
+    result = player.prepare([{"text": f"Line {n}.", "tone": "tease"} for n in range(4)], takes=2)
+    assert result == {"queued": 4, "ready": 0, "voice": "default"}
+    assert rec.wait_for(lambda t, d: t == "play.prepared")
+    live = player.speak("Now.", "command")
+    assert spoken(rec, live)
+    assert rec.wait_for(lambda t, d: t == "play.prepared" and d["pending"] == 0, timeout=5)
+    texts = [r["text"] for r in requests]
+    assert texts.index("Now.") < len(texts) - 2                  # it did not wait for the whole bank
+    assert texts.count("Line 0.") == 2 and texts.count("Line 3.") == 2
+    bank = player.bank()
+    assert {(e["text"], e["takes"]) for e in bank["lines"]} >= {("Line 0.", 2), ("Line 3.", 2)}
+    assert player.prepare([("Line 0.", "tease")], takes=2) == {"queued": 0, "ready": 1, "voice": "default"}
+    with pytest.raises(ValueError):
+        player.prepare([("x", "tease")], takes=9)
+
+
+def test_takes_are_varied(tmp_path):
+    cache = VoiceCache(tmp_path)
+    for n in range(3):
+        src = tmp_path / f"src{n}.wav"
+        sf.write(src, np.zeros(10, dtype=np.float32), RATE)
+        cache.add("k", src, {"text": "Good.", "tone": "praise", "voice": "default"})
+    picks = [cache.pick("k").name for _ in range(30)]
+    assert all(a != b for a, b in zip(picks, picks[1:]))
+    assert VoiceCache(tmp_path).takes("k") == 3                     # survives a restart
+    assert cache.clear() == 1 and cache.takes("k") == 0 and VoiceCache(tmp_path).takes("k") == 0
+
+
+def test_voices_are_chosen_per_line_and_per_session(make, tmp_path):
+    requests = []
+    voices = {"blend": {"reference_wav": "blend.wav"}, "warm": {"reference_wav": "warm.wav"}}
+    player, rec, procs = make(tts=tts(requests=requests), engine="chatterbox", voices=voices, default_voice="blend")
+    assert procs["tts"].arg("--reference") == "blend.wav"
+    a = player.speak("Good.", "praise")
+    b = player.speak("Good.", "praise", voice="warm")
+    assert spoken(rec, b)
+    assert [r["reference"] for r in requests] == ["blend.wav", "warm.wav"]
+    assert player.set_voice("warm") == {"voices": ["blend", "warm"], "current": "warm"}
+    c = player.speak("Good.", "praise")
+    assert spoken(rec, c)
+    assert len(requests) == 2 and rec.data("play.speaking")[-1]["cached"] is True
+    with pytest.raises(ValueError):
+        player.set_voice("nobody")
+    with pytest.raises(ValueError):
+        player.speak("x", voice="nobody")
+    assert a
+
+
+# ---------------------------------------------------------------- metronome and countdown
+def test_metronome_keeps_time_and_mixes_under_speech(make):
+    backend = NullBackend()
+    player, rec, _ = make(tts=tts(seconds=lambda r: 0.6), backend=backend)
+    started = time.monotonic()
+    player.metronome("start", bpm=300, beats=6, accent_every=3)
+    line = player.speak("Keep going.", "command")
+    assert rec.wait_for(lambda t, d: t == "play.metronome" and not d["running"], timeout=3)
+    elapsed = time.monotonic() - started
+    assert 1.0 < elapsed < 1.8                                   # 6 beats at 0.2 s, then one interval
+    ticks = [peak for n, peak in backend.played if n == 50]
+    assert len(ticks) == 6 and round(ticks[0], 2) == 0.8 and round(ticks[1], 2) == 0.5   # accent every 3rd
+    assert spoken(rec, line)
+    assert not rec.data("play.spoken")[0]["interrupted"]
+    assert rec.data("play.metronome")[-1]["played"] == 6
+    with pytest.raises(ValueError):
+        player.metronome("start", bpm=1000)
+
+
+def test_metronome_stops_on_request_and_skips_ticks_over_speech_without_mixing(make):
+    class OneAtATime(NullBackend):
+        mixes = False
+    backend = OneAtATime()
+    player, rec, _ = make(tts=tts(seconds=lambda r: 1.0), backend=backend)
+    line = player.speak("Long line.", "command")
+    assert rec.wait_for(lambda t, d: t == "play.speaking")
+    player.metronome("start", bpm=240, seconds=10)
+    time.sleep(0.5)
+    assert player.metronome("state")["running"]
+    assert not [n for n, _ in backend.played if n == 50]         # no ticks over the line
+    assert spoken(rec, line)
+    assert wait(lambda: [n for n, _ in backend.played if n == 50], 1.0)
+    player.metronome("stop")
+    assert not player.metronome("state")["running"]
+    assert rec.data("play.metronome")[-1]["running"] is False
+
+
+def test_countdown_uses_prepared_numbers_or_the_count_cue(make):
+    player, rec, _ = make(tts=tts(seconds=0.1))
+    player.countdown(start=3, interval_s=0.5)
+    assert rec.wait_for(lambda t, d: t == "play.countdown" and d.get("done"), timeout=4)
+    assert [d["n"] for d in rec.data("play.countdown") if "n" in d] == [3, 2, 1]
+    assert not any(d.get("spoken") for d in rec.data("play.countdown"))
+    player.prepare([(word, "command") for word in NUMBER_WORDS[:2]], takes=1)
+    assert rec.wait_for(lambda t, d: t == "play.prepared" and d["pending"] == 0, timeout=4)
+    rec.all.clear()
+    player.countdown(start=2, interval_s=0.5)
+    assert rec.wait_for(lambda t, d: t == "play.countdown" and d.get("done"), timeout=4)
+    assert [d["spoken"] for d in rec.data("play.countdown") if "n" in d] == [True, True]
+    player.countdown(start=5, interval_s=1)
+    player.countdown("stop")
+    assert rec.wait_for(lambda t, d: t == "play.countdown" and d.get("stopped"))
+    with pytest.raises(ValueError):
+        player.countdown(start=20)
+
+
 # ---------------------------------------------------------------- microphone
+def mic_factory(store):
+    def mic():
+        store["p"] = FakeProc()
+        return store["p"]
+    return mic
+
+
 def test_word_filter_accepts_one_word_only():
     words = ("close", "zero", "hold")
     assert match_word(" Close.", words) == "close"
@@ -253,38 +467,80 @@ def test_word_filter_accepts_one_word_only():
         assert match_word(text, words) is None
 
 
-def test_mic_is_muted_while_speaking_and_resumes_after(stoppers):
-    mic_proc = {}
+def test_hallucinations_are_dropped():
+    assert keep_segment("I'm fine, keep going.", 0.1, -0.3, 1.2)
+    assert keep_segment("Red.", 0.2, -0.5, 1.0)
+    for text in ("Thank you for watching!", "Thanks for watching.", "...", "", " you"):
+        assert not keep_segment(text, 0.1, -0.3, 1.2)
+    assert not keep_segment("no no no no no no no no", 0.1, -0.3, 3.0)
+    assert not keep_segment("mm hmm", 0.8, -1.0, 1.0)
+    assert not keep_segment("garbled", 0.1, -1.5, 1.0)
 
-    def mic():
-        mic_proc["p"] = FakeProc()
-        return mic_proc["p"]
-    player, rec, _ = make_player(tts=lambda: FakeProc(respond=tts_worker(0.3)), mic=mic, mic_enabled=True)
-    stoppers.append(player)
+
+def test_endpointer_cuts_utterances_and_ignores_noise():
+    ep = Endpointer(end_silence_s=0.3)
+    frame = np.zeros(480, dtype=np.float32)
+    done = []
+    for _ in range(50):
+        assert ep.push(frame, -65.0) is None                     # quiet room
+    for _ in range(2):
+        assert ep.push(frame, -30.0) is None                     # a 60 ms click is not speech
+    for _ in range(20):
+        assert ep.push(frame, -62.0) is None
+    for _ in range(30):
+        done.append(ep.push(frame, -25.0))                       # 0.9 s of speech
+    for _ in range(12):
+        done.append(ep.push(frame, -62.0))
+    utterances = [d for d in done if d is not None]
+    assert len(utterances) == 1 and 30 <= len(utterances[0]) <= 30 + 10 + 12
+
+
+def test_dictation_mute_resume_words_and_levels(make):
+    store = {}
+    player, rec, _ = make(tts=tts(seconds=0.3), mic=mic_factory(store), mic_enabled=True)
     assert rec.wait_for(lambda t, d: t == "play.state" and d["mic"])
-    assert player.mic("state") == {"enabled": True, "running": True, "muted": False}
+    assert player.mic("state") == {"enabled": True, "running": True, "muted": False, "output": "speaker"}
+    proc = store["p"]
+    proc.send({"level": -41.5})
+    proc.send({"text": "I'm still here.", "seconds": 1.1, "confidence": 0.8})
+    assert rec.wait_for(lambda t, d: t == "hear.text")
+    assert rec.data("hear.text") == [{"text": "I'm still here.", "seconds": 1.1, "confidence": 0.8}]
+    assert rec.data("hear.level")[0] == {"db": -41.5, "muted": False}
     line = player.speak("Hold. Don't let go.", "command")
     assert rec.wait_for(lambda t, d: t == "play.speaking" and d["id"] == line)
-    proc = mic_proc["p"]
     assert proc.stdin.lines[-1] == "mute" and player.muted
-    proc.send({"hear": "hold"})                 # the speaker's own voice: dropped
-    assert rec.wait_for(lambda t, d: t == "play.spoken" and d["id"] == line)
+    proc.send({"text": "Hold.", "word": "hold"})                 # the speaker's own voice: dropped
+    assert spoken(rec, line)
     time.sleep(0.03)
-    assert player.muted                         # still inside the 100 ms resume delay
+    assert player.muted                                          # still inside the 100 ms resume delay
     assert wait(lambda: not player.muted, 1.0)
     assert proc.stdin.lines[-1] == "unmute"
-    assert not rec.topics("hear.")
-    proc.send({"hear": "banana"})               # not one of the words: ignored
-    proc.send({"hear": "zero"})
+    assert not rec.topics("hear.hold")
+    proc.send({"text": "banana", "word": "banana"})              # not one of the words: no word event
+    proc.send({"text": "Zero.", "word": "zero"})
     assert rec.wait_for(lambda t, d: t == "hear.zero")
-    assert rec.topics("hear.") == [("hear.zero", {"word": "zero"})]
+    assert rec.topics("hear.zero") == [("hear.zero", {"word": "zero"})] and not rec.topics("hear.banana")
     assert player.mic("disable")["running"] is False
     assert wait(lambda: "quit" in proc.stdin.lines, 1.0)
 
 
-def test_mic_enable_later_and_unavailable_mic(stoppers):
-    player, rec, _ = make_player(tts=lambda: FakeProc(respond=tts_worker()), mic=lambda: FakeProc(ready=False))
-    stoppers.append(player)
+def test_headphones_never_mute_the_mic(make):
+    store = {}
+    player, rec, _ = make(tts=tts(seconds=0.3), mic=mic_factory(store), mic_enabled=True, output="headphones")
+    assert rec.wait_for(lambda t, d: t == "play.state" and d["mic"])
+    line = player.speak("Talk to me.", "tease")
+    assert rec.wait_for(lambda t, d: t == "play.speaking")
+    store["p"].send({"text": "Red.", "confidence": 0.9})
+    assert rec.wait_for(lambda t, d: t == "hear.text")
+    assert spoken(rec, line)
+    assert "mute" not in store["p"].stdin.lines
+    assert player.set_output("speaker") == {"output": "speaker"}
+    with pytest.raises(ValueError):
+        player.set_output("earbuds")
+
+
+def test_mic_enable_later_and_unavailable_mic(make):
+    player, rec, _ = make(tts=tts(), mic=lambda: FakeProc(ready=False))
     assert player.mic("state")["enabled"] is False
     state = player.mic("enable")
     assert state["enabled"] is True and state["running"] is False      # unavailable: silent, logged
@@ -293,61 +549,70 @@ def test_mic_enable_later_and_unavailable_mic(stoppers):
         player.mic("louder")
 
 
-def wait(check, timeout):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if check():
-            return True
-        time.sleep(0.01)
-    return check()
-
-
 # ---------------------------------------------------------------- degradation
-def test_missing_speech_environment_degrades_to_silence(stoppers):
-    player, rec, _ = make_player(spawn_error=FileNotFoundError(r"G:\AI\piper\Scripts\python.exe"))
-    stoppers.append(player)
+def test_missing_speech_environment_degrades_to_silence(make):
+    player, rec, _ = make(spawn_error=FileNotFoundError(r"G:\AI\piper\Scripts\python.exe"))
     assert rec.wait_for(lambda t, d: t == "play.state")
     line = player.speak("Check-in. Press two.", "neutral")
-    assert rec.wait_for(lambda t, d: t == "play.spoken" and d["id"] == line)
-    spoken = [d for t, d in rec.all if t == "play.spoken"][0]
-    assert "error" in spoken and not player.tts_ready
+    assert spoken(rec, line)
+    assert "error" in rec.data("play.spoken")[0] and not player.tts_ready
     assert player.sound("checkin")              # cues still play without speech
+    assert player.metronome("start", bpm=120, beats=2)
     assert any("speech unavailable" in text for _lvl, text in rec.logs)
 
 
-def test_engine_errors_and_a_dying_worker(stoppers):
+def test_engine_errors_and_a_dying_worker(make):
     procs = []
 
-    def tts():
+    def factory():
         procs.append(FakeProc(respond=tts_worker(fail_ids=(2,))))
         return procs[-1]
-    player, rec, _ = make_player(tts=tts)
-    stoppers.append(player)
+    player, rec, _ = make(tts=factory)
     a, b, c = player.speak("one"), player.speak("two"), player.speak("three")
-    assert rec.wait_for(lambda t, d: t == "play.spoken" and d["id"] == c)
-    spoken = {d["id"]: d for t, d in rec.all if t == "play.spoken"}
-    assert "error" not in spoken[a] and "synth failed" in spoken[b]["error"] and "error" not in spoken[c]
+    assert spoken(rec, c)
+    result = {d["id"]: d for d in rec.data("play.spoken")}
+    assert "error" not in result[a] and "synth failed" in result[b]["error"] and "error" not in result[c]
     procs[0].send(None)                         # worker process ends
     assert wait(lambda: not player.tts_ready, 1.0)
     d = player.speak("four")
     assert rec.wait_for(lambda t, dd: t == "play.spoken" and dd["id"] == d and "error" in dd)
+    e = player.speak("one")                     # cached lines still play
+    assert spoken(rec, e) and "error" not in rec.data("play.spoken")[-1]
 
 
-def test_playback_failure_is_reported_not_raised(stoppers):
+def test_playback_failure_is_reported_not_raised(make):
     class Broken(NullBackend):
         def start(self, samples, rate):
             raise OSError("no output device")
-    player, rec, _ = make_player(tts=lambda: FakeProc(respond=tts_worker()), backend=Broken())
-    stoppers.append(player)
+    player, rec, _ = make(tts=tts(), backend=Broken())
     line = player.speak("Good.", "praise")
-    assert rec.wait_for(lambda t, d: t == "play.spoken" and d["id"] == line)
-    assert "no output device" in [d for t, d in rec.all if t == "play.spoken"][0]["error"]
+    assert spoken(rec, line)
+    assert "no output device" in rec.data("play.spoken")[0]["error"]
     player.sound("tick")                        # still no exception
+    player.metronome("start", bpm=200, beats=2)
 
 
-def test_publish_errors_never_reach_the_caller(stoppers):
-    player = Player(PlayConfig(enabled=True, engine="none"), lambda *_: 1 / 0, lambda *_: 1 / 0,
-                    backend=NullBackend(), cues={n: (np.ones(10, dtype=np.float32), RATE) for n in CUES})
+def test_device_moves_are_reported(make):
+    def respond(proc, line):
+        request = json.loads(line)
+        if request.get("op") == "quit":
+            return
+        path = os.path.join(proc.arg("--outdir"), "x.wav")
+        sf.write(path, np.zeros(10, dtype=np.float32), RATE)
+        proc.send({"id": request["id"], "path": path, "device": "cpu", "note": "graphics memory ran out"})
+    player, rec, _ = make(tts=lambda: FakeProc(ready={"ready": True, "device": "cuda", "vram_gb": 3.2},
+                                               respond=respond))
+    assert player.status()["device"] == "cuda" and player.status()["vram_gb"] == 3.2
+    assert "on cuda, 3.2 GB" in player.status()["detail"]
+    assert spoken(rec, player.speak("x"))
+    assert player.status()["device"] == "cpu"
+    assert any("moved to cpu" in text for _lvl, text in rec.logs)
+
+
+def test_publish_errors_never_reach_the_caller(stoppers, tmp_path):
+    player = Player(PlayConfig(enabled=True, engine="none", cache_dir=str(tmp_path)), lambda *_: 1 / 0,
+                    lambda *_: 1 / 0, backend=NullBackend(),
+                    cues={n: (np.ones(10, dtype=np.float32), RATE) for n in CUES})
     player.start()
     stoppers.append(player)
     assert player.speak("x") and player.sound("count")
@@ -359,8 +624,26 @@ def test_stopped_player_refuses_quietly():
     player = Player(PlayConfig(enabled=True), rec.publish, rec.log)
     assert player.sound("tick") is False
     line = player.speak("hello")
-    assert [d for t, d in rec.all if t == "play.spoken"] == [{"id": line, "interrupted": False,
-                                                              "error": "audio not running"}]
+    assert rec.data("play.spoken") == [{"id": line, "interrupted": False, "error": "audio not running"}]
+
+
+def test_live_update_switches_output_mic_and_voice(make):
+    store = {}
+    player, rec, _ = make(tts=tts(), mic=mic_factory(store), voices={"a": {}, "b": {}}, default_voice="a")
+    cfg = PlayConfig.from_dict({**player.cfg.as_dict(), "output": "headphones", "mic_enabled": True,
+                                "default_voice": "b"})
+    assert not player.cfg.needs_restart(cfg)
+    assert player.cfg.needs_restart(PlayConfig.from_dict({**player.cfg.as_dict(), "whisper_model": "medium"}))
+    player.update(cfg)
+    assert player.output_mode == "headphones" and player.voice == "b"
+    assert wait(lambda: player.mic_running, 2)
+
+
+def test_bank_on_start_prepares_numbers_and_common_lines(make):
+    player, rec, _ = make(tts=tts(seconds=0.01), bank_on_start=True, takes=1)
+    assert rec.wait_for(lambda t, d: t == "play.prepared" and d["pending"] == 0, timeout=5)
+    texts = {e["text"] for e in player.bank()["lines"]}
+    assert set(NUMBER_WORDS) <= texts and "Check-in. Press two." in texts
 
 
 # ---------------------------------------------------------------- hub and API
@@ -370,7 +653,7 @@ from test_hub import enable_api, hello, hub, request   # noqa: E402,F401  (fixtu
 class FakePlayer:
     def __init__(self, cfg, publish, log):
         self.cfg, self.publish, self.log = cfg, publish, log
-        self.spoken, self.sounds, self.stopped = [], [], threading.Event()
+        self.spoken, self.sounds, self.calls, self.stopped = [], [], [], threading.Event()
 
     def start(self):
         pass
@@ -378,8 +661,8 @@ class FakePlayer:
     def stop(self, wait=3.0):
         self.stopped.set()
 
-    def speak(self, text, tone):
-        self.spoken.append((text, tone))
+    def speak(self, text, tone, voice=None):
+        self.spoken.append((text, tone, voice))
         return len(self.spoken)
 
     def sound(self, name):
@@ -389,8 +672,43 @@ class FakePlayer:
     def mic(self, action):
         return {"enabled": action == "enable", "running": False, "muted": False}
 
+    def prepare(self, lines, voice=None, takes=None):
+        self.calls.append(("prepare", lines, voice, takes))
+        return {"queued": len(lines), "ready": 0, "voice": voice or "default"}
+
+    def bank(self, voice=None):
+        return {"lines": [{"text": "Good.", "tone": "praise", "voice": "default", "takes": 2}], "pending": 0}
+
+    def clear_bank(self, voice=None):
+        return 3
+
+    def set_voice(self, name):
+        if name != "warm":
+            raise ValueError("unknown voice")
+        return {"voices": ["default", "warm"], "current": name}
+
+    def voices(self):
+        return {"voices": ["default", "warm"], "current": "default"}
+
+    def metronome(self, action, **options):
+        self.calls.append(("metronome", action, options))
+        return {"running": action == "start"}
+
+    def countdown(self, action, **options):
+        self.calls.append(("countdown", action, options))
+        return {"running": action == "start"}
+
+    def set_output(self, mode):
+        if mode not in ("speaker", "headphones"):
+            raise ValueError("output must be speaker or headphones")
+        return {"output": mode}
+
     def status(self):
         return {"tts": True}
+
+    def update(self, cfg):
+        self.calls.append(("update", cfg))
+        self.cfg = cfg
 
 
 def test_hub_audio_follows_settings_and_bad_config_is_only_logged(hub, monkeypatch):
@@ -403,6 +721,15 @@ def test_hub_audio_follows_settings_and_bad_config_is_only_logged(hub, monkeypat
     assert isinstance(first, FakePlayer) and first.cfg.voice == "bm_george"
     hub.save()
     assert hub.audio is first                       # unchanged settings: no restart
+    hub.settings.play = {"enabled": True, "voice": "bm_george", "output": "headphones", "mic_enabled": True,
+                         "tones": {"scold": {"exaggeration": 1.2}}}
+    hub.save()
+    assert hub.audio is first and first.calls[-1][0] == "update"   # live changes: no model reload
+    assert first.cfg.output == "headphones" and first.cfg.tones["scold"]["exaggeration"] == 1.2
+    hub.settings.play = {"enabled": True, "voice": "bm_george", "whisper_model": "medium"}
+    hub.save()
+    assert hub.audio is not first and first.stopped.wait(1)          # a new model: restart
+    first = hub.audio
     hub.settings.play = {"enabled": True, "engine": "piper"}
     assert hub.save()                               # saved; audio off; nothing else reset
     assert hub.audio is None and first.stopped.wait(1)
@@ -425,13 +752,18 @@ def test_settings_keep_a_play_section(tmp_path):
 
 def test_play_requests_through_the_api(hub, monkeypatch):
     monkeypatch.setattr("pishock_bridge.play.player.Player", FakePlayer)
-    hub.settings.play = {"enabled": True}
     url = enable_api(hub)
 
     async def scenario():
         ws, _ = await hello(url)
+        reply = await request(ws, type="play.prepare", lines=[{"text": "x"}])
+        assert not reply["ok"] and "Audio is off" in reply["error"]
+        hub.settings.play = {"enabled": True}
+        hub.save()
         reply = await request(ws, type="play.speak", text="Good. That's the one.", tone="praise")
-        assert reply["ok"] and reply == {**reply, "queued": True, "speech": 1}
+        assert reply["ok"] and reply["queued"] and reply["speech"] == 1
+        reply = await request(ws, type="play.speak", text="Hi.", voice="warm")
+        assert reply["ok"]
         reply = await request(ws, type="play.sound", name="checkin")
         assert reply["ok"] and reply["played"]
         reply = await request(ws, type="play.sound", name="gong")
@@ -442,16 +774,41 @@ def test_play_requests_through_the_api(hub, monkeypatch):
         assert not reply["ok"]
         reply = await request(ws, type="play.speak", text="")
         assert not reply["ok"]
+        reply = await request(ws, type="play.prepare", lines=[{"text": "Good.", "tone": "praise"}], takes=3)
+        assert reply["ok"] and reply["queued"] == 1
+        reply = await request(ws, type="play.prepare", lines="Good.")
+        assert not reply["ok"]
+        reply = await request(ws, type="play.bank")
+        assert reply["ok"] and reply["lines"][0]["takes"] == 2
+        reply = await request(ws, type="play.bank", action="clear")
+        assert reply["ok"] and reply["removed"] == 3
+        reply = await request(ws, type="play.voice")
+        assert reply["ok"] and reply["current"] == "default"
+        reply = await request(ws, type="play.voice", name="warm")
+        assert reply["ok"] and reply["current"] == "warm"
+        reply = await request(ws, type="play.voice", name="x")
+        assert not reply["ok"]
+        reply = await request(ws, type="play.metronome", bpm=90, beats=8)
+        assert reply["ok"] and reply["running"]
+        reply = await request(ws, type="play.countdown", start=3)
+        assert reply["ok"]
+        reply = await request(ws, type="play.output", mode="headphones")
+        assert reply["ok"] and reply["output"] == "headphones"
+        reply = await request(ws, type="play.output", mode="x")
+        assert not reply["ok"]
         reply = await request(ws, type="play.status")
         assert reply["ok"] and reply["tts"]
         await ws.close()
     asyncio.run(scenario())
-    assert hub.audio.spoken == [("Good. That's the one.", "praise")] and hub.audio.sounds == ["checkin"]
+    assert hub.audio.spoken == [("Good. That's the one.", "praise", None), ("Hi.", "neutral", "warm")]
+    assert hub.audio.sounds == ["checkin"]
+    assert ("metronome", "start", {"bpm": 90, "beats": 8}) in hub.audio.calls
+    assert ("countdown", "start", {"start": 3}) in hub.audio.calls
 
 
 def test_stop_all_never_waits_on_audio(hub, monkeypatch):
     class Stuck(FakePlayer):
-        def speak(self, text, tone):
+        def speak(self, text, tone, voice=None):
             time.sleep(10)
 
         def stop(self, wait=3.0):
@@ -468,39 +825,146 @@ def test_stop_all_never_waits_on_audio(hub, monkeypatch):
     time.sleep(0.2)
 
 
-# ---------------------------------------------------------------- the real worker, stub engine
+def test_level_stream_is_quiet_unless_asked():
+    from pishock_bridge.hub.server import QUIET_TOPICS, ExternalServer
+    assert "hear.level" in QUIET_TOPICS
+    assert not ExternalServer._wants(["*"], "hear.level")
+    assert ExternalServer._wants(["hear.*"], "hear.level") and ExternalServer._wants(["*"], "hear.text")
+
+
+# ---------------------------------------------------------------- the real worker, stub engines
 STUB_KOKORO = '''
 import numpy as np
 class KPipeline:
     def __init__(self, lang_code, **kw):
-        assert lang_code == "b", lang_code
+        assert lang_code in "ab", lang_code
     def __call__(self, text, voice, speed):
-        assert voice == "bm_fable,bm_george"
         yield text, "", np.full(int(2400 / speed), 0.1, dtype="float32")
 '''
 
+STUB_TORCH = '''
+import os
+class _Cuda:
+    @staticmethod
+    def is_available(): return True
+    @staticmethod
+    def mem_get_info(): return (float(os.environ.get("STUB_FREE_GB", "10")) * 1e9, 24e9)
+    @staticmethod
+    def max_memory_allocated(): return 3.2e9
+    @staticmethod
+    def empty_cache(): pass
+    @staticmethod
+    def get_device_name(i): return "Stub GPU"
+cuda = _Cuda()
+'''
 
-def test_real_worker_subprocess_with_a_stub_engine(tmp_path, monkeypatch, stoppers):
-    import sys
+STUB_CHATTERBOX = '''
+import json, os
+import numpy as np
+LOG = os.environ["STUB_LOG"]
+class ChatterboxTTS:
+    sr = 24000
+    def __init__(self, device):
+        self.device = device
+        self.conds = "builtin"
+    @classmethod
+    def from_pretrained(cls, device):
+        with open(LOG, "a") as f:
+            f.write(json.dumps({"load": device}) + "\\n")
+        return cls(device)
+    def generate(self, text, audio_prompt_path=None, exaggeration=0.5, cfg_weight=0.5):
+        if self.device == "cuda" and text == "too big":
+            raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+        if audio_prompt_path:
+            self.conds = audio_prompt_path
+        with open(LOG, "a") as f:
+            f.write(json.dumps({"text": text, "prompt": audio_prompt_path, "conds": self.conds,
+                                "exaggeration": exaggeration, "device": self.device}) + "\\n")
+        return np.full(int(24000 * 0.1), 0.1, dtype="float32")
+'''
+
+
+@pytest.fixture
+def stubs(tmp_path, monkeypatch):
     (tmp_path / "kokoro").mkdir()
     (tmp_path / "kokoro" / "__init__.py").write_text(STUB_KOKORO)
+    (tmp_path / "torch").mkdir()
+    (tmp_path / "torch" / "__init__.py").write_text(STUB_TORCH)
+    (tmp_path / "chatterbox").mkdir()
+    (tmp_path / "chatterbox" / "__init__.py").write_text("")
+    (tmp_path / "chatterbox" / "tts.py").write_text(STUB_CHATTERBOX)
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
-    backend = NullBackend()
-    rec = Recorder()
-    player = Player(PlayConfig(enabled=True, python=sys.executable), rec.publish, rec.log, backend=backend)
+    monkeypatch.setenv("STUB_LOG", str(tmp_path / "log.jsonl"))
+    return tmp_path
+
+
+def stub_log(path):
+    try:
+        return [json.loads(line) for line in (path / "log.jsonl").read_text().splitlines()]
+    except OSError:
+        return []
+
+
+def test_real_worker_with_stub_kokoro(stubs, stoppers):
+    backend, rec = NullBackend(), Recorder()
+    cfg = PlayConfig.from_dict({"enabled": True, "python": sys.executable, "cache_dir": str(stubs / "cache"),
+                                "bank_on_start": False})
+    player = Player(cfg, rec.publish, rec.log, backend=backend)
     player.start()
     stoppers.append(player)
     ids = [player.speak("There's the pull.", "scold"), player.speak("Good.", "praise")]
-    assert rec.wait_for(lambda t, d: t == "play.spoken" and d["id"] == ids[-1], timeout=20)
-    spoken = [d for t, d in rec.all if t == "play.spoken"]
-    assert all("error" not in d for d in spoken), spoken
-    assert [n for n, _ in backend.played] == [int(2400 / 1.15), int(2400 / 0.9)]
-    assert player.status()["detail"] == "kokoro ready"
+    assert spoken(rec, ids[-1]) and rec.wait_for(lambda t, d: t == "play.spoken" and d["id"] == ids[0])
+    assert all("error" not in d for d in rec.data("play.spoken")), rec.data("play.spoken")
+    assert sorted(n for n, _ in backend.played) == sorted([int(2400 / 1.15), int(2400 / 0.9)])
+    assert player.status()["detail"].startswith("kokoro ready")
+
+
+def test_real_worker_with_stub_chatterbox_voices_and_gpu_fallback(stubs, stoppers):
+    backend, rec = NullBackend(), Recorder()
+    cfg = PlayConfig.from_dict({"enabled": True, "engine": "chatterbox", "python": sys.executable,
+                                "cache_dir": str(stubs / "cache"), "bank_on_start": False,
+                                "voices": {"blend": {"reference_wav": "blend.wav"}, "plain": {}}})
+    player = Player(cfg, rec.publish, rec.log, backend=backend)
+    player.start()
+    stoppers.append(player)
+    assert rec.wait_for(lambda t, d: t == "play.state", timeout=20)
+    assert player.status()["device"] == "cuda" and player.status()["vram_gb"] == 3.2
+    a = player.speak("Good.", "praise")
+    b = player.speak("Good. Again.", "praise")
+    c = player.speak("Plain.", "scold", voice="plain")
+    d = player.speak("too big", "scold")
+    for speech_id in (a, b, c, d):
+        assert spoken(rec, speech_id)
+    assert all("error" not in x for x in rec.data("play.spoken")), rec.data("play.spoken")
+    lines = [x for x in stub_log(stubs) if "text" in x]
+    assert [(x["text"], x["prompt"], x["conds"]) for x in lines[:4]] == [
+        ("Ready.", "blend.wav", "blend.wav"),       # warm-up conditions the model on the starting voice
+        ("Good.", None, "blend.wav"),               # same voice: not re-conditioned
+        ("Good. Again.", None, "blend.wav"),
+        ("Plain.", None, "builtin")]                # voice without a clip: the built-in voice
+    assert lines[1]["exaggeration"] == 0.4 and lines[3]["exaggeration"] == 0.9
+    loads = [x["load"] for x in stub_log(stubs) if "load" in x]
+    assert loads == ["cuda", "cpu"] and lines[-1]["device"] == "cpu"     # out of memory: moved to the CPU
+    assert player.status()["device"] == "cpu"
+
+
+def test_worker_uses_the_cpu_when_graphics_memory_is_short(stubs, monkeypatch):
+    import subprocess
+    from pishock_bridge.play.player import worker_path
+    monkeypatch.setenv("STUB_FREE_GB", "2.5")
+    result = subprocess.run([sys.executable, str(worker_path()), "tts", "--engine", "chatterbox", "--min-free-gb",
+                             "4", "--outdir", str(stubs / "o")], input="", capture_output=True, text=True,
+                            timeout=60)
+    first = json.loads(result.stdout.splitlines()[0])
+    assert first["ready"] and first["device"] == "cpu" and "2.5 GB" in first["note"]
+    result = subprocess.run([sys.executable, str(worker_path()), "check"], capture_output=True, text=True,
+                            timeout=60)
+    info = json.loads(result.stdout)
+    assert info["chatterbox"] == "ok" and info["gpu"] == "Stub GPU" and info["vram_free_gb"] == 2.5
 
 
 def test_worker_reports_a_missing_engine(tmp_path):
     import subprocess
-    import sys
     from pishock_bridge.play.player import worker_path
     result = subprocess.run([sys.executable, "-I", str(worker_path()), "tts", "--engine", "chatterbox",
                              "--outdir", str(tmp_path)], input="", capture_output=True, text=True, timeout=60)

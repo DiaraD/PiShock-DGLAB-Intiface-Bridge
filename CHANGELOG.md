@@ -1,14 +1,25 @@
 # Changelog
 
-## Unreleased — speech, cue sounds and microphone
+## Unreleased — voice, metronome and microphone
 
-- **The bridge can speak** (`play.speak`), play three cue sounds (`play.sound`: `checkin`, `tick`, `count`) and, optionally, hear three words (`hear.close`, `hear.zero`, `hear.hold`). Everything is off until `"play": {"enabled": true}` is set in settings.json. See docs/PLAY.md.
-- Voices run in a separate local Python environment (default `G:\AI\piper`), so the bridge itself stays small. Two engines:
-  - **Kokoro** (default, voice blend `bm_fable,bm_george`): tones differ by speed and volume.
-  - **Chatterbox** (optional): an emotion dial per tone, so a scold sounds angry and praise sounds warm. It can keep the Kokoro voice by cloning a reference clip made with `make-reference`.
-- Lines are spoken in order; a cue cuts off a line that is playing. The microphone is muted while anything plays and for 0.5 s after.
-- Audio never holds up the devices: it runs on its own thread, every failure is logged and turns into silence, and `stop.all` doesn't touch it.
-- `python -m pishock_bridge.play audition` speaks ten test lines (two per tone), plays the cues, and with `--mic` reports the words it hears.
+- **Voice page with one-click install.** Chatterbox (a voice that sounds angry, warm or teasing as the tone asks), Whisper (dictation) and Kokoro (to record the approved voice blend) go into a private folder. It uses the CUDA build on an NVIDIA card. After the install it runs offline. *Repair* and *Remove* are on the same page. See docs/PLAY.md.
+- **Speech** (`play.speak`):
+  - Lines play in order.
+  - Every line is kept once made, so it plays at once next time.
+  - `play.prepare` makes lines ahead of time, with several takes each so repeats don't sound copied. Live lines go first.
+- **Voices.** Several voices, each from a short recording; switch them per session or per line (`play.voice`).
+- **Graphics memory.** Chatterbox uses the graphics card only when enough memory is free, and moves to the processor by itself if the card fills up.
+- **Cues, metronome and countdown:**
+  - three cue sounds (`checkin`, `tick`, `count`); a cue cuts off a line that is playing;
+  - an even metronome that plays under speech (`play.metronome`);
+  - countdowns in the voice (`play.countdown`).
+- **Microphone:**
+  - dictation of everything said (`hear.text`);
+  - the three game words (`hear.close`, `hear.zero`, `hear.hold`);
+  - loudness (`hear.level`).
+  - With the PC speaker the microphone is muted while the bridge plays. With headphones it is never muted (`play.output`).
+- **Safety.** Audio never holds up the devices. It runs on its own thread, every failure is logged and becomes silence, and `stop.all` doesn't touch it. Everything is off until turned on.
+- `python -m pishock_bridge.play audition | check | install | make-reference | make-cues`.
 
 ## Unreleased — fixes from the hardware tests
 

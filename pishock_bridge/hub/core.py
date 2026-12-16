@@ -185,16 +185,23 @@ class Hub:
         if wanted == self._audio_config and (self.audio is not None) == bool(wanted.get('enabled')):
             return
         self._audio_config = wanted
+        cfg = None
+        if wanted.get('enabled'):
+            from ..play.config import PlayConfig
+            try:
+                cfg = PlayConfig.from_dict(wanted)
+            except (ValueError, TypeError) as exc:
+                self.log(f'Audio is off: {exc}', source='play', level='warn')
+        if cfg is not None and self.audio is not None and not cfg.needs_restart(self.audio.cfg):
+            try:
+                self.audio.update(cfg)          # voices, tones, output, microphone: no model reload
+                return
+            except Exception as exc:
+                self.log(f'Audio settings not applied live ({exc}); restarting audio', source='play', level='warn')
         old, self.audio = self.audio, None
         if old is not None:
             threading.Thread(target=old.stop, daemon=True, name='PlayStop').start()
-        if not wanted.get('enabled'):
-            return
-        from ..play.config import PlayConfig
-        try:
-            cfg = PlayConfig.from_dict(wanted)
-        except (ValueError, TypeError) as exc:
-            self.log(f'Audio is off: {exc}', source='play', level='warn')
+        if cfg is None:
             return
         if player_factory is None:
             from ..play.player import Player as player_factory
@@ -206,7 +213,12 @@ class Hub:
         except Exception as exc:
             self.log(f'Audio could not start: {exc}', source='play', level='warn')
 
-    def play_speak(self, text, tone='neutral') -> dict:
+    def _player(self):
+        if self.audio is None:
+            raise ConnectionError('Audio is off (play.enabled in the settings, or the Voice page)')
+        return self.audio
+
+    def play_speak(self, text, tone='neutral', voice=None) -> dict:
         text = str(text or '').strip()
         if not text:
             raise ValueError('"text" is required')
@@ -215,7 +227,36 @@ class Hub:
         if self.audio is None:
             self.bus.publish('play.spoken', {'id': None, 'interrupted': False, 'error': 'audio off'})
             return {'queued': False, 'reason': 'audio off'}
-        return {'queued': True, 'speech': self.audio.speak(text, str(tone or 'neutral'))}
+        return {'queued': True, 'speech': self.audio.speak(text, str(tone or 'neutral'), voice)}
+
+    def play_prepare(self, lines, voice=None, takes=None) -> dict:
+        if not isinstance(lines, list):
+            raise ValueError('"lines" must be a list of {"text", "tone"}')
+        for line in lines:
+            if not isinstance(line, dict) or not str(line.get('text') or '').strip() \
+                    or len(str(line.get('text'))) > 400:
+                raise ValueError('each line needs "text" (at most 400 characters) and may have "tone"')
+        return self._player().prepare(lines, voice, takes)
+
+    def play_bank(self, action='list', voice=None) -> dict:
+        if action == 'list':
+            return self._player().bank(voice)
+        if action == 'clear':
+            return {'removed': self._player().clear_bank(voice)}
+        raise ValueError('"action" must be list or clear')
+
+    def play_voice(self, name=None) -> dict:
+        player = self._player()
+        return player.set_voice(name) if name else player.voices()
+
+    def play_metronome(self, action='start', **options) -> dict:
+        return self._player().metronome(action, **options)
+
+    def play_countdown(self, action='start', **options) -> dict:
+        return self._player().countdown(action, **options)
+
+    def play_output(self, mode) -> dict:
+        return self._player().set_output(mode)
 
     def play_sound(self, name) -> dict:
         from ..play.config import CUES
