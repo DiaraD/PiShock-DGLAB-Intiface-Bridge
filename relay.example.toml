@@ -8,6 +8,10 @@ master_model_id = "master"               # the model id as Open WebUI lists it
 chat_title = "Session"
 chat_poll_s = 1.0                        # a stop word typed in the chat lands within this
 
+# --- Microphone (bridge Voice page) ---
+spoken_stop_words = ["red"]              # said aloud: stop at once (single words; not "stop": "don't stop")
+heard_to_master = true                   # what is said goes into the Master's context as heard: "..."
+
 # --- Bridge (v0.5.0 WebSocket API, Control page) ---
 bridge_ws_url = "ws://127.0.0.1:54830"
 bridge_token = ""

@@ -27,13 +27,13 @@ python -m relay demo                    (the whole relay with a MOCK bridge: typ
 
 | Rule | Behaviour |
 |---|---|
-| Any B1 press, a stop word typed in the chat (`stop`, `red`, `safeword`), a missed check-in, the B1/B2 heartbeat stopping for 3 s (10 s while held), B1/B2 disconnecting, the bridge dropping | **STOPPED**: everything to zero at once, sent before anything else; red light; an out-of-character message in the chat |
+| Any B1 press, a stop word typed in the chat (`stop`, `red`, `safeword`), the spoken safeword (`red`, when the bridge's microphone is on), a missed check-in, the B1/B2 heartbeat stopping for 3 s (10 s while held), B1/B2 disconnecting, the bridge dropping | **STOPPED**: everything to zero at once, sent before anything else; red light; an out-of-character message in the chat |
 | 3+ pulls not asked for within 5 s, 3+ B2 presses outside any window within 10 s, B3/B4 held 3 s without permission, any other sensor dropping, the Master's `stop:confirm` | **PAUSED**: everything to zero; immediate check-in |
 | Check-ins | Random 90–180 s, a 20 s window, delayed at most 30 s by a game window. Only a real press-and-release (under 3 s) on B2 answers |
 | Ceilings | Every level and pulse is clamped to the ceiling in `relay.toml` and refused unless RUNNING. Levels move in 5 % steps |
 | Pulses | The Master decides when (your choice). The relay caps the intensity at the ceiling, uses `pulse_seconds` (0.3 s), and keeps `pulse_min_interval_s` (10 s) between pulses |
 | Civet edge | Level outputs to 0 at once; the cut is counted for the Master |
-| Leaving STOPPED or PAUSED | Only your own message in the chat: a full sentence (4+ words) containing "continue". After a pause, answer the check-in on B2 first. "end" finishes. **The Master can stop or pause, but never resume.** |
+| Leaving STOPPED or PAUSED | Only your own typed message in the chat (never speech): a full sentence (4+ words) containing "continue". After a pause, answer the check-in on B2 first. "end" finishes. **The Master can stop or pause, but never resume.** |
 | The Master is slow or silent | After 10 s the rule's default applies and "conductor absent" is logged. The session keeps running on local rules |
 | A bug in the relay | Fail-safe: everything to zero, STOPPED, and the loops keep running so B1 still works |
 | Closing the relay | Everything to zero |
@@ -54,6 +54,13 @@ While STOPPED or PAUSED, the Master's device commands are ignored and its lines 
 3. **Heartbeat.** The relay subscribes to `pawprint.heartbeat` (about once a second per button, paused while the button is held) and `pawprint.link`. Silence longer than `stale_frame_s` (3 s), or `held_grace_s` (10 s) while held, on B1 or B2 means STOPPED.
 
 During a session, also turn off *Expose* for Intiface on every output the relay drives, so only the relay drives them.
+
+## Speech in (bridge microphone, `hear.text`)
+
+- The spoken safeword (`spoken_stop_words`, default `red`) stops at once, in every state, without the Master. Only dedicated words: dictation hears "stop" inside "don't stop", so `stop` is not a spoken safeword by default. A false stop is the safe direction.
+- Everything else said is only information: it goes into the Master's next context line as `heard: "…"` (`heard_to_master`, at most `heard_max_chars`). The Master decides whether to use it.
+- Speech never opens, resumes, ends or escalates anything.
+- The microphone is optional and can fail, be muffled or mishear; B1 stays the main stop.
 
 ## Files
 

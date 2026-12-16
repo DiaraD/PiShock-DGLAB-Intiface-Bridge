@@ -60,6 +60,11 @@ class RelayConfig:
     end_word: str = "end"
     confirm_min_words: int = 4
 
+    # Words spoken into the microphone (bridge dictation, hear.text)
+    spoken_stop_words: list[str] = field(default_factory=lambda: ["red"])   # stop, like B1; never resume
+    heard_to_master: bool = True      # transcripts go into the Master's next context line
+    heard_max_chars: int = 200
+
     # Speech
     kokoro_voice: str = "bm_fable,bm_george"
     speak_max_words: int = 12
@@ -91,6 +96,8 @@ class RelayConfig:
             problems.append("pulse_seconds must be 0.1..15")
         if not 0 < self.checkin_min_s <= self.checkin_max_s:
             problems.append("check-in interval must satisfy 0 < min <= max")
+        if any(not str(w).strip() or " " in str(w).strip() for w in self.spoken_stop_words):
+            problems.append("spoken_stop_words must be single words")
         if self.chat_poll_s <= 0 or self.chat_poll_s > 2:
             problems.append("chat_poll_s must be in (0, 2]")
         if problems:

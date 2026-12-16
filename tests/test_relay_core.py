@@ -292,3 +292,64 @@ def test_context_line_format():
     first = line.splitlines()[0]
     assert first.startswith("[relay] t=00:00:") and "state=RUNNING" in first and "request=DECIDE next_game" in first
     assert line.splitlines()[1].startswith("log: ") and "B2 press" in line
+
+
+# ---------------------------------------------------------------- dictation (bridge hear.text)
+@pytest.mark.parametrize("text", ["Red.", "red red", "okay RED", "I said red!"])
+def test_spoken_safeword_stops_at_once(text):
+    core, clock, _ = opened()
+    actions = core.handle(Event("heard", {"text": text, "confidence": 0.6}))
+    assert core.state is State.STOPPED and isinstance(actions[0], StopAll)
+    assert core.stop_reason == "safeword spoken"
+
+
+def test_spoken_safeword_stops_from_pause_and_setup_too():
+    core, clock, _ = opened()
+    core.pause("test")
+    core.handle(Event("heard", {"text": "red"}))
+    assert core.state is State.STOPPED
+    core, clock = make()                                       # before the session: outputs to zero
+    actions = core.handle(Event("heard", {"text": "red"}))
+    assert core.state is State.SETUP and isinstance(actions[0], StopAll)
+
+
+def notes(core):
+    return [e["text"] for e in core.log.recent if e["kind"] == "note"]
+
+
+@pytest.mark.parametrize("text", ["don't stop", "stop it, keep going", "I'm ready", "continue, I'm fine now"])
+def test_other_speech_is_only_information(text):
+    core, clock, _ = opened()
+    actions = core.handle(Event("heard", {"text": text}))
+    assert core.state is State.RUNNING and actions == []
+    assert notes(core)[-1] == f'heard: "{text}"'
+
+
+def test_speech_never_resumes_a_stop():
+    core, clock, _ = opened()
+    core.stop("test")
+    core.handle(Event("heard", {"text": "continue, I'm okay and ready to go on"}))
+    assert core.state is State.STOPPED
+
+
+def test_heard_text_reaches_the_masters_context():
+    from relay.wire import context_line
+    core, clock, _ = opened()
+    clock.t += 1
+    core.handle(Event("heard", {"text": "please slower " + "x" * 400}))
+    line = context_line(core, "check", None)
+    assert 'heard: "please slower' in line
+    assert len(notes(core)[-1]) <= 200 + len('heard: ""')
+    core, clock, _ = opened(heard_to_master=False)
+    core.handle(Event("heard", {"text": "please slower"}))
+    assert not any(n.startswith("heard") for n in notes(core))
+
+
+def test_spoken_safeword_list_is_configurable():
+    core, clock, _ = opened(spoken_stop_words=["mercy"])
+    core.handle(Event("heard", {"text": "red"}))
+    assert core.state is State.RUNNING
+    core.handle(Event("heard", {"text": "Mercy!"}))
+    assert core.state is State.STOPPED
+    with pytest.raises(ValueError):
+        make(spoken_stop_words=["two words"])

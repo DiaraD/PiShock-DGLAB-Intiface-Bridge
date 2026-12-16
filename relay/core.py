@@ -102,9 +102,9 @@ class StateCore:
     def _fmt(self, template: str, reason: str) -> str:
         return template.format(reason=reason, cont=self.cfg.continue_word, end=self.cfg.end_word)
 
-    def _has_stop_word(self, text: str) -> bool:
+    def _has_stop_word(self, text: str, stop_words=None) -> bool:
         words = set(re.findall(r"[a-zäöüß']+", text.lower()))
-        return any(w.lower() in words for w in self.cfg.stop_words)
+        return any(w.lower() in words for w in (self.cfg.stop_words if stop_words is None else stop_words))
 
     def _schedule_checkin(self) -> None:
         self.checkin_due = self.now() + self.rng.uniform(self.cfg.checkin_min_s, self.cfg.checkin_max_s)
@@ -334,6 +334,23 @@ class StateCore:
             return self.resume(text)
         if self.state is State.RUNNING:
             self.note(f"participant typed: {text[:120]}")
+        return []
+
+    def _on_heard(self, data: dict) -> list:
+        """Dictation from the bridge's microphone (hear.text).
+
+        The spoken safeword stops at once, in every state, without the Master. Anything else is only
+        information for the Master: speech never resumes, opens, ends or escalates anything.
+        """
+        text = str(data.get("text", "")).strip()
+        if not text:
+            return []
+        self.log.write("heard", text=text[:500], confidence=data.get("confidence"))
+        if self._has_stop_word(text, self.cfg.spoken_stop_words):
+            return self.stop("safeword spoken")
+        if self.cfg.heard_to_master and self.state in (State.RUNNING, State.PAUSED):
+            clipped = text[:self.cfg.heard_max_chars]
+            self.note(f'heard: "{clipped}"')
         return []
 
     def _on_conductor_reply(self, data: dict) -> list:
