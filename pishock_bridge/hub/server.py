@@ -354,6 +354,14 @@ class ExternalServer:
             # Same as "Release all external": every API/OSC/scene level, the scene, and a PiShock STOP.
             hub.release_all_external()
             return {}
+        if kind == 'play.speak':
+            return self.hub.play_speak(message.get('text'), message.get('tone', 'neutral'))
+        if kind == 'play.sound':
+            return self.hub.play_sound(message.get('name'))
+        if kind == 'play.mic':
+            return self.hub.play_mic(message.get('action', 'state'))
+        if kind == 'play.status':
+            return self.hub.play_status()
         if kind == 'sensor.light':
             return hub.sensor_light(message.get('sensor'), str(message.get('color', 'off')), message.get('blink'),
                                     str(message.get('speed', 'slow')))

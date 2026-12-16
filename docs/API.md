@@ -52,6 +52,10 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 | `output.release` | `output`? | Drop your level on one output, or on all |
 | `pishock.stop` | `output`? | PiShock STOP (`m=e`) to that output's shocker, or to every shocker. Needs no *Allow external control*; cuts a running pulse. The reply has `stopped` {shocker: sent} |
 | `stop.all` | – | Same as *Release all external*: every API/OSC/scene level, the scene, and a PiShock STOP to every shocker |
+| `play.speak` | `text`, `tone`? | Speak a short line (2–5 s; at most 400 characters). `tone`: `scold`, `praise`, `command`, `tease`, `neutral` (also `cold`/`flat` → neutral, `playful` → tease). Lines are spoken in order. The reply has `queued` and the line's `speech` id; progress comes as `play.speaking` / `play.spoken`. With audio off: `queued: false` |
+| `play.sound` | `name` | Cue sound: `checkin` (two-tone beep), `tick` (click), `count` (low pip). Plays at once and cuts off a line being spoken; the remaining lines follow |
+| `play.mic` | `action`: `enable`, `disable` or `state` | Microphone words on or off for this run; the reply has `enabled`, `running`, `muted` |
+| `play.status` | – | `tts`, `detail`, `engine`, `voice`, `mic`, `backend` |
 | `patterns.list` | – | Waveform names for `output.pattern`: `basic`, and the official `coyote` / `opossum` ones |
 | `sensor.light` | `sensor`, `color`, `blink`?, `speed`? | Pawprint shoulder light: `off yellow red purple blue cyan green white`; with `blink`, flashes between `color` and `blink` (`speed`: `slow`, `fast`) |
 | `sensor.zero` | `sensor` | Civet: take the current pressure as zero |
@@ -84,6 +88,10 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 | `civet.pressure` *(only if asked)* | `sensor`, `kpa`, `level`, `baseline`, `squeezing`, every 100 ms |
 | `civet.status` | `sensor`, and `battery` (%), or `recalibrate` + `reason`, or `baseline_shift` (kPa) |
 | `civet.calibrate` / `civet.test` / `civet.leak` | `sensor`, `phase`, `prompt`, `seconds_left`, `progress`, …; finally `phase: done` with the result (`calibration`; `rows` + `recommended` + `recording`; `leak` + `recording`) or `phase: failed` with `error` |
+| `play.speaking` | `id`, `text`, `tone` — a line starts playing |
+| `play.spoken` | `id`, `interrupted` (cut off by a cue), and `error` if it could not be spoken |
+| `play.state` | `tts`, `mic`, `detail` — when speech or the microphone becomes ready or unavailable |
+| `hear.close` / `hear.zero` / `hear.hold` | `word` — the participant said exactly that word (microphone on). Nothing is sent for anything else, and nothing while the bridge is speaking or for 0.5 s after |
 | `scene.state` | `playing`, `name`, `reason` |
 | `scene.step` | `name`, `step`, `do`, `label` |
 | `scene.event` | `name`, `scene`, `data` — from an `emit` step |
