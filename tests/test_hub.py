@@ -929,6 +929,7 @@ def test_trigger_mode_phantom_quick_taps_and_ping_splits():
         client.handler(None, bytes((0x5B, 1, 1)))
         await asyncio.sleep(0.15)
         assert _buttons(events) == [True, False]
+        session._last_ping = session.clock()               # a ping just went out (don't rely on the schedule)
         client.handler(None, bytes((0x5A, 1, 1, 0)))       # a held press...
         await asyncio.sleep(0.05)
         writes_while_held = len(client.writes)
@@ -1139,3 +1140,33 @@ async def test_upright_position_and_scene_waits_for_tilt(hub):
     hub.dg_events.put(('pawprint', (PAW_ADDR, 'tilt', {'tilted': False, 'amount': 5, 'percent': 4})))
     hub.pump()
     assert wait_until(lambda: not server.player.playing)
+
+
+def test_a_rearm_timer_that_fires_early_still_waits_the_full_gap(monkeypatch):
+    """Windows: asyncio may run a timer up to one 15.6 ms clock tick early. The merge window must still
+    be REARM_GAP long, measured with perf_counter."""
+    import pishock_bridge.dglab_pawprint as dp
+    events = []
+
+    async def scenario():
+        client, session = _trigger_session(events, long_press_ms=2000)
+        task = asyncio.create_task(session.run())
+        await asyncio.sleep(0.6)                            # past the mode-change phantom window
+        loop = asyncio.get_running_loop()
+        real_call_later = loop.call_later
+        def early(delay, cb, *a):                           # only the release timer fires early
+            if getattr(cb, "__name__", "") == "_deferred_release":
+                delay = max(0.0, delay - 0.03)
+            return real_call_later(delay, cb, *a)
+        monkeypatch.setattr(loop, "call_later", early)
+        client.handler(None, bytes((0x5A, 1, 1, 0)))
+        session._last_ping = session.clock()
+        client.handler(None, bytes((0x5B, 1, 1)))
+        await asyncio.sleep(dp.REARM_GAP - 0.015)           # the timer has fired (early) by now...
+        client.handler(None, bytes((0x5A, 1, 1, 0)))       # ...but the re-press is inside the gap
+        await asyncio.sleep(0.2)
+        assert _buttons(events) == [True]                   # one press, not press-release-press
+        client.is_connected = False
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(scenario())

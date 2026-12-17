@@ -185,6 +185,7 @@ class PawprintSession:
         self._phantom_active = False
         self._reconfigure = False
         self._last_ping = -1e9
+        self._release_at = 0.0
         self._last_reply = clock()
         self._silent = False
         self._frames = 0
@@ -324,6 +325,7 @@ class PawprintSession:
                     return
                 if self._loop is not None and now - self._last_ping < 1.0:
                     # A ping may have split this press; wait briefly for the re-press.
+                    self._release_at = time.perf_counter()
                     self._release_handle = self._loop.call_later(REARM_GAP, self._deferred_release)
                 else:
                     self._set_pressed(False)
@@ -336,6 +338,13 @@ class PawprintSession:
             self.publish(kind, data)
 
     def _deferred_release(self):
+        # asyncio runs a timer once it is within one clock tick of its time, and on Windows a tick is
+        # 15.6 ms: this can come ~16 ms early. Measure with perf_counter and wait out the rest, so a
+        # re-press arriving inside REARM_GAP is always merged.
+        remaining = REARM_GAP - (time.perf_counter() - self._release_at)
+        if remaining > 0.001 and self._loop is not None:
+            self._release_handle = self._loop.call_later(remaining, self._deferred_release)
+            return
         self._release_handle = None
         self._set_pressed(False)
 
