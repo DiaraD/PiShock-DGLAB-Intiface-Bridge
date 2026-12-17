@@ -669,3 +669,21 @@ def test_session_page_dry_run_and_typing_as_the_participant(window, monkeypatch)
     deadline = time.monotonic() + 5
     while hub.session.thread.is_alive() and time.monotonic() < deadline:
         pump(app.root, 50)
+
+
+def test_dry_run_with_late_answers(window, monkeypatch):
+    from pishock_bridge.dglab_connection import RememberedDevice
+    from pishock_bridge.dglab_pawprint import PAWPRINT
+    app, hub = window, window.hub
+    for n in (1, 2):
+        address = f"C0:00:00:00:03:0{n}"
+        hub.ble_manager.devices[address] = RememberedDevice(address, PAWPRINT, f"Paw {n}")
+        hub.dg_status[address] = "Connected"
+        app.settings.pawprint[address] = {"color": n}
+    seen = {}
+    monkeypatch.setattr(hub, "start_dry_run", lambda **kw: seen.update(kw) or {})
+    page = app.pages['session']
+    page.rescan()
+    page.dry_late.set(True)
+    page.dry_run()
+    assert seen == {"late_every": 4}

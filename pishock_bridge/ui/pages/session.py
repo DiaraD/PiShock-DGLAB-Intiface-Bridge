@@ -38,6 +38,8 @@ class SessionPage(Page):
         self.start_button.pack(side='left', padx=(S(16), 0))
         self.dry_button = ttk.Button(top, text='Dry run', command=self.dry_run)
         self.dry_button.pack(side='left', padx=(S(8), 0))
+        self.dry_late = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text='some answers late', variable=self.dry_late).pack(side='left', padx=(S(6), 0))
         self.open_button = ttk.Button(top, text='Open now', command=lambda: self.hotkey('open'))
         self.open_button.pack(side='left', padx=(S(8), 0))
         self.end_button = ttk.Button(top, text='End', command=lambda: self.hotkey('end'))
@@ -68,7 +70,9 @@ class SessionPage(Page):
         entry.bind('<Return>', lambda e: self.send_typed())
         ttk.Button(say, text='Send as the participant', command=self.send_typed).pack(side='left', padx=(S(8), 0))
         wrap_label(run.body, 'Dry run: everything is real except the Master, whose answers come from a script '
-                             'after 3 s of pretend thinking (no Open WebUI needed). Type here what the participant '
+                             'after 3 s of pretend thinking (no Open WebUI needed); with "some answers late", every 4th answer '
+                             'comes after the 10 s deadline, to show the default and the "too late" note. '
+                             'Type here what the participant '
                              'would type in the chat, e.g. a sentence with "continue" to resume.',
                    style='Faint.Card.TLabel', fill='x', pady=(S(6), 0))
         self.gap()
@@ -310,7 +314,7 @@ class SessionPage(Page):
             self.app.set_error('Not ready: B1 and B2 must be assigned and connected (see the checklist).')
             return
         try:
-            self.app.hub.start_dry_run()
+            self.app.hub.start_dry_run(late_every=4 if self.dry_late.get() else 0)
         except (ValueError, RuntimeError, LookupError) as exc:
             self.app.set_error(str(exc))
             return
