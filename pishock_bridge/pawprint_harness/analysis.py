@@ -326,8 +326,65 @@ def analyse_j(rows) -> Analysis:
                     f"the 50 % threshold is {measured['threshold_50pct']}." + note, measured)
 
 
+CAP_PING_MAX_MISS = 0.05      # a button that misses more than 5 % of pings under full load isn't "holding"
+
+
+def analyse_cap(rows) -> Analysis:
+    """Bluetooth capacity: every device connected at once, none dropped while held, presses and pings through."""
+    obs = marker_values(rows, "observation")
+    attempted = [x for x in obs.get("cap:devices", "").split(",") if x]
+    connected = [x for x in obs.get("cap:connected", "").split(",") if x]
+    failed = [x for x in obs.get("cap:failed", "").split(",") if x]
+    buttons = [x for x in obs.get("cap:buttons", "").split(",") if x]
+    if not attempted:
+        return Analysis("inconclusive", "No devices were listed for the run.")
+    if not connected:
+        return Analysis("inconclusive", "Nothing connected at all (switched on? the bridge app closed?).",
+                        {"attempted": len(attempted)})
+    segs = segments(rows)
+    if "cap:hold" not in segs:
+        return Analysis("inconclusive", f"{len(connected)} of {len(attempted)} connected, but the hold phase "
+                        "did not run.", {"connected": len(connected), "attempted": len(attempted), "failed": failed})
+    t0, t1 = segs["cap:hold"]
+    drops = sorted({r["button"] for r in window(rows, t0, t1, source="state", kind="disconnected")})
+    ping_miss = {}
+    for button in buttons:
+        if button not in connected:
+            continue
+        results = [r["note"] for r in window(rows, t0, t1, source="marker", kind="ping_result", button=button)]
+        if results:
+            ping_miss[button] = round(sum(1 for n in results if n == "miss") / len(results), 3)
+    presses = {}
+    if "cap:presses" in segs:
+        p0, p1 = segs["cap:presses"]
+        for button in buttons:
+            if button in connected:
+                presses[button] = len(window(rows, p0, p1 + 1.0, button=button, kind="trigger"))
+    held = [d for d in connected if d not in drops]
+    measured = {"attempted": len(attempted), "connected": len(connected), "held": len(held),
+                "held_devices": held, "failed": failed, "dropped": drops, "ping_miss": ping_miss,
+                "presses": presses, "minutes": round((t1 - t0) / 60, 1)}
+    problems = []
+    if failed:
+        problems.append(f"{', '.join(failed)} did not connect while {len(connected)} were connected")
+    if drops:
+        problems.append(f"{', '.join(drops)} dropped during the hold")
+    lossy = [b for b, miss in ping_miss.items() if miss > CAP_PING_MAX_MISS]
+    if lossy:
+        problems.append(f"{', '.join(lossy)} missed pings ({', '.join(f'{ping_miss[b]:.0%}' for b in lossy)})")
+    silent = [b for b, n in presses.items() if n == 0]
+    if silent:
+        problems.append(f"no press came through from {', '.join(silent)}")
+    if problems:
+        return Analysis("fail", f"Held {len(held)} of {len(attempted)} devices together: " + "; ".join(problems)
+                        + ". Sessions stay within what held.", measured)
+    return Analysis("pass", f"{len(held)} Bluetooth devices held together for {measured['minutes']:g} min "
+                    f"({', '.join(held)}); every press came through and the buttons answered their pings.",
+                    measured)
+
+
 ANALYSERS = {"k": analyse_k, "ping": analyse_ping, "stop": analyse_stop, "crash": analyse_crash,
-             "j": analyse_j}
+             "j": analyse_j, "cap": analyse_cap}
 
 
 def analyse(test_id: str, rows) -> Analysis:

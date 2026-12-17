@@ -43,7 +43,19 @@ Files live next to `settings.json`, in `pawprint_tests\`: `status.json` (results
 | 2 | **ping** Built-in heartbeat | B1, B2 | 10 min | Pinging B1 and B2 as the link heartbeat | B1 and B2 aren't pinged; link loss is detected only from disconnect events and missed check-ins |
 | 3 | **stop** PiShock STOP | Shocker, not worn | 3 min | How late a stop may land; whether a 300 ms pulse is honoured | A stop may land one pulse late; the session pulse is 1000 ms |
 | 4 | **crash** Bridge crash | Opossum / Coyote, nothing worn | 5 min | Which controllers may be used in sessions | A controller that keeps running is excluded |
-| 5 | **j** Battery scale | All buttons, charged | 2 h | The 50 % low-battery threshold | Start fully charged; low-battery stop on connection loss only |
+| 5 | **cap** Bluetooth capacity | Every Bluetooth device a session uses, switched on; bridge and DG-LAB app closed | 8 min | How many Bluetooth devices a session may use together | No more devices than the last run held (3 with the first, generic adapter); the advertised 7 isn't trusted until measured |
+| 6 | **j** Battery scale | All buttons, charged | 2 h | The 50 % low-battery threshold | Start fully charged; low-battery stop on connection loss only |
+
+### Bluetooth capacity (`cap`)
+
+Windows uses one Bluetooth adapter, and the adapter limits how many devices can be connected at once. The first, generic dongle held only 3 PawPrints: the 4th was found in the scan but never connected. The TP-Link UB500 Plus is advertised for "7 devices at most", which is exactly a session's 4 buttons + Powerbox + Opossum + civet. That number is a cap to measure, not to trust.
+
+The test connects every device a session uses, one at a time: the assigned buttons first, then the DG-LAB devices the bridge remembers (read from its settings, nothing typed). The Powerbox, Opossum and civet are only connected; nothing is ever sent to them, so no output can start. It then holds everything for 5 minutes. The buttons are pinged every second, and you press each button once to prove presses still come through.
+
+- **Pass:** everything connected and stayed connected, no button missed more than 5 % of its pings, and every press arrived.
+- **Fail:** the summary says what didn't hold: the device that wouldn't connect (and how many were connected at the time), any that dropped, missed pings, or presses that didn't come through.
+
+Run it again whenever the adapter, the devices or their number change.
 
 ### How the heartbeat works
 

@@ -31,7 +31,8 @@ class TestSpec:
 
 
 # Run order: k first (it gates the pulse and timing-based grading), then the
-# built-in heartbeat, the two bridge tests, and the slow battery test (2 h) last.
+# built-in heartbeat, the two bridge tests, the Bluetooth capacity of this PC,
+# and the slow battery test (2 h) last.
 # Nothing is connected to any button: no tick box, no test plug.
 TESTS: tuple[TestSpec, ...] = (
     TestSpec("k", "Press/release timing", "Does a button report both press and release, with timing?",
@@ -49,6 +50,13 @@ TESTS: tuple[TestSpec, ...] = (
     TestSpec("crash", "Bridge crash", "Do the Opossum and the Coyote stop when the bridge process dies abruptly?",
              "Opossum and/or Coyote, nothing worn; the bridge app closed", 5, "Which controllers may be used in a session",
              "Any controller that keeps running after the bridge process dies is excluded from sessions."),
+    TestSpec("cap", "Bluetooth capacity", "How many Bluetooth devices does this PC's adapter hold at once, and do "
+             "they all keep working together?",
+             "Every Bluetooth device a session uses switched on (PawPrints, Powerbox, Opossum, civet), nothing "
+             "worn; the bridge app and the DG-LAB app closed", 8,
+             "How many Bluetooth devices a session may use together",
+             "A session uses at most as many Bluetooth devices as the last run held together "
+             "(3 with the first, generic adapter). The advertised 7 is not trusted until measured."),
     TestSpec("j", "Battery scale", "What scale does the 0x51 battery byte use?",
              "All assigned buttons, fully charged (raw mode, 2 hours)", 125, "The 50 % low-battery threshold",
              "Every session starts with all buttons fully charged; the low-battery stop trigger acts on "

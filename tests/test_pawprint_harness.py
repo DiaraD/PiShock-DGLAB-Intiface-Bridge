@@ -5,7 +5,7 @@ import pytest
 
 from pishock_bridge import pawprint as pp
 from pishock_bridge.pawprint_harness import analysis as an
-from pishock_bridge.pawprint_harness import runner, status
+from pishock_bridge.pawprint_harness import analysis, runner, status
 from pishock_bridge.session_guard import Ceilings, SessionGuard
 
 
@@ -58,12 +58,12 @@ def status_file(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------- order and fallbacks
 def test_order_k_first_slow_test_last():
-    assert status.ORDER == ("k", "ping", "stop", "crash", "j")
+    assert status.ORDER == ("k", "ping", "stop", "crash", "cap", "j")
     assert set(status.NOT_TESTED) == {"voltage"}
 
 
 def test_fallbacks_stay_until_pass(status_file):
-    assert len(status.active_fallbacks()) == 5
+    assert len(status.active_fallbacks()) == 6
     status.record("k", "fail", "x")
     status.record("ping", "inconclusive", "x")
     status.record("crash", "skipped", "x")
@@ -384,3 +384,115 @@ async def test_a_button_not_found_gets_the_other_hint_and_bad_answers_are_answer
     assert await h.yes_no("Go on?") is True
     assert "\n".join(lines).count("Please type y or n") == 2
     await h.close()
+
+
+# ---------------------------------------------------------------- cap: Bluetooth capacity
+def _cap_rows(tmp_path, *, connected=("B1", "B2", "Powerbox"), failed=(), drops=(), misses=0, presses=("B1", "B2")):
+    log = pp.EventLog(tmp_path / "cap.csv")
+    attempted = list(connected) + list(failed)
+    log.marker("observation", "cap:devices=" + ",".join(attempted))
+    log.marker("observation", "cap:buttons=" + ",".join(b for b in attempted if b.startswith("B")))
+    log.marker("observation", "cap:connected=" + ",".join(connected))
+    log.marker("observation", "cap:failed=" + ",".join(failed))
+    log.marker("segment_start", "cap:hold")
+    log.marker("segment_start", "cap:presses")
+    for button in presses:
+        log.write(button, "rx", "trigger", event_id=1)
+    log.marker("segment_end", "cap:presses")
+    for i in range(20):
+        for button in (b for b in connected if b.startswith("B")):
+            log.marker("ping_result", "miss" if i < misses else "0.170", button=button)
+    for name in drops:
+        log.state(name, "disconnected")
+    log.marker("segment_end", "cap:hold")
+    log.close()
+    return pp.read_log(tmp_path / "cap.csv")
+
+
+def test_cap_analysis(tmp_path):
+    result = analysis.analyse_cap(_cap_rows(tmp_path))
+    assert result.result == "pass" and result.measured["held"] == 3 and "3 Bluetooth devices held" in result.summary
+    result = analysis.analyse_cap(_cap_rows(tmp_path, failed=("B4",)))
+    assert result.result == "fail" and "B4 did not connect while 3 were connected" in result.summary
+    assert result.measured["connected"] == 3 and result.measured["attempted"] == 4
+    result = analysis.analyse_cap(_cap_rows(tmp_path, drops=("Powerbox",)))
+    assert result.result == "fail" and "Powerbox dropped" in result.summary and result.measured["held"] == 2
+    result = analysis.analyse_cap(_cap_rows(tmp_path, misses=3))
+    assert result.result == "fail" and "missed pings" in result.summary
+    result = analysis.analyse_cap(_cap_rows(tmp_path, presses=("B1",)))
+    assert result.result == "fail" and "no press came through from B2" in result.summary
+    assert analysis.analyse_cap(_cap_rows(tmp_path, connected=(), failed=("B1",))).result == "inconclusive"
+
+
+class _CapButton(_CheckClient):
+    """A PawPrint fake that answers pings and sends one press when the operator is asked to press."""
+    instances: list = []
+
+    def __init__(self, address, disconnected_callback=None, timeout=None):
+        super().__init__(address, disconnected_callback, timeout)
+        _CapButton.instances.append(self)
+
+    def press(self):
+        if self.handler:
+            self.handler(None, bytes((0x5A, 3, 1, 0)))
+
+
+class _Device:
+    def __init__(self, address, disconnected_callback=None, timeout=None):
+        self.is_connected = False
+        self.address = address
+        self.writes = 0
+
+    async def connect(self):
+        if self.address == "FULL":
+            raise asyncio.TimeoutError()
+        self.is_connected = True
+
+    async def disconnect(self):
+        self.is_connected = False
+
+    async def write_gatt_char(self, *a, **k):          # the capacity test must never write to a device
+        self.writes += 1
+
+
+@pytest.mark.asyncio
+async def test_cap_procedure_connects_everything_holds_and_never_drives_a_device(tmp_path, monkeypatch, status_file):
+    _CapButton.instances = []
+    devices = []
+    monkeypatch.setattr(runner, "load_buttons", lambda: {"B1": "AA", "B2": "BB"})
+    monkeypatch.setattr(pp, "PawPrintLink", lambda *a, **k: pp_link_with(_CapButton, *a, **k))
+    monkeypatch.setattr(runner, "session_devices", lambda: [("Powerbox", "CC"), ("Opossum", "FULL")])
+
+    def device_factory(name, address, log):
+        link = runner.DeviceLink(name, address, log, client_factory=lambda *a, **k: devices.append(_Device(*a, **k))
+                                 or devices[-1])
+        return link
+    answers = iter(["", ""])
+
+    def answer(prompt=""):
+        if "Press each button once" in prompt:
+            for button in _CapButton.instances:
+                asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result()
+                loop.call_soon_threadsafe(button.press)
+        return next(answers)
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr("builtins.input", answer)
+    monkeypatch.setattr(runner.asyncio, "sleep", _fast_sleep)
+    lines = []
+    log = runner.new_log("cap")
+    h = runner.Harness(log, lines.append)
+    await runner.proc_cap(h, minutes=0.02, device_factory=device_factory)
+    await h.close()
+    log.close()
+    result = analysis.analyse_cap(pp.read_log(log.path))
+    assert result.result == "fail" and "Opossum did not connect while 3 were connected" in result.summary
+    assert result.measured["presses"] == {"B1": 1, "B2": 1} and result.measured["held"] == 3
+    assert all(d.writes == 0 for d in devices) and not any(d.is_connected for d in devices)
+    assert "Connected 3 of 4 at once; not: Opossum." in "\n".join(lines)
+
+
+_real_sleep = asyncio.sleep
+
+
+async def _fast_sleep(seconds, *args):
+    await _real_sleep(min(seconds, 0.01), *args)

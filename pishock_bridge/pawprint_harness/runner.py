@@ -388,7 +388,151 @@ async def proc_j(h: Harness, minutes: float = 120, **_):
     h.segment_end("j:run")
 
 
-PROCEDURES = {"k": proc_k, "ping": proc_ping, "stop": proc_stop, "crash": proc_crash, "j": proc_j}
+CAP_HOLD_MINUTES = 5
+
+
+class DeviceLink:
+    """A plain Bluetooth connection to a non-PawPrint device (Powerbox, Opossum, civet).
+
+    Nothing is ever written to it: the capacity test only connects and watches the link, so no
+    output can start."""
+
+    def __init__(self, label: str, address: str, log: pp.EventLog, client_factory=None):
+        self.label, self.address, self.log = label, address, log
+        self.client_factory = client_factory
+        self.client = None
+
+    @property
+    def is_connected(self) -> bool:
+        return bool(self.client is not None and self.client.is_connected)
+
+    def _disconnected(self, _client=None) -> None:
+        self.log.state(self.label, "disconnected")
+
+    async def connect(self, timeout: float = 20.0) -> None:
+        target = self.address
+        if self.client_factory is None:
+            from bleak import BleakClient, BleakScanner
+            self.client_factory = BleakClient
+            found = await BleakScanner.find_device_by_address(self.address, timeout=timeout)
+            if found is None:
+                raise ConnectionError(f"{self.label} not found in {timeout:g} s of scanning")
+            target = found
+        self.client = self.client_factory(target, disconnected_callback=self._disconnected, timeout=timeout)
+        await self.client.connect()
+        self.log.state(self.label, "connected", note=self.address)
+
+    async def close(self) -> None:
+        client, self.client = self.client, None
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+
+def session_devices() -> list[tuple[str, str]]:
+    """(label, address) of the DG-LAB devices the bridge remembers, PawPrints excluded (they come from the
+    button assignment). Labels like "Powerbox", "Opossum", "civet"."""
+    from ..models import load_settings
+    from ..dglab_connection import RememberedDevice
+    from ..dglab_pawprint import PAWPRINT
+    out, seen = [], set()
+    for data in load_settings().dglab_remembered_devices:
+        try:
+            device = RememberedDevice.parse(data)
+        except Exception:
+            continue
+        if device.kind == PAWPRINT or device.address.upper() in seen:
+            continue
+        seen.add(device.address.upper())
+        out.append(((device.label or device.kind).replace(",", " "), device.address))
+    return out
+
+
+async def proc_cap(h: Harness, minutes: float = CAP_HOLD_MINUTES, device_factory=None, **_):
+    buttons = load_buttons()
+    labels = tuple(lbl for lbl in LABELS if lbl in buttons)
+    others = session_devices()
+    h.out("Bluetooth capacity: connect every device a session uses, one at a time, then keep them all "
+          f"connected for {minutes:g} min while the buttons are pinged and pressed.\n"
+          "Nothing is driven: the Powerbox, Opossum and civet are only connected, never sent anything.")
+    h.out("Devices: " + ", ".join([f"{lbl}" for lbl in labels] + [name for name, _a in others]))
+    if not labels and not others:
+        raise SystemExit("Nothing to connect: assign the buttons ('assign') and pair the devices in the bridge.")
+    await h.enter("Close the bridge app and the DG-LAB app, switch every device on, nothing worn. When ready,")
+    h.auto_reconnect = False                    # a drop must show, not be repaired
+    attempted = list(labels) + [name for name, _a in others]
+    h.observe("cap:devices", ",".join(attempted))
+    h.observe("cap:buttons", ",".join(labels))
+    connected, failed = [], []
+    for label in labels:                        # the buttons first: they matter most
+        try:
+            await h.connect((label,), attempts=2, retry_pause=2.0)
+            connected.append(label)
+        except ConnectionError:
+            failed.append(label)
+    device_links: dict[str, DeviceLink] = {}
+    for name, address in others:
+        link = (device_factory or DeviceLink)(name, address, h.log)
+        ok = False
+        for attempt in range(1, 3):
+            h.out(f"Connecting {name} ({address})…" + (" try 2 of 2" if attempt > 1 else ""))
+            try:
+                await link.connect()
+                ok = True
+                break
+            except Exception as exc:
+                h.log.state(name, "connect_failed", note=f"{type(exc).__name__}: {str(exc)[:80]}")
+                h.out(f"  {name} did not connect ({_short(exc)})")
+                await link.close()
+                await asyncio.sleep(2.0)
+        if ok:
+            device_links[name] = link
+            connected.append(name)
+        else:
+            failed.append(name)
+    h.observe("cap:connected", ",".join(connected))
+    h.observe("cap:failed", ",".join(failed))
+    h.out(f"Connected {len(connected)} of {len(attempted)} at once" + (f"; not: {', '.join(failed)}" if failed else "")
+          + ".")
+    try:
+        if not connected:
+            return
+        for label in [l for l in labels if l in h.links]:
+            await h.links[label].set_mode(pp.mode_press(PRESS_EVENT), "cap: press mode")
+
+        async def pinger():
+            while True:
+                for label in [l for l in labels if l in h.links]:
+                    rtt = await h.links[label].ping(analysis.PING_TIMEOUT_S)
+                    h.log.marker("ping_result", "miss" if rtt is None else f"{rtt:.3f}", button=label)
+                await asyncio.sleep(1.0)
+        h.segment_start("cap:hold")
+        task = asyncio.create_task(pinger())
+        try:
+            pressable = [l for l in labels if l in h.links]
+            if pressable:
+                h.segment_start("cap:presses")
+                await h.enter(f"Everything is connected. Press each button once now: {', '.join(pressable)}. "
+                              "When you have,")
+                await asyncio.sleep(0.8)
+                h.segment_end("cap:presses")
+            await h.wait(minutes * 60, "holding everything connected")
+            dropped = [n for n, link in list(h.links.items()) + list(device_links.items()) if not link.is_connected]
+            if dropped:
+                h.out(f"  Dropped during the hold: {', '.join(dropped)}")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            h.segment_end("cap:hold")
+    finally:
+        for link in device_links.values():
+            await link.close()
+
+
+PROCEDURES = {"k": proc_k, "ping": proc_ping, "stop": proc_stop, "crash": proc_crash, "cap": proc_cap,
+              "j": proc_j}
 
 
 # ---------------------------------------------------------------- crash child
