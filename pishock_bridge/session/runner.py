@@ -123,6 +123,8 @@ class SessionRunner:
             "next_checkin_s": (round(core.checkin_due - now) if core.checkin_due and core.state is State.RUNNING
                                and core.checkin_until is None else None),
             "checkin_open": core.checkin_until is not None,
+            "question_open": core.truth_question if core.truth_until is not None else None,
+            "prelude": core.prelude,
             "cuts": core.cuts, "stop_reason": core.stop_reason if core.state is State.STOPPED else "",
             "results": [r for r in core.results[-5:]], "misses": core.conductor_misses,
             "waiting_for_master": bool(core.decisions), "chat_url": self.chat_url, "error": self.error,

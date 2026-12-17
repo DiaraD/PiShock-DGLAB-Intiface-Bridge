@@ -11,6 +11,8 @@ Grammar (one or more lines; a leading ">" is optional):
     metronome:90 | metronome:off     countdown:5
     prepare:scold "There's the pull."   make a line ahead of time (no sound)
     voice:warm                       switch the voice
+    ask:"Are you okay?"              a truth-channel question (answered aloud or typed)
+    prelude:"Truth now."             the phrase that starts every check-in and question (prelude:off clears)
 
 Segments are separated by "|". A segment is ``key:value``, ``verb "text"``,
 or ``key:value "text"``. Unknown keys and values are kept in ``unknown`` and
@@ -25,6 +27,8 @@ from dataclasses import dataclass, field
 TONES = {"praise", "scold", "tease", "cold", "flat", "command", "playful", "neutral"}
 DEVICE = {"pulse", "cut", "none"}
 SPEECH_VERBS = {"tts", "speak", "say"}
+TEXT_KEYS = {"ask", "prelude"}           # key:"text" whose text is their own, not a line to speak
+ASK_MAX_CHARS = 300
 _QUOTED = re.compile(r'"([^"]*)"|“([^”]*)”')
 _KEYVAL = re.compile(r"^([a-z_]+)\s*:\s*([^\s\"“]*)\s*$", re.I)
 _LEVEL = re.compile(r"^(hold|up|down|[+-]?\d{1,3})%?$")
@@ -42,6 +46,8 @@ class Command:
     countdown: int | None = None
     prepare: list = field(default_factory=list)  # [(tone, text)]
     voice: str | None = None
+    ask: str | None = None               # a truth-channel question
+    prelude: str | None = None           # "" = clear it
     next_game: str | None = None
     hint: str | None = None
     phase: str | None = None
@@ -55,7 +61,7 @@ class Command:
     def empty(self) -> bool:
         return not any((self.tone, self.device, self.level, self.levels, self.next_game, self.hint, self.phase,
                         self.escalate, self.stop, self.text, self.game, self.metronome, self.countdown,
-                        self.prepare, self.voice))
+                        self.prepare, self.voice, self.ask, self.prelude is not None))
 
 
 def _quoted(segment: str) -> tuple[str, str | None]:
@@ -79,6 +85,8 @@ def parse_line(line: str, cmd: Command) -> bool:
         rest, text = _quoted(segment)
         rest = re.sub(r"\s*([=,])\s*", r"\1", rest)        # "level: estim = 30, vibe=+5"
         lowered = rest.lower()
+        if lowered in TEXT_KEYS and text is not None:       # ask "question" works as well as ask:"question"
+            rest, lowered = lowered + ":", lowered + ":"
         if lowered in SPEECH_VERBS:
             grammar = True
             if text is not None:
@@ -95,7 +103,7 @@ def parse_line(line: str, cmd: Command) -> bool:
         grammar = True
         key, value = match.group(1).lower(), match.group(2).strip()
         low = value.lower()
-        if text is not None and key != "prepare":
+        if text is not None and key != "prepare" and key not in TEXT_KEYS:
             cmd.text = text
         if key == "tone":
             if low in TONES:
@@ -142,6 +150,18 @@ def parse_line(line: str, cmd: Command) -> bool:
                 cmd.unknown.append(segment)
         elif key == "voice":
             cmd.voice = value
+        elif key == "ask":
+            if text and not value:
+                cmd.ask = text[:ASK_MAX_CHARS]
+            else:
+                cmd.unknown.append(segment)
+        elif key == "prelude":
+            if text is not None and not value:
+                cmd.prelude = text[:120]
+            elif low in ("off", "none") and text is None:
+                cmd.prelude = ""
+            else:
+                cmd.unknown.append(segment)
         elif key == "next":
             cmd.next_game = value
         elif key == "hint":

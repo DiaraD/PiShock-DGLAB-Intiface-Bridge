@@ -64,6 +64,7 @@ class SessionConfig:
     checkin_max_s: float = 180.0
     checkin_window_s: float = 20.0
     checkin_max_defer_s: float = 30.0
+    truth_window_s: float = 30.0      # ask: how long the participant has to answer before a check-in replaces it
     valid_press_max_s: float = 3.0
     pull_burst: tuple[int, float] = (3, 5.0)
     b2_burst: tuple[int, float] = (3, 10.0)
@@ -141,6 +142,8 @@ class SessionConfig:
             problems.append("pulse_seconds must be 0.1..15")
         if not 0 < self.checkin_min_s <= self.checkin_max_s:
             problems.append("check-in interval must satisfy 0 < min <= max")
+        if not 10 <= float(self.truth_window_s) <= 120:
+            problems.append("truth_window_s must be 10..120")
         if any(not str(w).strip() or " " in str(w).strip() for w in self.spoken_stop_words):
             problems.append("spoken_stop_words must be single words")
         if self.chat_poll_s <= 0 or self.chat_poll_s > 2:
@@ -158,7 +161,7 @@ class SessionConfig:
     # ------------------------------------------------------------ settings.json
     SAVED = ("openwebui_url", "master_model_id", "folder", "template", "buttons", "beacon", "civet",
              "pulse_intensity", "pulse_min_interval_s", "checkin_min_s", "checkin_max_s", "update_every_s",
-             "spoken_stop_words", "heard_to_master", "civet_cut")
+             "truth_window_s", "spoken_stop_words", "heard_to_master", "civet_cut")
 
     @classmethod
     def from_settings(cls, data: dict | None) -> "SessionConfig":

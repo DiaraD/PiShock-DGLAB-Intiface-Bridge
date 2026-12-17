@@ -1,6 +1,7 @@
 """The bridge's message to the Master at each turn: where things stand, and everything since the last turn.
 
     [bridge] t=00:04:12 state=RUNNING phase=P1 game=Metronome levels=estim-a 30, vibe-a 20 cuts=1 next_checkin=48s request=DECIDE next game_done
+    truth: 04:01 check-in | 04:03 check-in answered in 2.1s
     log: 03:58 game Metronome started (Master) | 04:05 result: Metronome PASS (beats 60, on_beat 47, ...) | ...
 
 The results of the Master's previous commands (levels set, pulses given or refused, games started) are
@@ -24,11 +25,16 @@ def context_line(core, kind: str, request: str | None) -> str:
         parts.append(f"next_checkin={max(0, round(core.checkin_due - core.now()))}s")
     if core.next_game:
         parts.append(f"next={core.next_game}")
+    if core.truth_until is not None:
+        parts.append(f"question_open={max(0, round(core.truth_until - core.now()))}s")
     parts.append(f"request={request or 'INFO'} {kind}")
+    truths = core.log.since(core.marker_t, {"truth"})[-MAX_LOG_ITEMS:]
     notes = core.log.since(core.marker_t, {"note"})
     dropped = max(0, len(notes) - MAX_LOG_ITEMS)
     notes = notes[-MAX_LOG_ITEMS:]
     lines = ["[bridge] " + " ".join(parts)]
+    if truths:      # check-ins and questions, and their answers: their own line, never mixed with heard:
+        lines.append("truth: " + " | ".join(f"{_clock(e.get('st', 0))[3:]} {e['text']}" for e in truths))
     if notes:
         lines.append("log: " + (f"({dropped} earlier) " if dropped else "")
                      + " | ".join(f"{_clock(e.get('st', 0))[3:]} {e['text']}" for e in notes))

@@ -77,6 +77,7 @@ Every session writes a log to `%APPDATA%\PiShockIntifaceBridge\sessions\`.
   - a new phase;
   - a game ending, with its grade;
   - a check-in answered;
+  - an answer to one of the Master's questions (`ask:`);
   - a stop or a resume.
 
   If nothing like that happens, the bridge still sends what happened at
@@ -131,6 +132,46 @@ The stop path doesn't depend on the session's game code or on the Master.
   stops.
 - **During a game:** only that game's words count (close, zero, hold).
 - **Otherwise:** everything said goes to the Master as `heard: "…"`.
+- **While a question (`ask:`) is open:** the next thing said or typed is the
+  answer. It goes to the Master's `truth:` line, not to `heard:`, and no game
+  grades it (game words and loudness are not counted meanwhile). The
+  safeword still stops.
+
+## Check-ins and the truth channel
+
+- **Check-ins are the bridge's own.** It schedules them (*Check-in,
+  earliest/latest*), plays the cue, and gives 20 s for a B2 press. A missed
+  check-in stops everything. Nothing the Master says or doesn't say changes
+  that.
+- **The Master's questions:** `ask:"question"`. The command is what marks a
+  truth-channel question, not its wording. The bridge speaks the prelude,
+  then the question, and shows it on screen. The participant answers aloud
+  or types it within *Answer window for the Master's questions* (30 s by
+  default). With no answer in time, an ordinary check-in follows: B2 within
+  20 s, or the session stops.
+  - Only while RUNNING, and not while a check-in or another question is open
+    (the Master's log then says "ask refused (…)").
+  - A scheduled check-in waits until an open question is answered or has run
+    out; the next game also waits.
+  - A stop, a pause or the end withdraws an open question.
+  - An answer can stop the session (the safeword spoken, a stop word typed),
+    never resume it.
+- **The prelude:** `prelude:"phrase"` (or `prelude:off`). The Master's phrase
+  starts every check-in the bridge opens (after the cue) and every question,
+  so they all sound the same. It is a voice line and never a trigger. It is
+  made ahead of time when set, so it plays at once. The bridge's own
+  out-of-character lines (stop and pause) don't use it: those must never
+  sound like the scene.
+- **The `truth:` line.** Check-ins, questions and their answers reach the
+  Master on a line of their own, under the context line:
+
+  ```
+  truth: 04:01 check-in | 04:03 check-in answered in 2.1s | 06:10 asked: "Are you okay?" | 06:14 answer (spoken, 4s): "Yes."
+  ```
+
+  Other entries: `missed check-in`, `no answer in 30 s: check-in instead`,
+  `question withdrawn (stopped)`. In the session log (JSONL) they are
+  entries of kind `truth`, apart from `heard` and `note`.
 
 ## The 30-minute template
 
@@ -167,6 +208,8 @@ metronome:90 | metronome:off | countdown:5
 prepare:TONE "line"                   made now, silently, played at once later
                                       e.g. prepare:scold "There's the pull."
 voice:name
+ask:"question"                        a truth-channel question (see Check-ins and the truth channel)
+prelude:"phrase" | prelude:off        the phrase that starts every check-in and question
 stop:confirm | stop:now
 ```
 
@@ -178,7 +221,7 @@ stop:confirm | stop:now
 
 ## Dry run
 
-*Dry run* on the Session page runs everything for real except the Master. Buttons, outputs, voice, timers, games, check-ins and stops all behave as in a session. The Master's answers come from a script (`session/conductor.py`, `DRY_RUN_SCRIPT`) after 3 s of pretend thinking, and Open WebUI isn't needed. The script exercises named levels, a pulse, a countdown, the metronome, every tone, `speak`, `tts` and `prepare`.
+*Dry run* on the Session page runs everything for real except the Master. Buttons, outputs, voice, timers, games, check-ins and stops all behave as in a session. The Master's answers come from a script (`session/conductor.py`, `DRY_RUN_SCRIPT`) after 3 s of pretend thinking, and Open WebUI isn't needed. The script exercises named levels, a pulse, a countdown, the metronome, every tone, `speak`, `tts`, `prepare`, `prelude` and one `ask:` question.
 
 With *some answers late* ticked, every 4th scripted answer comes after the 10 s deadline, so the default and the "too late" note can be seen.
 

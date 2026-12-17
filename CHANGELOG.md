@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — the truth channel
+
+- **The Master's questions:** `ask:"question"`. The command marks a truth-channel question, not its wording. The bridge speaks the Master's prelude and the question; the participant answers aloud or types within 30 s (*Answer window for the Master's questions* on the Session page). The answer goes to the Master on its own `truth:` line and is never graded by a game. With no answer in time, an ordinary check-in follows: B2 within 20 s, or everything stops.
+- **The prelude:** `prelude:"phrase"`. It starts every check-in the bridge opens and every question, so they sound the same. It's a voice line, never a trigger: check-ins stay the bridge's own, and a missed one still stops.
+- **Check-in results** (opened, answered in N s, missed) now reach the Master on the `truth:` line too, and are `truth` entries in the session log, apart from what was only heard.
+
 ## Unreleased — scenes written by AI, Pawprint tilt
 
 - **Write with AI** (Scenes page): describe what you want in your own words. The bridge sends it to a model on your Open WebUI server (the one from Settings → Session; the model can be a different one from the session Master), with a brief of the scene format, this bridge's output and sensor IDs, and which outputs allow external control. It checks the answer like the editor does and sends any problems back for a fix, up to three tries. One scene opens in the editor; several (e.g. "five warm-ups, each a bit different") appear as a list with *Open* and *Save all*.

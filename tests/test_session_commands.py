@@ -37,3 +37,16 @@ def test_session_grammar_additions():
     assert cmd.prepare == [("scold", "There's the pull."), ("praise", "Good.")] and cmd.text is None
     for bad in ("level:estim=lots", "metronome:900", "countdown:30", "prepare:angry \"x\"", "level:=5"):
         assert parse_reply(bad).unknown, bad
+
+
+def test_ask_and_prelude():
+    cmd = parse_reply('tone:neutral | ask:"Are you okay?"')
+    assert (cmd.ask, cmd.text, cmd.tone) == ("Are you okay?", None, "neutral") and not cmd.unknown
+    assert parse_reply('ask "Honestly, still good?"').ask == "Honestly, still good?"
+    both = parse_reply('speak "Look at me." | ask:"Are you with me?"')
+    assert (both.text, both.ask) == ("Look at me.", "Are you with me?")
+    assert parse_reply('prelude:"Truth now."').prelude == "Truth now."
+    assert parse_reply("prelude:off").prelude == "" and parse_reply('prelude:""').prelude == ""
+    assert parse_reply("prelude:off").empty is False
+    for bad in ("ask:", "ask:now", 'prelude:loud "x"'):
+        assert parse_reply(bad).unknown, bad

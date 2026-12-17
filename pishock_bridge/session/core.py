@@ -17,6 +17,12 @@ Rules that never depend on the Master (the model):
   opens, resumes, ends or escalates anything.
 * A decision the Master doesn't answer in time gets the rule's default; the
   template's schedule and games run on without it.
+* Check-ins are the bridge's own: it schedules them, and a missed one stops.
+  The Master's truth-channel questions (ask:) are marked by the command, not
+  by any phrase; one left unanswered for its window becomes an ordinary
+  check-in. Check-ins and questions start with the Master's prelude (a voice
+  line, never a trigger). Their answers are "truth" entries, kept apart from
+  what is merely heard.
 """
 from __future__ import annotations
 
@@ -85,6 +91,10 @@ class StateCore:
         self.checkin_until: float | None = None
         self.checkin_opened_at: float | None = None
         self.pause_checkin_ok = False
+        self.prelude = ""                          # the Master's phrase that starts every check-in and question
+        self.truth_question: str | None = None     # ask: open question
+        self.truth_until: float | None = None
+        self.truth_opened_at: float | None = None
         self.game_window_until = 0.0
         self.permission: dict[str, float] = {}
         self.pressed: dict[str, bool] = {}
@@ -113,6 +123,26 @@ class StateCore:
     def note(self, text: str, **data) -> None:
         """A human-readable line for the log and the Master's next context line."""
         self.log.write("note", text=text, st=round(self.session_time(), 1), state=self.state.value, **data)
+
+    def truth(self, text: str, **data) -> None:
+        """A truth-channel entry: check-ins and the Master's questions, and their answers. Logged as their
+        own kind and sent to the Master on their own line, never mixed with what is merely heard."""
+        self.log.write("truth", text=text, st=round(self.session_time(), 1), state=self.state.value, **data)
+
+    def _checkin_cue(self) -> list:
+        """Every check-in the bridge opens itself: the cue, then the prelude (a voice line, not a trigger)."""
+        return [Cue("checkin")] + ([Say(self.prelude, "neutral")] if self.prelude else [])
+
+    def _open_checkin(self) -> list:
+        self.checkin_until = self.now() + self.cfg.checkin_window_s
+        self.checkin_opened_at = self.now()
+        self.truth("check-in")
+        return self._beacon("blue", "off", "fast") + self._checkin_cue()
+
+    def _withdraw_truth(self, why: str) -> None:
+        if self.truth_until is not None:
+            self.truth(f"question withdrawn ({why})", question=self.truth_question)
+        self.truth_question = self.truth_until = self.truth_opened_at = None
 
     def _fmt(self, template: str, reason: str) -> str:
         return template.format(reason=reason, cont=self.cfg.continue_word, end=self.cfg.end_word)
@@ -156,6 +186,7 @@ class StateCore:
         if self.state is State.STOPPED:
             self.log.write("stop_repeat", reason=reason)
             return actions
+        self._withdraw_truth("stopped")
         self.state = State.STOPPED
         self.stopped_since = self.now()
         self.stop_reason = reason
@@ -171,6 +202,7 @@ class StateCore:
     def pause(self, reason: str) -> list:
         if self.state is not State.RUNNING:
             return []
+        self._withdraw_truth("paused")
         self.state = State.PAUSED
         self._zero_levels()
         self._end_game(silent=True)
@@ -223,6 +255,7 @@ class StateCore:
     def end(self, reason: str = "ended") -> list:
         if self.state is State.ENDED:
             return []
+        self._withdraw_truth("ended")
         self.state = State.ENDED
         self._end_game(silent=True)
         self.decisions.clear()
@@ -383,7 +416,7 @@ class StateCore:
     def _checkin_answered(self, duration: float) -> list:
         took = self.now() - (self.checkin_opened_at or self.now())
         self.checkin_until = None
-        self.note(f"check-in answered in {took:.1f}s")
+        self.truth(f"check-in answered in {took:.1f}s")
         if self.state is State.PAUSED:
             self.pause_checkin_ok = True
             return [Post(f"[bridge] Check-in answered. Reply in a full sentence with \"{self.cfg.continue_word}\" "
@@ -449,6 +482,8 @@ class StateCore:
             if re.search(rf"\b{re.escape(self.cfg.end_word)}\b", text.lower()):
                 return self.end("participant ended it")
             return self.resume(text)
+        if self.state is State.RUNNING and self.truth_until is not None:
+            return self._truth_answer(text, "typed")
         if self.state is State.RUNNING:
             self.note(f"participant typed: {text[:120]}")
         return []
@@ -464,6 +499,8 @@ class StateCore:
         self.log.write("heard", text=text[:500], confidence=data.get("confidence"))
         if self._has_stop_word(text, self.cfg.spoken_stop_words):
             return self.stop("safeword spoken")
+        if self.state is State.RUNNING and self.truth_until is not None:
+            return self._truth_answer(text, "spoken")
         if self.state is not State.RUNNING or not self.cfg.heard_to_master:
             return []
         if self.game_run is not None and self.game_run.live(self.now()):
@@ -475,13 +512,16 @@ class StateCore:
         word = str(data.get("word", "")).lower()
         if self.state is not State.RUNNING or self.game_run is None:
             return []
+        if self.truth_until is not None:
+            return []                       # answering a question: the game doesn't grade speech meanwhile
         if self.game_run.word(self.now(), word):
             self.note(f"said {word}")
         return []
 
     def _on_level(self, data: dict) -> list:
         run = self.game_run
-        if run is not None and run.spec.grade == "quiet" and self.state is State.RUNNING:
+        if (run is not None and run.spec.grade == "quiet" and self.state is State.RUNNING
+                and self.truth_until is None):
             run.level(self.now(), float(data.get("db", -90)), bool(data.get("muted")))
         return []
 
@@ -520,10 +560,17 @@ class StateCore:
             actions.append(Prepare(list(cmd.prepare)))
         if cmd.voice:
             actions.append(Voice(cmd.voice))
+        if cmd.prelude is not None:
+            self.prelude = cmd.prelude
+            self.note(f'prelude set: "{cmd.prelude}"' if cmd.prelude else "prelude cleared")
+            if cmd.prelude:
+                actions.append(Prepare([("neutral", cmd.prelude)]))
         if self.state is not State.RUNNING:
             if cmd.device == "pulse" or (cmd.level and cmd.level != "hold") or cmd.levels or cmd.game \
                     or cmd.metronome or cmd.countdown:
                 self.log.write("refused", why=f"state {self.state.value}", device=cmd.device, level=cmd.level)
+            if cmd.ask:
+                self.note(f"ask refused (state {self.state.value})")
             if self.state is State.SETUP and cmd.text and "no grammar" not in cmd.unknown:
                 actions += self._speech(cmd)
             return actions
@@ -554,7 +601,37 @@ class StateCore:
             actions += self.start_game(cmd.game, "Master")
         if cmd.text and "no grammar" not in cmd.unknown:
             actions += self._speech(cmd)
+        if cmd.ask:
+            actions += self._ask_truth(cmd.ask)
         return actions
+
+    # ------------------------------------------------------------ the truth channel
+    def _ask_truth(self, question: str) -> list:
+        """ask: a marked question. The command is the marker; the prelude is only what it sounds like."""
+        if self.truth_until is not None:
+            self.note("ask refused (a question is already open)")
+            return []
+        if self.checkin_until is not None:
+            self.note("ask refused (a check-in is open)")
+            return []
+        now = self.now()
+        self.truth_question = question
+        self.truth_opened_at = now
+        self.truth_until = now + float(self.cfg.truth_window_s)
+        self.truth(f'asked: "{question}"', question=question)
+        spoken = question
+        if self.prelude and not question.lower().startswith(self.prelude.lower()):
+            spoken = f"{self.prelude} {question}"
+        return [Say(spoken, "neutral"),
+                Post(f"[bridge] Question (answer aloud, or type it here): {question}")]
+
+    def _truth_answer(self, text: str, how: str) -> list:
+        question = self.truth_question
+        took = self.now() - (self.truth_opened_at or self.now())
+        self.truth_question = self.truth_until = self.truth_opened_at = None
+        self.truth(f'answer ({how}, {took:.0f}s): "{text[:self.cfg.heard_max_chars]}"',
+                   question=question, answer=text[:500], how=how)
+        return self.ask("truth", "DECIDE truth")
 
     def _speech(self, cmd: Command) -> list:
         if cmd.force_tts or len(cmd.text.split()) <= self.cfg.speak_max_words:
@@ -625,19 +702,23 @@ class StateCore:
                 if silence > allowed:
                     return self.stop(f"{label} readings stopped")
         if self.state is State.RUNNING:
-            if self.checkin_until is None and self.checkin_due is not None and now >= self.checkin_due:
+            if self.truth_until is not None and now > self.truth_until:
+                self.truth(f"no answer in {float(self.cfg.truth_window_s):g} s: check-in instead",
+                           question=self.truth_question)
+                self.truth_question = self.truth_until = self.truth_opened_at = None
+                actions += self._open_checkin()
+            elif (self.checkin_until is None and self.truth_until is None and self.checkin_due is not None
+                  and now >= self.checkin_due):
                 deferred = now < self.game_window_until and now - self.checkin_due < self.cfg.checkin_max_defer_s
                 if not deferred:
-                    self.checkin_until = now + self.cfg.checkin_window_s
-                    self.checkin_opened_at = now
-                    self.note("check-in")
-                    actions += self._beacon("blue", "off", "fast") + [Cue("checkin")]
+                    actions += self._open_checkin()
             for label in ("B3", "B4"):
                 if (self.pressed.get(label) and self.permission.get(label, 0) < now
                         and now - self.press_t.get(label, now) > self.cfg.sustained_tension_s):
                     self.pressed[label] = False
                     return actions + self.pause(f"{label} held without permission")
         if live and self.checkin_until is not None and now > self.checkin_until:
+            self.truth("missed check-in")
             return actions + self.stop("missed check-in")
         for decision_id, (kind, deadline) in list(self.decisions.items()):
             if now > deadline:
@@ -657,13 +738,13 @@ class StateCore:
             if self.state is State.RUNNING:
                 actions += self._phase_tick()
             if (self.state is State.RUNNING and self.game_run is None and now >= self.rest_until
-                    and self.checkin_until is None):
+                    and self.checkin_until is None and self.truth_until is None):
                 default = self._default_game()
                 if default:
                     actions += self.start_game(default, "bridge default")
         if (self.cfg.update_every_s and self.state in (State.RUNNING, State.PAUSED, State.STOPPED)
                 and not self.decisions and now - self.last_ask_at >= self.cfg.update_every_s
-                and self.log.since(self.marker_t, {"note"})):
+                and self.log.since(self.marker_t, {"note", "truth"})):
             actions += self.ask("update", "INFO")
         if (self.state is State.STOPPED and self.cfg.alert_url and not self.alerted
                 and self.stopped_since is not None and now - self.stopped_since > self.cfg.alert_after_s):

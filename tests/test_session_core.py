@@ -691,3 +691,143 @@ def test_the_brief_survives_markdown_and_its_examples_parse():
     assert cmd.prepare == [("scold", "There's the pull.")] and not cmd.unknown
     for line in ('prepare:TONE "line"'.replace("TONE", tone) for tone in ("praise", "playful", "flat")):
         assert parse_reply(line).prepare and not parse_reply(line).unknown
+
+
+# ---------------------------------------------------------------- the truth channel (ask:, prelude:)
+def truths(core):
+    return [e["text"] for e in core.log.recent if e["kind"] == "truth"]
+
+
+def reply(core, text):
+    return core.handle(Event("conductor_reply", {"text": text}))
+
+
+def says(actions):
+    return [a.text for a in actions if isinstance(a, Say)]
+
+
+def test_ask_speaks_the_prelude_then_the_question_and_the_answer_is_a_truth_entry():
+    core, clock, _ = opened()
+    reply(core, 'prelude:"Truth now."')
+    actions = reply(core, 'tone:tease | ask:"Are you okay?"')
+    assert says(actions) == ["Truth now. Are you okay?"]
+    assert any(isinstance(a, Post) and "Are you okay?" in a.text for a in actions)
+    assert core.truth_question == "Are you okay?"
+    clock.t += 4
+    answer = core.handle(Event("heard", {"text": "Yes, I'm fine, honestly."}))
+    asks = [a for a in answer if isinstance(a, AskConductor)]
+    assert len(asks) == 1 and asks[0].kind == "truth" and core.truth_until is None
+    assert truths(core)[-1] == 'answer (spoken, 4s): "Yes, I\'m fine, honestly."'
+    lines = asks[0].line.splitlines()
+    assert lines[1].startswith("truth: ") and "asked: \"Are you okay?\"" in lines[1] and "I'm fine" in lines[1]
+    assert not any("heard:" in n or "I'm fine" in n for n in notes(core))     # never mixed with heard:
+
+
+def test_a_question_already_carrying_the_prelude_is_not_doubled_and_typed_answers_count():
+    core, clock, _ = opened()
+    reply(core, 'prelude:"Truth now."')
+    assert says(reply(core, 'ask:"Truth now. Still with me?"')) == ["Truth now. Still with me?"]
+    answer = core.handle(Event("chat_user", {"text": "yes, still here"}))
+    assert any(isinstance(a, AskConductor) and a.kind == "truth" for a in answer)
+    assert truths(core)[-1].startswith('answer (typed, ')
+
+
+def test_an_unanswered_question_becomes_a_checkin_and_a_missed_one_stops():
+    core, clock, _ = opened(truth_window_s=30)
+    reply(core, 'prelude:"Truth now."')
+    reply(core, 'ask:"Are you okay?"')
+    actions = advance(core, clock, 29)
+    assert core.checkin_until is None and core.truth_until is not None
+    actions = advance(core, clock, 1.2)
+    assert core.truth_until is None and core.checkin_until is not None
+    assert kinds(actions).count("Cue") == 1 and says(actions) == ["Truth now."]     # cue, then the prelude
+    assert truths(core)[-2:] == ["no answer in 30 s: check-in instead", "check-in"]
+    advance(core, clock, 20.5)
+    assert core.state is State.STOPPED and core.stop_reason == "missed check-in"
+    assert truths(core)[-1] == "missed check-in"
+
+
+def test_the_unanswered_questions_checkin_is_answered_with_b2_as_usual():
+    core, clock, _ = opened()
+    reply(core, 'ask:"Are you okay?"')
+    advance(core, clock, 30.2)
+    answered = press(core, clock, "B2", 0.2)
+    assert core.state is State.RUNNING and core.checkin_until is None
+    assert any(isinstance(a, AskConductor) and a.kind == "checkin_answered" for a in answered)
+
+
+def test_scheduled_checkins_play_the_prelude_and_report_on_the_truth_line():
+    core, clock, _ = opened()
+    actions = advance(core, clock, core.checkin_due - clock.t + 0.1)
+    assert says(actions) == []                                  # no prelude set: the cue alone
+    press(core, clock, "B2", 0.2)
+    reply(core, 'prelude:"Truth now."')
+    actions = advance(core, clock, core.checkin_due - clock.t + 0.1)
+    cue = next(i for i, a in enumerate(actions) if isinstance(a, Cue) and a.name == "checkin")
+    assert isinstance(actions[cue + 1], Say) and actions[cue + 1].text == "Truth now."
+    answered = press(core, clock, "B2", 0.2)
+    line = next(a for a in answered if isinstance(a, AskConductor)).line
+    assert "truth: " in line and "check-in answered in" in line
+    assert not any("check-in" in n for n in notes(core))
+
+
+def test_prelude_is_prepared_silently_and_can_be_cleared():
+    core, clock = make()
+    actions = reply(core, 'prelude:"Truth now."')                      # works before the session opens
+    assert kinds(actions) == ["Prepare"] and core.prelude == "Truth now."
+    reply(core, "prelude:off")
+    assert core.prelude == ""
+
+
+def test_ask_is_refused_unless_running_and_never_while_another_question_or_a_checkin_is_open():
+    core, clock, _ = opened()
+    reply(core, 'ask:"One?"')
+    assert says(reply(core, 'ask:"Two?"')) == [] and "ask refused (a question is already open)" in notes(core)
+    core.handle(Event("heard", {"text": "fine"}))
+    advance(core, clock, core.checkin_due - clock.t + 0.1)
+    assert core.checkin_until is not None
+    assert says(reply(core, 'ask:"Three?"')) == [] and "ask refused (a check-in is open)" in notes(core)
+    press(core, clock, "B1")
+    assert says(reply(core, 'ask:"Four?"')) == [] and "ask refused (state STOPPED)" in notes(core)
+
+
+def test_safety_is_unchanged_while_a_question_is_open():
+    core, clock, _ = opened()
+    reply(core, 'ask:"Are you okay?"')
+    core.handle(Event("heard", {"text": "red"}))
+    assert core.state is State.STOPPED and core.truth_until is None
+    assert truths(core)[-1] == "question withdrawn (stopped)"
+    core, clock, _ = opened()
+    reply(core, 'ask:"Are you okay?"')
+    core.handle(Event("chat_user", {"text": "stop"}))
+    assert core.state is State.STOPPED
+    core.handle(Event("chat_user", {"text": "I am fine, please continue now"}))     # resumes, as always
+    assert core.state is State.RUNNING
+    reply(core, 'ask:"Are you okay?"')
+    press(core, clock, "B1")
+    assert core.state is State.STOPPED
+    core.handle(Event("heard", {"text": "continue, I'm okay, really"}))            # speech never resumes
+    assert core.state is State.STOPPED
+
+
+def test_a_scheduled_checkin_waits_for_an_open_question():
+    core, clock, _ = opened()
+    clock.t = core.checkin_due - 1
+    reply(core, 'ask:"Are you okay?"')
+    advance(core, clock, 5)
+    assert core.checkin_until is None
+    core.handle(Event("heard", {"text": "yes"}))
+    advance(core, clock, 0.2)
+    assert core.checkin_until is not None
+
+
+def test_a_question_pauses_the_games_speech_grading():
+    core, clock, _ = opened_full()
+    core.start_game("Report", "test")
+    reply(core, 'ask:"Are you okay?"')
+    core.handle(Event("heard_word", {"word": "close"}))
+    assert "said close" not in notes(core)
+    core.handle(Event("heard", {"text": "yes, close to it"}))
+    assert core.game == "Report" and truths(core)[-1].startswith("answer (spoken")
+    core.handle(Event("heard_word", {"word": "close"}))
+    assert "said close" in notes(core)

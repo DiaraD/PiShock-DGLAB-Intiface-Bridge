@@ -123,6 +123,7 @@ class SessionPage(Page):
                 ('pulse_min_interval_s', 'Pulses at most every', 10, 120, 5, 's', 10),
                 ('checkin_min_s', 'Check-in, earliest', 30, 600, 10, 's', 90),
                 ('checkin_max_s', 'Check-in, latest', 30, 900, 10, 's', 180),
+                ('truth_window_s', "Answer window for the Master's questions", 10, 120, 5, 's', 30),
                 ('update_every_s', 'Tell the Master at least every', 0, 300, 5, 's', 30))):
             ttk.Label(grid, text=label, style='Card.TLabel', width=28).grid(row=row, column=0, sticky='w', pady=S(3))
             var = tk.StringVar(value=str(saved.get(key, default)))
@@ -397,6 +398,8 @@ class SessionPage(Page):
         levels = ', '.join(f'{k} {v} %' for k, v in (snap.get('levels') or {}).items())
         if levels:
             parts.append(f'Levels: {levels}')
+        if snap.get('question_open'):
+            parts.append('Question open: answer aloud, or type below')
         if snap.get('checkin_open'):
             parts.append('Check-in open: press B2')
         elif snap.get('next_checkin_s') is not None:

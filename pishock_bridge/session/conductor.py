@@ -59,7 +59,7 @@ class FakeConductor:
 
 # ------------------------------------------------------------------ dry run: a scripted Master
 DRY_RUN_SCRIPT = {
-    "brief": ['prepare:command "Begin."\nprepare:praise "Good. That\'s the one."\nprepare:scold "That\'s a miss."\n'
+    "brief": ['prelude:"Truth now."\nprepare:command "Begin."\nprepare:praise "Good. That\'s the one."\nprepare:scold "That\'s a miss."\n'
               'prepare:tease "Almost."\nprepare:neutral "Check-in. Press two."'],
     "phase": ['tone:command | level:estim=10 | speak "New phase. Stay with me."',
               'tone:neutral | level:hold | speak "Next part."'],
@@ -67,7 +67,9 @@ DRY_RUN_SCRIPT = {
                   'tone:scold | device:pulse | speak "That\'s a miss."',
                   'tone:tease | countdown:3 | speak "Again. Almost."',
                   'tone:cold | level:down | next:Zero | speak "Next."',
-                  'tone:playful | metronome:off | tts "You are doing well, and I can tell you are thinking about it."'],
+                  'tone:playful | metronome:off | tts "You are doing well, and I can tell you are thinking about it."',
+                  'tone:neutral | ask:"How are you feeling, honestly?"'],
+    "truth": ['tone:praise | speak "Thank you for telling me."'],
     "checkin_answered": ['tone:neutral | speak "Thank you. Carry on."'],
     "stop": ['tone:neutral | speak "I am here. Take your time."'],
     "resume": ['tone:command | level:hold | speak "From zero. Slowly."'],

@@ -124,6 +124,14 @@ placeholders for a real value:
   prepare:TONE "line"                               make a line now, silently, so it plays at once later,
                                                     e.g. prepare:scold "There's the pull."
   voice:Name                                        switch voice
+  ask:"question"                                    a truth-channel question. The bridge speaks your prelude, then
+                                                    the question; the participant answers aloud or types within
+                                                    {cfg.truth_window_s:g} s, and the answer comes back on your truth: line. No
+                                                    answer in time: an ordinary check-in follows (B2, or
+                                                    everything stops). Only while RUNNING, and not while a
+                                                    check-in or another question is open
+  prelude:"phrase" | prelude:off                    the phrase that starts every check-in and question; a voice
+                                                    line, never a trigger
   stop:confirm (pause and check on the participant) | stop:now (stop everything)
 Unknown parts are ignored (and logged). A reply without any command is only shown on screen.
 Answer within {cfg.decision_timeout_s:g} s. After that the rule's default has already happened and a later answer
@@ -159,6 +167,9 @@ Buttons: {buttons}. B1 is the participant's stop: it always stops everything, at
 Safety is not yours to run and never part of a game: B1, the spoken safeword, a stop word typed here,
 a missed check-in or a lost button stop everything; bursts pause. You can stop or pause; you can never
 resume. Only the participant resumes, in his own words.
+Check-ins are the bridge's own: it times them and a missed one stops everything. Your truth-channel
+questions are ask: commands (the command marks them, not their wording). Check-ins, your questions and
+their answers reach you on a separate truth: line, never mixed with what was only heard in the log.
 
 Schedule:
 {phases}
@@ -171,5 +182,6 @@ Rules for you:
 {voice_line}
 {grammar(cfg)}
 
-Now: send prepare:TONE "line" lines for the opening and phase 1 (up to 20), then wait. The session opens when the
+Now: send your prelude:"phrase" if you use one, and prepare:TONE "line" lines for the opening and
+phase 1 (up to 20), then wait. The session opens when the
 participant presses B2 or types here."""
