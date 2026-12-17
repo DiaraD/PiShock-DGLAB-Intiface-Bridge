@@ -136,7 +136,8 @@ def free_port(kind=socket.SOCK_STREAM):
         return s.getsockname()[1]
 
 
-def wait_until(check, timeout=3.0):
+def wait_until(check, timeout=10.0):
+    # Returns as soon as check() holds; the long limit is for a busy Windows PC (servers, threads starting).
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if check():
@@ -173,10 +174,24 @@ def allow(h, *outputs):
 
 
 def enable_api(h):
+    """Turn the API on and wait until it listens. The fixture's free port can be taken by another
+    program before the bridge binds it (seen on Windows), so a refused port is replaced; startup
+    on a busy PC can also take longer than a few seconds."""
     h.settings.api_enabled = True
-    h.save()
-    assert wait_until(lambda: h.server is not None and h.server.api_port is not None)
-    return f'ws://127.0.0.1:{h.server.api_port}'
+    for _attempt in range(3):
+        port = h.settings.api_port
+        h.save()
+
+        def settled():
+            server = h.server
+            return server is not None and (server.api_port is not None
+                                           or f'port {port}:' in (server.api_error or ''))
+        if wait_until(settled, timeout=15.0) and h.server.api_port is not None:
+            return f'ws://127.0.0.1:{h.server.api_port}'
+        if not settled():
+            break
+        h.settings.api_port = free_port()
+    raise AssertionError(f'the API did not start: {h.server.status() if h.server else "no server"}')
 
 
 async def hello(url, token='secret-token', **extra):
@@ -1170,3 +1185,20 @@ def test_a_rearm_timer_that_fires_early_still_waits_the_full_gap(monkeypatch):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_enable_api_moves_on_when_its_port_was_taken(hub):
+    """The test helper itself: another program holding the picked port must not fail the tests."""
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(('127.0.0.1', 0))
+    blocker.listen()
+    try:
+        hub.settings.api_port = blocker.getsockname()[1]
+        url = enable_api(hub)
+        assert not url.endswith(f':{blocker.getsockname()[1]}')
+        ws, reply = await hello(url)
+        assert reply['ok']
+        await ws.close()
+    finally:
+        blocker.close()
