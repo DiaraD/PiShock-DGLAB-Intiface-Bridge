@@ -213,9 +213,25 @@ class KPipeline:
 '''
 
 
+STUB_SOUNDFILE = '''
+import wave
+import numpy as np
+def write(path, audio, sr):
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+        w.writeframes((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+'''
+
+
+def stub_packages(folder, kokoro=STUB_KOKORO):
+    """A kokoro stub, plus a soundfile stub so the test also runs where soundfile isn't installed."""
+    (folder / "kokoro").mkdir()
+    (folder / "kokoro" / "__init__.py").write_text(kokoro)
+    (folder / "soundfile.py").write_text(STUB_SOUNDFILE)
+
+
 def test_record_reference_with_a_stub_kokoro(tmp_path, monkeypatch):
-    (tmp_path / "kokoro").mkdir()
-    (tmp_path / "kokoro" / "__init__.py").write_text(STUB_KOKORO)
+    stub_packages(tmp_path)
     import os
     env = dict(os.environ, PYTHONPATH=str(tmp_path))
     out = tmp_path / "voices" / "blend.wav"
@@ -223,3 +239,68 @@ def test_record_reference_with_a_stub_kokoro(tmp_path, monkeypatch):
     assert out.exists() and seconds == 1.0
     with pytest.raises(InstallError, match="Kokoro is not available"):
         inst.record_reference(sys.executable, "bm_fable,bm_george", out, dict(os.environ, PYTHONPATH=""))
+
+
+NOISY_KOKORO = '''
+import subprocess, sys
+print("WARNING: Defaulting repo_id to hexgrad/Kokoro-82M. Pass repo_id='hexgrad/Kokoro-82M' to suppress this warning.")
+class KPipeline:
+    def __init__(self, lang_code, **kw):
+        assert kw.get("repo_id") == "hexgrad/Kokoro-82M"
+        print("")                                                    # an empty line, too
+        subprocess.run([sys.executable, "-c", "print('Collecting en-core-web-sm')"])   # a child process printing
+    def __call__(self, text, voice, speed):
+        import numpy as np
+        print(1)                                                     # JSON, but not an answer
+        yield text, "", np.full(24000, 0.1, dtype="float32")
+'''
+
+
+def test_record_reference_ignores_what_kokoro_prints(tmp_path):
+    """Kokoro prints a plain warning on stdout; that line once ended the install at
+    "Record the voice blend" with "JSONDecodeError: Expecting value: line 1 column 1 (char 0)"."""
+    import os
+    stub_packages(tmp_path, NOISY_KOKORO)
+    out = tmp_path / "voices" / "blend.wav"
+    seconds = inst.record_reference(sys.executable, "bm_fable,bm_george", out,
+                                    dict(os.environ, PYTHONPATH=str(tmp_path)))
+    assert out.exists() and seconds == 1.0
+
+
+def test_worker_keeps_stdout_for_answers_only(tmp_path):
+    import os
+    import subprocess
+    from pishock_bridge.play.player import worker_path
+    stub_packages(tmp_path, NOISY_KOKORO)
+    result = subprocess.run([sys.executable, str(worker_path()), "tts", "--engine", "kokoro", "--device", "cpu",
+                             "--outdir", str(tmp_path / "o")], input='{"op": "quit"}\n', capture_output=True,
+                            text=True, timeout=60, env=dict(os.environ, PYTHONPATH=str(tmp_path)))
+    lines = result.stdout.splitlines()
+    assert len(lines) == 1 and json.loads(lines[0])["ready"] is True, result.stdout
+    assert "Defaulting repo_id" in result.stderr and "Collecting en-core-web-sm" in result.stderr
+
+
+def test_record_reference_says_why_a_worker_gave_no_answer(tmp_path):
+    worker = tmp_path / "broken_worker.py"
+    worker.write_text("import sys\nprint('not an answer')\nsys.stderr.write('Traceback: boom\\n')\nsys.exit(1)\n")
+    with pytest.raises(InstallError, match="no answer.*boom"):
+        inst.record_reference(sys.executable, "bm_fable,bm_george", tmp_path / "blend.wav", worker=worker)
+
+
+def test_read_message_skips_lines_that_are_not_answers():
+    skipped = []
+    stream = io.StringIO('WARNING: something\n\n1\n{"ready": true}\n')
+    assert inst.read_message(stream, skipped) == {"ready": True}
+    assert skipped == ["WARNING: something", "1"]
+    assert inst.read_message(stream) == {}
+
+
+@pytest.mark.asyncio
+async def test_player_skips_printed_lines_before_the_ready_message():
+    import asyncio
+    from pishock_bridge.play.player import _first_message
+    stream = asyncio.StreamReader()
+    stream.feed_data(b'WARNING: Defaulting repo_id\n[1]\n{"ready": true, "device": "cpu"}\n')
+    assert await _first_message(stream) == {"ready": True, "device": "cpu"}
+    stream.feed_eof()
+    assert await _first_message(stream) == {}

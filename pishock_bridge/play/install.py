@@ -117,34 +117,76 @@ def download_file(url: str, target: Path, on_progress=None, cancel: threading.Ev
     os.replace(partial, target)
 
 
+def read_message(stream, skipped: list[str] | None = None) -> dict:
+    """The next JSON object line from a worker; other lines (a library's printed warning) are
+    skipped and kept in `skipped`. {} when the worker ends."""
+    while True:
+        line = stream.readline()
+        if not line:
+            return {}
+        try:
+            message = json.loads(line)
+        except ValueError:
+            message = None
+        if isinstance(message, dict):
+            return message
+        if skipped is not None and line.strip():
+            skipped.append(line.strip()[:200])
+
+
+def _tail(path: Path, lines: int = 6) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+    except OSError:
+        return ""
+    return " | ".join(line.strip() for line in text[-lines:] if line.strip())[:600]
+
+
 def record_reference(python: str, voice: str, out: Path, env: dict | None = None,
                      worker: Path | None = None, text: str = REFERENCE_TEXT) -> float:
     """Speak a neutral ~10 s passage with Kokoro and save it as a voice reference; returns seconds."""
     from .player import worker_path
     with tempfile.TemporaryDirectory() as tmp:
-        proc = subprocess.Popen([python, str(worker or worker_path()), "tts", "--engine", "kokoro", "--voice", voice,
-                                 "--device", "cpu", "--outdir", tmp],
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                text=True, env=env, creationflags=_no_window())
-        try:
-            ready = json.loads(proc.stdout.readline() or "{}")
-            if not ready.get("ready"):
-                raise InstallError(f"Kokoro is not available: {ready.get('error', 'no answer')}")
-            proc.stdin.write(json.dumps({"id": "reference", "text": text, "speed": 0.95, "voice": voice}) + "\n")
-            proc.stdin.flush()
-            reply = json.loads(proc.stdout.readline() or "{}")
-            if "path" not in reply:
-                raise InstallError(f"Recording the voice failed: {reply.get('error', 'no answer')}")
-            out.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(reply["path"], out)
-            return float(reply.get("seconds") or 0)
-        finally:
+        errors = Path(tmp) / "worker-errors.txt"
+        skipped: list[str] = []
+
+        def why(message: dict) -> str:
+            reason = message.get("error") or "no answer"
+            extra = _tail(errors) or " | ".join(skipped[-3:])
+            return f"{reason} ({extra})" if extra and not message.get("error") else reason
+
+        with open(errors, "w", encoding="utf-8") as error_file:
+            proc = subprocess.Popen([python, str(worker or worker_path()), "tts", "--engine", "kokoro",
+                                     "--voice", voice, "--device", "cpu", "--outdir", tmp],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=error_file,
+                                    text=True, encoding="utf-8", errors="replace", env=env,
+                                    creationflags=_no_window())
             try:
-                proc.stdin.write('{"op": "quit"}\n')
+                ready = read_message(proc.stdout, skipped)
+                if not ready.get("ready"):
+                    raise InstallError(f"Kokoro is not available: {why(ready)}")
+                proc.stdin.write(json.dumps({"id": "reference", "text": text, "speed": 0.95, "voice": voice}) + "\n")
                 proc.stdin.flush()
-                proc.wait(timeout=10)
-            except Exception:
-                proc.kill()
+                reply = read_message(proc.stdout, skipped)
+                if "path" not in reply:
+                    raise InstallError(f"Recording the voice failed: {why(reply)}")
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(reply["path"], out)
+                return float(reply.get("seconds") or 0)
+            finally:
+                try:
+                    if proc.poll() is None:
+                        proc.stdin.write('{"op": "quit"}\n')
+                        proc.stdin.flush()
+                    proc.wait(timeout=10)
+                except Exception:
+                    proc.kill()
+                    proc.wait()
+                for stream in (proc.stdin, proc.stdout):
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
 
 class Installer:

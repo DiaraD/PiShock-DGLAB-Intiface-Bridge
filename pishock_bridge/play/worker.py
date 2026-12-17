@@ -32,9 +32,31 @@ import threading
 import time
 
 
+_PROTOCOL = None          # the real stdout, kept for the JSON lines only (see protect_stdout)
+
+
+def protect_stdout() -> None:
+    """Keep stdout for the JSON lines. Libraries print there too (Kokoro prints a plain
+    "WARNING: Defaulting repo_id ..." line; pip run by spaCy prints its progress), and the bridge
+    would read such a line as a broken answer. Everything else printed from here on, also by
+    child processes, goes to stderr."""
+    global _PROTOCOL
+    if _PROTOCOL is not None or sys.stderr is None:
+        return
+    try:
+        sys.stdout.flush()
+        fd = os.dup(1)
+        os.dup2(2, 1)
+        _PROTOCOL = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+    except (OSError, ValueError, AttributeError):
+        return
+    sys.stdout = sys.stderr
+
+
 def out(obj) -> None:
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    stream = _PROTOCOL or sys.stdout
+    stream.write(json.dumps(obj) + "\n")
+    stream.flush()
 
 
 def err(text: str) -> None:
@@ -90,6 +112,9 @@ def is_oom(exc: BaseException) -> bool:
 
 
 # ------------------------------------------------------------------ TTS engines
+KOKORO_REPO = "hexgrad/Kokoro-82M"
+
+
 class KokoroEngine:
     def __init__(self, voice: str, device: str):
         from kokoro import KPipeline                     # noqa: imported in the speech environment
@@ -103,10 +128,14 @@ class KokoroEngine:
     def _pipeline(self, voice: str):
         lang = (voice.split(",")[0].strip()[:1] or "a")   # bm_... -> "b" (British English)
         if lang not in self.pipelines:
-            try:
-                self.pipelines[lang] = self.KPipeline(lang_code=lang, device=self.device)
-            except TypeError:
-                self.pipelines[lang] = self.KPipeline(lang_code=lang)
+            # repo_id given, so Kokoro doesn't print its "Defaulting repo_id" warning; older versions lack the keywords.
+            for extra in ({"repo_id": KOKORO_REPO, "device": self.device}, {"device": self.device}, {}):
+                try:
+                    self.pipelines[lang] = self.KPipeline(lang_code=lang, **extra)
+                    break
+                except TypeError:
+                    if not extra:
+                        raise
         return self.pipelines[lang]
 
     def synth(self, text: str, params: dict):
@@ -492,6 +521,7 @@ def main(argv=None) -> int:
     dl.add_argument("--whisper", default="")
     sub.add_parser("check")
     args = parser.parse_args(argv)
+    protect_stdout()
     if args.command == "tts":
         return serve_tts(args)
     if args.command == "mic":

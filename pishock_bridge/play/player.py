@@ -79,6 +79,20 @@ async def _spawn(argv: list[str], env: dict | None = None):
                                                 creationflags=flags)
 
 
+async def _first_message(stream) -> dict:
+    """The worker's first JSON object line, skipping anything else a library printed; {} at the end."""
+    while True:
+        line = await stream.readline()
+        if not line:
+            return {}
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(message, dict):
+            return message
+
+
 def worker_env(cfg: PlayConfig) -> dict:
     env = dict(os.environ)
     if cfg.hf_home:
@@ -457,8 +471,7 @@ class Player:
         outdir = tempfile.mkdtemp(prefix="bridge-tts-")
         try:
             self._tts_proc = await self.spawn(self._tts_argv(outdir), worker_env(self.cfg))
-            line = await asyncio.wait_for(self._tts_proc.stdout.readline(), timeout=READY_TIMEOUT_S)
-            first = json.loads(line or b"{}")
+            first = await asyncio.wait_for(_first_message(self._tts_proc.stdout), timeout=READY_TIMEOUT_S)
         except Exception as exc:
             first = {"ready": False, "error": f"{type(exc).__name__}: {exc}"}
         self.tts_ready = bool(first.get("ready"))
@@ -491,6 +504,8 @@ class Player:
             try:
                 reply = json.loads(line)
             except ValueError:
+                continue
+            if not isinstance(reply, dict):
                 continue
             if reply.get("device") and reply["device"] != self.tts_device:
                 self.tts_device = reply["device"]
@@ -769,8 +784,7 @@ class Player:
             return
         try:
             self._mic_proc = await self.spawn(self._mic_argv(), worker_env(self.cfg))
-            first = json.loads(await asyncio.wait_for(self._mic_proc.stdout.readline(), timeout=READY_TIMEOUT_S)
-                               or b"{}")
+            first = await asyncio.wait_for(_first_message(self._mic_proc.stdout), timeout=READY_TIMEOUT_S)
         except Exception as exc:
             first = {"ready": False, "error": f"{type(exc).__name__}: {exc}"}
         if not first.get("ready"):
@@ -793,6 +807,8 @@ class Player:
             try:
                 message = json.loads(line)
             except ValueError:
+                continue
+            if not isinstance(message, dict):
                 continue
             if "level" in message:
                 self._safe_publish("hear.level", {"db": message["level"], "muted": self.muted})

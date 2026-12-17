@@ -7,6 +7,7 @@
 - **In plain words:** under the editor, every step as a readable line ("Opossum / channel A → 30 % over 10 s"), with output names instead of IDs.
 - **Pawprint tilt**, computed by the bridge from the angles (*Motion & angles* mode): *Set upright position* stores how it is held; it reports `tilt` when it moves further than *Tilt at* (default 30 angle units) for 0.3 s, and `upright` when it comes back below 70 % of that. Angles wrap around correctly. Scenes: `wait_for` `tilt` / `upright`, and `follow` with `"value": "tilt"` (0–100). OSC: `/bridge/pawprint/<address>/tilted`.
 - The Activity log colours and filters session and voice entries.
+- **Fix: the voice install stopped at "Record the voice blend"** with `JSONDecodeError: Expecting value: line 1 column 1 (char 0)`. Kokoro prints a plain "Defaulting repo_id" warning on the line the bridge reads its answers from. The speech worker now keeps that channel for its answers only and sends everything else (also from programs it starts) to the error stream; the bridge skips any line that isn't an answer, and an install error now shows the worker's last error lines. The same fix covers starting speech and the microphone in a session. Run the install again: it continues at that step.
 
 ## Unreleased — the Master's wiring
 
