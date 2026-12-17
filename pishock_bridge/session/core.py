@@ -94,6 +94,7 @@ class StateCore:
         self.last_frame: dict[str, float] = {}
         self.reconnected_at: dict[str, float] = {}
         self.decisions: dict[int, tuple[str, float]] = {}
+        self.expired: dict[int, str] = {}          # decisions whose default applied: id -> kind
         self._next_decision = 1
         self.last_ask_at = -math.inf
         self.conductor_misses = 0
@@ -491,6 +492,11 @@ class StateCore:
         if decision_id is not None:
             if decision_id not in self.decisions:
                 self.log.write("reply_late", decision=decision_id, text=text[:500])
+                kind = self.expired.pop(decision_id, None)
+                if kind is not None:
+                    # R5: tell the Master on its next turn that this answer came after the default
+                    self.note(f"your reply to {kind} came too late (after {self.cfg.decision_timeout_s:g} s) "
+                              f"and was not applied: {text.strip()[:80]}")
                 return []
             self.decisions.pop(decision_id)
         self.conductor_misses = 0
@@ -636,6 +642,9 @@ class StateCore:
         for decision_id, (kind, deadline) in list(self.decisions.items()):
             if now > deadline:
                 self.decisions.pop(decision_id)
+                self.expired[decision_id] = kind
+                while len(self.expired) > 50:
+                    self.expired.pop(next(iter(self.expired)))
                 self.conductor_misses += 1
                 self.log.write("conductor_absent", decision=decision_id, decision_kind=kind)
                 self.note(f"conductor absent ({kind}): default applied")

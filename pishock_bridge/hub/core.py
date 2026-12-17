@@ -224,6 +224,17 @@ class Hub:
         self.session.hotkey(name)
         return self.session.snapshot()
 
+    def start_dry_run(self, latency_s: float = 3.0, late_every: int = 0) -> dict:
+        """A session with a scripted Master: no Open WebUI needed. Everything else is real."""
+        from ..session.conductor import ScriptedConductor
+        return self.start_session(conductor=ScriptedConductor(latency_s=latency_s, late_every=late_every))
+
+    def session_typed(self, text: str) -> None:
+        """The participant typed on the Session page."""
+        if self.session is None:
+            raise ConnectionError('No session is running')
+        self.session.typed(text)
+
     def session_status(self) -> dict:
         return self.session.snapshot() if self.session is not None else {'state': 'NONE'}
 

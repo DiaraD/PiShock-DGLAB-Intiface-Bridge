@@ -143,17 +143,34 @@ is plain JSON: copy it under a new `id` to make your own.
 ## The Master's grammar
 
 ```
-tone:praise|scold|tease|command|cold|neutral
-speak "short line"                    spoken if 12 words or fewer
-level:30 | level:up | level:-5        all level outputs (5 % steps)
-level:estim=30,vibe=+10               per output or group
-device:pulse | device:pulse:40 | device:cut
+tone:praise|scold|tease|command|neutral|cold|flat|playful
+speak "line"  (or say "line")         spoken if 12 words or fewer; longer lines are only shown
+tts "line"                            always spoken, whatever its length (up to 400 characters)
+level:30 | level:up | level:down | level:+5 | level:-5   every level output (5 % steps, clamped)
+level:estim=30,vibe=+10               per output or group (estim = estim-a and estim-b)
+level:hold                            explicitly no change (same as leaving level out)
+device:pulse | device:pulse:40        the pulse output: intensity capped at its ceiling
+device:cut                            every level output to zero
 game:Name | next:Name | phase:Name | hint:text | escalate:text
 metronome:90 | metronome:off | countdown:5
-prepare:scold "line"                  made now, played instantly later
+prepare:<tone> "line"                 made now, silently, played at once later
 voice:name
 stop:confirm | stop:now
 ```
 
-Unknown parts are ignored and logged. A reply without commands is only
-shown on screen.
+- **Unknown parts** are ignored and logged. A reply without commands is only shown on screen.
+- **Tones.** The voice has five deliveries: praise, scold, tease, command and neutral. `cold` and `flat` are spoken like neutral, `playful` like tease.
+- **Pulses.** One pulse of `pulse_seconds` (0.3 s), at most one every `pulse_min_interval_s` (10 s by default). A pulse sooner is refused and logged as "pulse refused (too soon)". The brief states the real values and the pulse output's name, so the Master knows them before its first pulse.
+- **Late answers.** Answers count within `decision_timeout_s` (10 s). After that the default has already applied, the late answer is not carried out, and the Master's next log says "your reply to … came too late".
+- **Future.** If a second pulse output is ever added, the grammar would grow `device:pulse:<name>:<intensity>`. With one pulse output it isn't needed.
+
+## Dry run
+
+*Dry run* on the Session page runs everything for real except the Master. Buttons, outputs, voice, timers, games, check-ins and stops all behave as in a session. The Master's answers come from a script (`session/conductor.py`, `DRY_RUN_SCRIPT`) after 3 s of pretend thinking, and Open WebUI isn't needed. The script exercises named levels, a pulse, a countdown, the metronome, every tone, `speak`, `tts` and `prepare`.
+
+The box below the session state shows what the bridge sends, what the Master answers and what the participant types. *Send as the participant* types into the session as the chat would, e.g. a sentence with "continue" to resume after a stop. It works in live sessions too.
+
+Plan:
+1. A dry run with the scripted Master, checked against the acceptance list.
+2. One dry run with the live model.
+3. The audition.

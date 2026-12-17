@@ -88,18 +88,47 @@ def load_template(template_id: str) -> Template:
     raise LookupError(f"No session template {template_id!r}")
 
 
-GRAMMAR = """Reply with commands, one or more lines, segments separated by "|":
-  tone:praise|scold|tease|command|cold|neutral     the tone of your spoken line
-  speak "short line"                               spoken in the voice if 12 words or fewer (always shown here)
-  level:30 | level:up | level:-5 | level:hold      all level outputs (5 % steps, clamped to each ceiling)
-  level:estim=30,vibe=+10                          per output or group name
-  device:pulse | device:pulse:40 | device:cut      pulse output (0.3 s, at most every 10 s) / everything to zero
-  game:Name (start now) | next:Name (after this one) | phase:Name | hint:text | escalate:text
+TONES_TEXT = ("praise, scold, tease, command, neutral; also cold and flat (spoken like neutral) and playful "
+              "(spoken like tease). The tone sets how your line sounds: scold faster and louder, praise slower and "
+              "softer.")
+
+
+def pulse_text(cfg) -> str:
+    """R1: everything the Master needs to pulse without being surprised by a refusal."""
+    output = next((o for o in cfg.outputs if o.role == "pulse" and o.ceiling > 0), None)
+    if output is None:
+        return "Pulse: no pulse output is configured; device:pulse is refused."
+    default = min(int(cfg.pulse_intensity), int(output.ceiling))
+    return (f"Pulse: device:pulse sends one {cfg.pulse_seconds:g} s pulse to {output.name} at {default} % "
+            f"(device:pulse:N sets the intensity; anything above the ceiling of {output.ceiling} % is capped). "
+            f"At most one pulse every {cfg.pulse_min_interval_s:g} s, counted from the last pulse given: a pulse "
+            "sooner is refused and your next log says \"pulse refused (too soon)\". Pulses only while RUNNING.")
+
+
+def grammar(cfg) -> str:
+    return f"""Reply with commands, one or more lines, segments separated by "|":
+  tone:<tone>                                       {TONES_TEXT}
+  speak "line"  (or say "line")                     spoken if {cfg.speak_max_words} words or fewer; a longer line is
+                                                    only shown here, not spoken
+  tts "line"                                        always spoken, whatever its length (up to 400 characters);
+                                                    keep it rare: long speech holds up the next line
+  level:30 | level:up | level:down | level:+5 | level:-5
+                                                    every level output (5 % steps, each clamped to its ceiling)
+  level:estim=30,vibe=+10                           per output or group name (estim = estim-a and estim-b)
+  level:hold                                        explicitly no change (the same as leaving level out)
+  device:pulse | device:pulse:40                    see Pulse above
+  device:cut                                        every level output to zero at once
+  game:Name (start now) | next:Name (after the current game) | phase:Name | hint:text | escalate:text
   metronome:90 | metronome:off | countdown:5
-  prepare:scold "line"                             make a line now so it plays instantly later (silent)
-  voice:name                                       switch voice
+  prepare:<tone> "line"                             make a line now, silently, so it plays at once later
+  voice:name                                        switch voice
   stop:confirm (pause and check on the participant) | stop:now (stop everything)
-Unknown parts are ignored. A reply without commands is only shown on screen."""
+Unknown parts are ignored (and logged). A reply without any command is only shown on screen.
+Answer within {cfg.decision_timeout_s:g} s. After that the rule's default has already happened and a later answer
+is not applied; your next log then says "your reply to ... came too late"."""
+
+
+GRAMMAR = grammar  # kept for callers that import the name
 
 
 def brief(template: Template, cfg, voices: list[str] | None = None) -> str:
@@ -123,6 +152,7 @@ its default and carries on.
 
 Outputs (the bridge clamps everything to these ceilings):
 {outputs}
+{pulse_text(cfg)}
 Buttons: {buttons}. B1 is the participant's stop: it always stops everything, at once, without you.
 Safety is not yours to run and never part of a game: B1, the spoken safeword, a stop word typed here,
 a missed check-in or a lost button stop everything; bursts pause. You can stop or pause; you can never
@@ -137,7 +167,7 @@ Games:
 Rules for you:
 {notes}
 {voice_line}
-{GRAMMAR}
+{grammar(cfg)}
 
 Now: send prepare: lines for the opening and phase 1 (up to 20), then wait. The session opens when the
 participant presses B2 or types here."""

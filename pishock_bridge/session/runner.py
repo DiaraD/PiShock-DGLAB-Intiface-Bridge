@@ -16,6 +16,7 @@ itself stalls, the hub's watchdog releases every session level.
 from __future__ import annotations
 
 import asyncio
+import collections
 import datetime as _dt
 import json
 import threading
@@ -73,6 +74,8 @@ class SessionRunner:
         self.error: str | None = None
         self.chat_url: str | None = None
         self.phase_note = "starting"
+        self.dry_run = type(conductor).__name__ == "ScriptedConductor"
+        self.transcript: collections.deque = collections.deque(maxlen=200)   # (clock, who, text)
         self._tasks: set = set()
         self._stop = threading.Event()
         self._started = threading.Event()
@@ -124,7 +127,19 @@ class SessionRunner:
             "results": [r for r in core.results[-5:]], "misses": core.conductor_misses,
             "waiting_for_master": bool(core.decisions), "chat_url": self.chat_url, "error": self.error,
             "latency_s": round(getattr(self.conductor, "last_latency", None) or 0, 1) or None,
+            "dry_run": self.dry_run,
+            "screen": [{"who": who, "text": text} for _t, who, text in list(self.transcript)[-12:]],
         }
+
+    def _say(self, who: str, text: str) -> None:
+        self.transcript.append((time.monotonic(), who, str(text)[:600]))
+
+    def typed(self, text: str) -> None:
+        """The participant typed on the Session page (dry runs, or as well as the chat)."""
+        text = str(text or "").strip()
+        if text:
+            self._say("participant", text)
+            self.feed_threadsafe(Event("chat_user", {"text": text}))
 
     # ------------------------------------------------------------ the stop path
     def hard_stop(self, reason: str) -> None:
@@ -184,9 +199,11 @@ class SessionRunner:
         elif isinstance(action, Voice):
             hub.play_voice(action.name)
         elif isinstance(action, GameNote):
-            self._spawn(self._safe("post", self.conductor.post(
-                f"[bridge] Game: {action.name} ({action.seconds:g} s). {action.describe}")))
+            text = f"[bridge] Game: {action.name} ({action.seconds:g} s). {action.describe}"
+            self._say("bridge", text)
+            self._spawn(self._safe("post", self.conductor.post(text)))
         elif isinstance(action, Post):
+            self._say("bridge", action.text)
             self._spawn(self._safe("post", self.conductor.post(action.text)))
         elif isinstance(action, AskConductor):
             self._spawn(self._ask(action))
@@ -203,6 +220,7 @@ class SessionRunner:
             self._safe_log("error", where=what, error=f"{type(exc).__name__}: {str(exc)[:300]}")
 
     async def _ask(self, ask: AskConductor) -> None:
+        self._say("bridge", ask.line)
         try:
             reply = await asyncio.wait_for(self.conductor.decide(ask.line),
                                            timeout=self.cfg.decision_timeout_s + 50)
@@ -210,6 +228,7 @@ class SessionRunner:
             self._safe_log("conductor_error", decision=ask.decision_id, error=f"{type(exc).__name__}: {exc}"[:300])
             return
         if reply is not None:
+            self._say("Master", reply)
             await self.feed(Event("conductor_reply", {"decision_id": ask.decision_id, "text": reply}))
 
     async def feed(self, event: Event) -> None:
@@ -314,12 +333,14 @@ class SessionRunner:
         self._spawn(self._opening(text))
 
     async def _opening(self, text: str) -> None:
+        self._say("bridge", text)
         try:
             reply = await asyncio.wait_for(self.conductor.decide(text), timeout=120)
         except Exception as exc:
             self._safe_log("conductor_error", decision="brief", error=f"{type(exc).__name__}: {exc}"[:300])
             reply = None
         if reply:
+            self._say("Master", reply)
             await self.feed(Event("conductor_reply", {"decision_id": None, "text": reply}))
         self.phase_note = "ready"
         await self._safe("post", self.conductor.post(
@@ -352,6 +373,7 @@ class SessionRunner:
                 self._safe_log("chat_error", error=f"{type(exc).__name__}: {exc}"[:300])
                 items = []
             for role, text in items:
+                self._say("participant" if role == "user" else "Master", text)
                 if role == "user":
                     await self.feed(Event("chat_user", {"text": text}))
                 elif role == "assistant":

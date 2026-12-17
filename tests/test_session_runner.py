@@ -272,3 +272,50 @@ def test_session_status_and_stop_through_the_api(shub):
         assert reply["ok"]
         await ws.close()
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------- dry run: a scripted Master
+def test_scripted_conductor_answers_by_kind_and_can_be_late():
+    from pishock_bridge.session.conductor import ScriptedConductor
+
+    async def scenario():
+        c = ScriptedConductor(latency_s=0.01, late_every=3, late_s=0.02)
+        assert c.kind_of("[bridge] SESSION BRIEF: x") == "brief"
+        assert c.kind_of("[bridge] t=00:01:00 state=RUNNING request=DECIDE next game_done") == "game_done"
+        first = await c.decide("[bridge] t=0 request=DECIDE next game_done")
+        second = await c.decide("[bridge] t=0 request=DECIDE next game_done")
+        assert first != second and "speak" in first
+        await c.decide("[bridge] t=0 request=INFO update")
+        assert c.last_latency == 0.02                       # the third answer was the late one
+        c.typed.append("hello")
+        assert await c.poll() == [("user", "hello")] and await c.poll() == []
+    asyncio.run(scenario())
+
+
+def test_a_dry_run_runs_the_real_session_with_a_scripted_master(shub, monkeypatch):
+    from pishock_bridge.session import conductor as conductor_module
+    configure(shub)
+    real = conductor_module.ScriptedConductor
+    monkeypatch.setattr(conductor_module, "ScriptedConductor",
+                        lambda **kw: real(**{**kw, "latency_s": 0.05}))
+    beats = Heartbeats(shub)
+    try:
+        shub.start_dry_run()
+        runner = shub.session
+        assert runner.dry_run and wait_until(lambda: shub.audio.names("prepare"))
+        time.sleep(0.3)
+        press(shub, 2)
+        press(shub, 2, False)
+        assert wait_until(lambda: runner.core.state is State.RUNNING)
+        assert wait_until(lambda: coyote_level(shub) == 2)                   # phase reply: level:estim=10
+        press(shub, 1)
+        assert wait_until(lambda: runner.core.state is State.STOPPED)
+        shub.session_typed("I'm okay, let's continue from here")
+        assert wait_until(lambda: runner.core.state is State.RUNNING)
+        screen = shub.session_status()["screen"]
+        whos = {line["who"] for line in screen}
+        assert {"bridge", "Master", "participant"} <= whos
+        assert any("continue from here" in line["text"] for line in screen if line["who"] == "participant")
+        assert shub.session_status()["dry_run"] is True
+    finally:
+        beats.stop.set()

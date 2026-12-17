@@ -370,7 +370,7 @@ def make_full(template=None, **overrides):
     cfg = SessionConfig(buttons=dict(B), beacon="pawprint:AA:00:00:00:00:06",
                         outputs=[OutputRole(DG, "estim-a", "level", 40), OutputRole(ESTIM_B, "estim-b", "level", 30),
                                  OutputRole(VIBE, "vibe-a", "level", 60), OutputRole(SHOCK, "shock", "pulse", 15)],
-                        pulse_intensity=10, **{"update_every_s": 0, **overrides}).validate()
+                        **{"update_every_s": 0, "pulse_intensity": 10, **overrides}).validate()
     clock = Clock()
     core = StateCore(cfg, SessionLog(None, clock), clock, random.Random(1),
                      template or load_template("thirty-minutes"), {})
@@ -598,7 +598,7 @@ def test_templates_load_and_the_brief_tells_the_master_everything():
     core, _ = make_full()
     text = brief(template, core.cfg, ["blend", "warm"])
     for needle in ("estim-a: level, ceiling 40", "shock: pulse, ceiling 15", "level:estim=30,vibe=+10",
-                   "prepare:scold", "OddBeats", "Voices: blend, warm", "can never"):
+                   'prepare:<tone> "line"', "OddBeats", "Voices: blend, warm", "can never"):
         assert needle in text
     with pytest.raises(ValueError):
         Template.from_dict({"id": "x", "minutes": 10, "phases": [{"id": "A", "start_min": 1}], "games": {}})
@@ -614,3 +614,66 @@ def test_context_line_has_levels_by_name_and_the_next_checkin():
     line = context_line(core, "check", "DECIDE x")
     assert line.startswith("[bridge] ") and "levels=estim-a 20, estim-b 0, vibe-a 0" in line
     assert "next_checkin=" in line and "level estim-a 20%" in line
+
+
+# ---------------------------------------------------------------- the Master's wiring (requirements memo R1-R5)
+def test_brief_states_the_pulse_from_the_real_settings():
+    core, _ = make_full(pulse_min_interval_s=20, pulse_intensity=25)
+    text = brief(load_template("thirty-minutes"), core.cfg)
+    assert ("Pulse: device:pulse sends one 0.3 s pulse to shock at 15 % (device:pulse:N sets the intensity; "
+            "anything above the ceiling of 15 % is capped). At most one pulse every 20 s") in text
+    assert 'pulse refused (too soon)' in text and "0.3 s, at most every 10 s" not in text
+    core, _ = make_full()
+    core.cfg.outputs = [o for o in core.cfg.outputs if o.role != "pulse"]
+    assert "Pulse: no pulse output is configured; device:pulse is refused." in brief(load_template("thirty-minutes"),
+                                                                                    core.cfg)
+
+
+def test_brief_documents_every_tone_tts_hold_and_the_answer_deadline():
+    core, _ = make_full()
+    text = brief(load_template("thirty-minutes"), core.cfg)
+    for tone in ("praise", "scold", "tease", "command", "neutral", "cold", "flat", "playful"):
+        assert tone in text
+    from pishock_bridge.session.commands import TONES
+    assert TONES == {"praise", "scold", "tease", "cold", "flat", "command", "playful", "neutral"}
+    assert 'tts "line"' in text and "always spoken, whatever its length" in text
+    assert "spoken if 12 words or fewer" in text
+    assert "level:hold" in text and "explicitly no change" in text
+    assert "Answer within 10 s" in text and "came too late" in text
+
+
+def test_every_tone_has_a_voice_delivery():
+    from pishock_bridge.play.config import PlayConfig
+    from pishock_bridge.session.commands import TONES
+    cfg = PlayConfig()
+    delivered = {tone: cfg.tone(tone)[0] for tone in TONES}
+    assert delivered == {"praise": "praise", "scold": "scold", "tease": "tease", "command": "command",
+                         "neutral": "neutral", "cold": "neutral", "flat": "neutral", "playful": "tease"}
+
+
+def test_level_hold_is_an_explicit_no_change():
+    core, clock, _ = opened_full()
+    core.apply(parse_reply("level:estim=20"))
+    cmd = parse_reply("level:hold | tone:praise")
+    assert cmd.level == "hold" and not cmd.unknown
+    assert not [a for a in core.apply(cmd) if isinstance(a, SetLevel)] and core.levels[DG] == 20
+
+
+def test_a_late_reply_is_not_applied_and_the_master_hears_about_it():
+    from pishock_bridge.session.wire import context_line
+    core, clock, _ = opened_full()
+    ask = core.ask("game_done", "DECIDE next")[0]
+    advance(core, clock, core.cfg.decision_timeout_s + 1)
+    actions = core.handle(Event("conductor_reply", {"decision_id": ask.decision_id,
+                                                     "text": "level:estim=35 | game:Count"}))
+    assert actions == [] and core.levels[DG] == 0 and core.game is None
+    line = context_line(core, "update", "INFO")
+    assert "conductor absent (game_done): default applied" in line
+    assert "your reply to game_done came too late (after 10 s) and was not applied: level:estim=35 | game:Count" in line
+
+
+def test_prepare_in_an_ordinary_reply_while_running():
+    core, clock, _ = opened_full()
+    actions = core.apply(parse_reply('tone:praise | prepare:scold "That\'s a miss." | speak "Good."'))
+    assert any(isinstance(a, Prepare) and a.lines == [("scold", "That's a miss.")] for a in actions)
+    assert any(isinstance(a, Say) and a.text == "Good." for a in actions)   # the quoted prepare isn't spoken

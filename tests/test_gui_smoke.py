@@ -638,3 +638,34 @@ def test_scenes_page_writes_scenes_with_ai(window, monkeypatch):
     page.save_ai_scenes()
     folder = load_settings.__globals__['config_directory']() / 'scenes'
     assert (folder / 'Warm-up 1.json').exists() and (folder / 'Warm-up 2.json').exists()
+
+
+def test_session_page_dry_run_and_typing_as_the_participant(window, monkeypatch):
+    from pishock_bridge.dglab_connection import RememberedDevice
+    from pishock_bridge.dglab_pawprint import PAWPRINT
+    from pishock_bridge.session import conductor as conductor_module
+    app = window
+    hub = app.hub
+    paws = {n: f"C0:00:00:00:02:0{n}" for n in (1, 2)}
+    for n, address in paws.items():
+        hub.ble_manager.devices[address] = RememberedDevice(address, PAWPRINT, f"Paw {n}")
+        hub.dg_status[address] = "Connected"
+    app.settings.pawprint = {a: {"color": n} for n, a in paws.items()}
+    real = conductor_module.ScriptedConductor
+    monkeypatch.setattr(conductor_module, "ScriptedConductor", lambda **kw: real(**{**kw, "latency_s": 0.05}))
+    app.show_page('session')
+    page = app.pages['session']
+    page.rescan()
+    page.dry_run()                                  # no Open WebUI set up: a dry run still starts
+    pump(app.root, 800)
+    assert hub.session is not None and hub.session.dry_run
+    assert page.state_text.get().startswith("DRY RUN")
+    assert "SESSION BRIEF" in page.screen.get("1.0", "end")
+    page.typed.set("hello there")
+    page.send_typed()
+    pump(app.root, 800)
+    assert "participant: hello there" in page.screen.get("1.0", "end")
+    page.hotkey("end")
+    deadline = time.monotonic() + 5
+    while hub.session.thread.is_alive() and time.monotonic() < deadline:
+        pump(app.root, 50)

@@ -55,3 +55,82 @@ class FakeConductor:
 
     async def close(self) -> None:
         return None
+
+
+# ------------------------------------------------------------------ dry run: a scripted Master
+DRY_RUN_SCRIPT = {
+    "brief": ['prepare:command "Begin."\nprepare:praise "Good. That\'s the one."\nprepare:scold "That\'s a miss."\n'
+              'prepare:tease "Almost."\nprepare:neutral "Check-in. Press two."'],
+    "phase": ['tone:command | level:estim=10 | speak "New phase. Stay with me."',
+              'tone:neutral | level:hold | speak "Next part."'],
+    "game_done": ['tone:praise | level:vibe=+5 | speak "Good. That\'s the one."',
+                  'tone:scold | device:pulse | speak "That\'s a miss."',
+                  'tone:tease | countdown:3 | speak "Again. Almost."',
+                  'tone:cold | level:down | next:Zero | speak "Next."',
+                  'tone:playful | metronome:off | tts "You are doing well, and I can tell you are thinking about it."'],
+    "checkin_answered": ['tone:neutral | speak "Thank you. Carry on."'],
+    "stop": ['tone:neutral | speak "I am here. Take your time."'],
+    "resume": ['tone:command | level:hold | speak "From zero. Slowly."'],
+    "update": ["", 'tone:tease | speak "I am watching."', ""],
+}
+
+
+class ScriptedConductor:
+    """A canned Master for dry runs: no Open WebUI, replies from a script after a pretend thinking time.
+
+    It answers every decision by its kind, cycling through the script's lines, and exercises the grammar
+    (named levels, pulse, countdown, metronome, every tone, tts and speak, prepare). With ``late_every`` = n,
+    every n-th answer arrives after the decision timeout, to show the "too late" path. Its screen is the
+    Session page: what the bridge posts and what is typed there."""
+
+    def __init__(self, script: dict | None = None, latency_s: float = 3.0, late_every: int = 0,
+                 late_s: float = 12.0):
+        self.script = {k: list(v) for k, v in (script or DRY_RUN_SCRIPT).items()}
+        self.latency_s = latency_s
+        self.late_every = late_every
+        self.late_s = late_s
+        self.counts: dict[str, int] = {}
+        self.answers = 0
+        self.posts: list[str] = []
+        self.asked: list[str] = []
+        self.typed: list[str] = []
+        self.last_latency = None
+        self.notes: list[str] = []
+
+    @staticmethod
+    def kind_of(line: str) -> str:
+        if "SESSION BRIEF" in line:
+            return "brief"
+        first = line.splitlines()[0] if line else ""
+        if "request=" not in first:
+            return "update"
+        return first.split()[-1]          # the context line ends with "request=<what> <kind>"
+
+    async def start(self) -> None:
+        return None
+
+    def url(self) -> str | None:
+        return None
+
+    async def decide(self, line: str) -> str | None:
+        self.asked.append(line)
+        kind = self.kind_of(line)
+        replies = self.script.get(kind) or [""]
+        reply = replies[self.counts.get(kind, 0) % len(replies)]
+        self.counts[kind] = self.counts.get(kind, 0) + 1
+        self.answers += 1
+        delay = self.late_s if self.late_every and self.answers % self.late_every == 0 else self.latency_s
+        await asyncio.sleep(delay)
+        self.last_latency = delay
+        return reply or None
+
+    async def post(self, text: str) -> None:
+        self.posts.append(text)
+
+    async def poll(self) -> list[tuple[str, str]]:
+        items = [("user", t) for t in self.typed]
+        self.typed.clear()
+        return items
+
+    async def close(self) -> None:
+        return None

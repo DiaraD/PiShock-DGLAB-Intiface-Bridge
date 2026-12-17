@@ -36,6 +36,8 @@ class SessionPage(Page):
         combo.bind('<<ComboboxSelected>>', lambda e: self._save(template=self._template_id(self.template.get())))
         self.start_button = ttk.Button(top, text='Start', style='Accent.TButton', command=self.start)
         self.start_button.pack(side='left', padx=(S(16), 0))
+        self.dry_button = ttk.Button(top, text='Dry run', command=self.dry_run)
+        self.dry_button.pack(side='left', padx=(S(8), 0))
         self.open_button = ttk.Button(top, text='Open now', command=lambda: self.hotkey('open'))
         self.open_button.pack(side='left', padx=(S(8), 0))
         self.end_button = ttk.Button(top, text='End', command=lambda: self.hotkey('end'))
@@ -53,6 +55,22 @@ class SessionPage(Page):
         wrap_label(run.body, textvariable=self.detail_text, fill='x')
         self.result_text = tk.StringVar(value='')
         wrap_label(run.body, textvariable=self.result_text, style='Faint.Card.TLabel', fill='x', pady=(S(4), 0))
+        self.screen = tk.Text(run.body, height=9, bg=C.surface2, fg=C.text, font=F.mono, relief='flat',
+                              wrap='word', highlightthickness=0)
+        self.screen.pack(fill='x', pady=(S(10), 0))
+        self.screen.configure(state='disabled')
+        self._screen_shown = None
+        say = ttk.Frame(run.body, style='Card.TFrame')
+        say.pack(fill='x', pady=(S(6), 0))
+        self.typed = tk.StringVar(value='')
+        entry = ttk.Entry(say, textvariable=self.typed)
+        entry.pack(side='left', fill='x', expand=True)
+        entry.bind('<Return>', lambda e: self.send_typed())
+        ttk.Button(say, text='Send as the participant', command=self.send_typed).pack(side='left', padx=(S(8), 0))
+        wrap_label(run.body, 'Dry run: everything is real except the Master, whose answers come from a script '
+                             'after 3 s of pretend thinking (no Open WebUI needed). Type here what the participant '
+                             'would type in the chat, e.g. a sentence with "continue" to resume.',
+                   style='Faint.Card.TLabel', fill='x', pady=(S(6), 0))
         self.gap()
 
         # ------------------------------------------------------------ checklist
@@ -283,6 +301,33 @@ class SessionPage(Page):
         self.app.clear_error()
         self.refresh_state()
 
+    def dry_run(self):
+        self.rescan()
+        buttons_ok = all(ok for item, ok, _d in setup.checklist(
+            self.app.settings.session or {}, self.found, self.app.hub.play_status(), True)
+            if item.startswith(('B1', 'B2')))
+        if not buttons_ok:
+            self.app.set_error('Not ready: B1 and B2 must be assigned and connected (see the checklist).')
+            return
+        try:
+            self.app.hub.start_dry_run()
+        except (ValueError, RuntimeError, LookupError) as exc:
+            self.app.set_error(str(exc))
+            return
+        self.app.clear_error()
+        self.refresh_state()
+
+    def send_typed(self):
+        text = self.typed.get().strip()
+        if not text:
+            return
+        try:
+            self.app.hub.session_typed(text)
+        except ConnectionError:
+            self.app.set_error('No session is running.')
+            return
+        self.typed.set('')
+
     def hotkey(self, name):
         try:
             self.app.hub.session_hotkey(name)
@@ -306,6 +351,8 @@ class SessionPage(Page):
         state = snap.get('state', 'NONE')
         running = state not in ('NONE', 'ENDED')
         self.start_button.configure(state='disabled' if running else 'normal')
+        self.dry_button.configure(state='disabled' if running else 'normal')
+        self._show_screen(snap.get('screen') or [])
         self.open_button.configure(state='normal' if state == 'SETUP' else 'disabled')
         self.end_button.configure(state='normal' if running else 'disabled')
         self.stop_button.configure(state='normal' if running else 'disabled')
@@ -320,6 +367,8 @@ class SessionPage(Page):
         names = {'SETUP': 'Waiting to open', 'RUNNING': 'Running', 'PAUSED': 'Paused', 'STOPPED': 'STOPPED',
                  'ENDED': 'Ended'}
         headline = f"{names.get(state, state)} · {clock // 60:02d}:{clock % 60:02d} of {minutes:g} min"
+        if snap.get('dry_run'):
+            headline = 'DRY RUN · ' + headline
         if snap.get('phase_id'):
             headline += f" · {snap['phase_id']}"
         self.state_text.set(headline)
@@ -347,3 +396,15 @@ class SessionPage(Page):
         results = snap.get('results') or []
         self.result_text.set('Last games: ' + ', '.join(f"{r['game']} {r['grade']}" for r in results)
                              if results else '')
+
+    def _show_screen(self, lines):
+        key = tuple((line['who'], line['text']) for line in lines)
+        if key == self._screen_shown:
+            return
+        self._screen_shown = key
+        self.screen.configure(state='normal')
+        self.screen.delete('1.0', 'end')
+        for line in lines:
+            self.screen.insert('end', f"{line['who']}: {line['text']}\n")
+        self.screen.see('end')
+        self.screen.configure(state='disabled')

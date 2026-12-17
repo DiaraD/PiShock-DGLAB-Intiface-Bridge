@@ -8,6 +8,14 @@
 - **Pawprint tilt**, computed by the bridge from the angles (*Motion & angles* mode): *Set upright position* stores how it is held; it reports `tilt` when it moves further than *Tilt at* (default 30 angle units) for 0.3 s, and `upright` when it comes back below 70 % of that. Angles wrap around correctly. Scenes: `wait_for` `tilt` / `upright`, and `follow` with `"value": "tilt"` (0–100). OSC: `/bridge/pawprint/<address>/tilted`.
 - The Activity log colours and filters session and voice entries.
 
+## Unreleased — the Master's wiring
+
+- **Pulse block in the brief.** The brief now states the pulse output's name and ceiling, the default intensity, the pulse length and the minimum interval, all taken from the real settings. Before, "0.3 s, at most every 10 s" was fixed text.
+- **Grammar in the brief.** It lists all eight tones and how each is spoken, `tts` against `speak`, `level:hold` (explicitly no change), and the answer deadline.
+- **Late replies.** A reply that arrives after its decision's default is not applied, and the Master's next log says so.
+- **Dry run** on the Session page: a scripted Master, no Open WebUI needed.
+- **On-screen transcript** of bridge, Master and participant, and a *Send as the participant* box.
+
 ## Unreleased — sessions inside the bridge
 
 - **Session page.** Pick a template, check the list the bridge fills in by itself (no typed addresses), press Start. A session drives every output the bridge knows (Powerbox/Coyote, Opossum, PiShock), each with a name, a role (level or pulse) and a ceiling, plus the PawPrints, the civet, the voice and the microphone. See docs/SESSION.md.
