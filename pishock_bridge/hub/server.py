@@ -738,6 +738,8 @@ class ExternalServer:
                     base = '/bridge/pawprint/' + data['sensor'].split(':', 1)[1].replace(':', '')
                     if topic == 'pawprint.gesture':
                         self._osc_send(target, base + '/gesture', str(data.get('gesture', '')))
+                    elif topic == 'pawprint.tilt':
+                        self._osc_send(target, base + '/tilted', bool(data.get('tilted')))
                     elif topic == 'pawprint.button':
                         self._osc_send(target, base + '/button', bool(data.get('pressed')))
                     elif topic == 'pawprint.motion':

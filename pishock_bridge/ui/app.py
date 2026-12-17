@@ -790,6 +790,15 @@ class MainWindow:
         except (ValueError, LookupError, ConnectionError) as exc:
             self.log(f'Pawprint light: {exc}', source='dglab', level='warn')
 
+    def pawprint_set_upright(self, address: str):
+        try:
+            angles = self.hub.pawprint_set_upright(address)
+        except ConnectionError as exc:
+            self.set_error(str(exc))
+            return
+        self.clear_error()
+        self.log(f'Pawprint upright position set to {angles}', source='dglab')
+
     def civet_start(self, address: str, kind: str, minutes: float = 0) -> bool:
         try:
             self.hub.civet_start(address, kind, minutes)
@@ -1056,7 +1065,9 @@ class MainWindow:
                 kind, data = self.ui_events.get_nowait()
             except queue.Empty:
                 break
-            if kind == 'scene-error':
+            if kind == 'scene-ai':
+                self.emit('scene-ai', data)
+            elif kind == 'scene-error':
                 self.set_error(data)
                 self.log(data, source='scene', level='error')
             elif kind == 'pishock-stopped':

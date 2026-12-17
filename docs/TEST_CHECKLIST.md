@@ -6,7 +6,7 @@ Everything below has passed the automated tests with stand-in devices. None of i
 
 ## 0. Build
 
-- [ ] Run `build_windows.bat`. All 199 tests should pass with the real libraries; the EXE appears in `dist\`.
+- [ ] Run `build_windows.bat`. All tests should pass with the real libraries (the count keeps growing; any failure is worth reporting); the EXE appears in `dist\`.
 - [ ] Start the EXE. All pages open (Dashboard, PiShock, DG-LAB devices, Waveforms, Intiface, Control, Scenes, Activity log, Settings) in both themes without errors.
 
 ## 1. Nothing old broke
@@ -30,7 +30,8 @@ Everything below has passed the automated tests with stand-in devices. None of i
 - [ ] Scan finds it (`47L120300`); pair it. Its Dashboard tile shows *Released* and the battery.
 - [ ] Press and hold: *● Pressed*; release: *○ Released*.
 - [ ] Single, double and long press show briefly as "single/double/long press" on the tile. Try changing the long-press time and motion sensitivity; they apply at once.
-- [ ] Shake it: *Moving*; the bar and angle numbers move.
+- [ ] Shake it: *Moving*. In *Motion & angles* mode the bar and angle numbers move too.
+- [ ] Tilt (*Motion & angles* mode): hold it upright, press *Set upright position*, then tilt it: the tile shows *Tilted (…)* and back *Upright*. **Report** the numbers you see for a small and a large tilt, so the default *Tilt at* (30) can be tuned.
 - [ ] *Light* drop-down changes the shoulder light.
 - [ ] Switch it off: the tile goes offline; switch on: it reconnects by itself.
 
@@ -65,6 +66,8 @@ Everything below has passed the automated tests with stand-in devices. None of i
 - [ ] With the Pawprint: the *Press the paw* example waits for presses and blinks the light.
 - [ ] With the Civet (calibrated): build a scene from *follow sensor* with `"value": "level"` (insert the Civet ID) and check the output follows your clench, then try *wait for squeeze*.
 - [ ] A broken scene (delete a bracket) shows the JSON error and its line number, and cannot be saved.
+- [ ] *Write with AI*: describe a scene in plain words and press *Write it* (needs Open WebUI from Settings → Session). Check the step list *in plain words*, then save. Try asking for several at once ("three warm-ups, each different"): *Save all*. **Report** which model you used and whether it needed fixes.
+- [ ] *Copy instructions for any AI*: paste into Claude or ChatGPT, paste its answer into the editor: it should check as *ready to play*.
 
 ## 7. Headless
 

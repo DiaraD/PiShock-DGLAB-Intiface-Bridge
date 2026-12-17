@@ -39,11 +39,11 @@ SOURCE = 'scene'
 STEP_TYPES = {'set', 'ramp', 'pulse', 'pattern', 'release', 'wait', 'wait_for', 'goto', 'random',
               'light', 'emit', 'log', 'stop', 'follow', 'zero', 'calibrate'}
 EVENTS = {'press', 'release', 'motion', 'still', 'signal',           # Pawprint button/motion, signals
-          'single', 'double', 'long',                                 # Pawprint gestures
+          'single', 'double', 'long', 'tilt', 'upright',              # Pawprint gestures, tilt
           'squeeze', 'relax', 'pressure', 'level'}                    # Civet
 EVENT_TOPICS = {'press': 'pawprint.button', 'release': 'pawprint.button', 'motion': 'pawprint.motion',
                 'still': 'pawprint.motion', 'single': 'pawprint.gesture', 'double': 'pawprint.gesture',
-                'long': 'pawprint.gesture', 'squeeze': 'civet.squeeze', 'relax': 'civet.relax',
+                'long': 'pawprint.gesture', 'tilt': 'pawprint.tilt', 'upright': 'pawprint.tilt', 'squeeze': 'civet.squeeze', 'relax': 'civet.relax',
                 'pressure': 'civet.pressure', 'level': 'civet.pressure'}
 MAX_STEPS = 2000
 MAX_SCENE_BYTES = 512_000
@@ -555,6 +555,8 @@ class ScenePlayer:
                     if event == 'still' and data.get('moving') is False:
                         return True
                     if event in ('single', 'double', 'long') and data.get('gesture') == event:
+                        return True
+                    if event in ('tilt', 'upright') and data.get('tilted') is (event == 'tilt'):
                         return True
                     if event in ('squeeze', 'relax'):
                         return True

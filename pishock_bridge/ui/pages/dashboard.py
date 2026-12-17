@@ -334,13 +334,33 @@ class DashboardPage(Page):
                 app.set_sensor_option('pawprint', a, 'long_press_ms', ms)
         Stepper(row, long_var, 0.3, 5, 0.1, onchange=set_long, unit='s', width=4, bg=C.surface2,
                 fmt=lambda v: f'{v:.1f}').pack(side='left', padx=(S(8), 0))
+        tilt_row = tk.Frame(tile, bg=C.surface2)
+        tilt_row.pack(fill='x', pady=(S(8), 0))
+        tilt_state = tk.Label(tilt_row, text='', bg=C.surface2, fg=C.faint, font=F.bold, width=14, anchor='w')
+        tilt_state.pack(side='left')
+        tk.Label(tilt_row, text='Tilt at', bg=C.surface2, fg=C.faint, font=F.small).pack(side='left')
+        tilt_var = tk.StringVar(value=str(options.get('tilt_threshold', 30)))
+
+        def set_tilt(*_args, a=address, v=tilt_var):
+            try:
+                value = int(float(v.get()))
+            except ValueError:
+                return
+            if 5 <= value <= 128:
+                app.set_sensor_option('pawprint', a, 'tilt_threshold', value)
+        Stepper(tilt_row, tilt_var, 5, 128, 5, onchange=set_tilt, width=4, bg=C.surface2).pack(
+            side='left', padx=(S(6), S(12)))
+        ttk.Button(tilt_row, text='Set upright position', style='Small.TButton',
+                   command=lambda a=address: app.pawprint_set_upright(a)).pack(side='left')
         note = tk.Label(tile, text='Press, release, single/double/long press and motion go to scenes, API '
-                                   'clients and OSC (set those up on the Control page).', bg=C.surface2,
+                                   'clients and OSC (set those up on the Control page). Tilt needs '
+                                   '“Motion & angles”: hold it the way it counts as upright and press '
+                                   '“Set upright position”.', bg=C.surface2,
                         fg=C.faint, font=F.small, justify='left', anchor='w')
         note.pack(fill='x', pady=(S(6), 0))
         note.bind('<Configure>', lambda e: note.configure(wraplength=max(S(120), e.width - S(4))))
         self.sensor_tiles[address] = {'kind': 'pawprint', 'button': button, 'motion': motion, 'battery': battery,
-                                      'bar': bar, 'reading': reading, 'gesture': gesture}
+                                      'bar': bar, 'reading': reading, 'gesture': gesture, 'tilt': tilt_state}
 
     def _civet_tile(self, parent, address):
         self.sensor_tiles[address] = {'kind': 'civet', 'tile': CivetTile(self.app, parent, address)}
@@ -367,6 +387,12 @@ class DashboardPage(Page):
             tile['bar'].set(round(raw['acceleration'] / 2.55) if fresh else 0, C.warning)
             tile['reading'].configure(text=(f'angle {raw["angle"][0]:>4} {raw["angle"][1]:>4} {raw["angle"][2]:>4}'
                                             f'  {raw["voltage"]:.2f} V') if fresh else '')
+            if fresh and raw.get('tilt') is not None:
+                tilted = bool(info.get('tilted'))
+                tile['tilt'].configure(text=f'{"Tilted" if tilted else "Upright"} ({raw["tilt"]})',
+                                       fg=C.warning if tilted else C.text)
+            else:
+                tile['tilt'].configure(text='Tilt: —', fg=C.faint)
 
     def _edit(self, address):
         self.app.dg_selected = address

@@ -41,6 +41,12 @@ class Shocker:
                        str(obj.get("hub_name", "PiShock"))[:80], bool(obj.get("paused", False)))
 
 
+def _valid_angles(value) -> bool:
+    """None, or three Pawprint angle bytes (-128..127)."""
+    return value is None or (isinstance(value, (list, tuple)) and len(value) == 3
+                             and all(type(a) is int and -128 <= a <= 127 for a in value))
+
+
 @dataclass
 class Settings:
     username: str = ""
@@ -99,6 +105,7 @@ class Settings:
     # Sessions (Session page): Open WebUI address and model, devices, roles and ceilings. The API key is
     # kept with Windows DPAPI (credentials.store_secret("openwebui", ...)), never here.
     session: dict = field(default_factory=dict)
+    scene_ai: dict = field(default_factory=dict)   # {"model_id": "..."}: model for “Write with AI” (Scenes page)
 
     def validate(self) -> None:
         # v0.3.1: every value may be 0. A duration of 0 (or max shock 0 %) means
@@ -201,8 +208,13 @@ class Settings:
                 not isinstance(v, dict) or v.get("color", 1) not in range(1, 7)
                 or v.get("motion_threshold", 40) not in range(5, 256)
                 or v.get("long_press_ms", 800) not in range(300, 5001)
-                or v.get("detection", "trigger") not in ("trigger", "raw") for v in self.pawprint.values()):
+                or v.get("detection", "trigger") not in ("trigger", "raw")
+                or v.get("tilt_threshold", 30) not in range(5, 129)
+                or not _valid_angles(v.get("tilt_reference")) for v in self.pawprint.values()):
             raise ValueError("Invalid Pawprint settings")
+        if not isinstance(self.scene_ai, dict) or not isinstance(self.scene_ai.get("model_id", ""), str) \
+                or len(self.scene_ai.get("model_id", "")) > 200:
+            raise ValueError("Invalid scene AI settings")
         if not isinstance(self.play, dict):
             raise ValueError("Invalid play settings")
         if not isinstance(self.session, dict):

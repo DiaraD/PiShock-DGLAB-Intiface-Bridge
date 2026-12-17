@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — scenes written by AI, Pawprint tilt
+
+- **Write with AI** (Scenes page): describe what you want in your own words. The bridge sends it to a model on your Open WebUI server (the one from Settings → Session; the model can be a different one from the session Master), with a brief of the scene format, this bridge's output and sensor IDs, and which outputs allow external control. It checks the answer like the editor does and sends any problems back for a fix, up to three tries. One scene opens in the editor; several (e.g. "five warm-ups, each a bit different") appear as a list with *Open* and *Save all*.
+- **Copy instructions for any AI:** the same brief as text, for Claude, ChatGPT or any other chat; paste the JSON it answers into the editor.
+- **In plain words:** under the editor, every step as a readable line ("Opossum / channel A → 30 % over 10 s"), with output names instead of IDs.
+- **Pawprint tilt**, computed by the bridge from the angles (*Motion & angles* mode): *Set upright position* stores how it is held; it reports `tilt` when it moves further than *Tilt at* (default 30 angle units) for 0.3 s, and `upright` when it comes back below 70 % of that. Angles wrap around correctly. Scenes: `wait_for` `tilt` / `upright`, and `follow` with `"value": "tilt"` (0–100). OSC: `/bridge/pawprint/<address>/tilted`.
+- The Activity log colours and filters session and voice entries.
+
 ## Unreleased — sessions inside the bridge
 
 - **Session page.** Pick a template, check the list the bridge fills in by itself (no typed addresses), press Start. A session drives every output the bridge knows (Powerbox/Coyote, Opossum, PiShock), each with a name, a role (level or pulse) and a ceiling, plus the PawPrints, the civet, the voice and the microphone. See docs/SESSION.md.

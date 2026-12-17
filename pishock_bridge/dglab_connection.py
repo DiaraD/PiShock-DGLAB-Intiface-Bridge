@@ -525,7 +525,9 @@ class DGConnectionManager:
                                 color=int(opts.get('color', 1)),
                                 motion_threshold=int(opts.get('motion_threshold', 40)),
                                 long_press_ms=int(opts.get('long_press_ms', 800)),
-                                detection=opts.get('detection', 'trigger'))
+                                detection=opts.get('detection', 'trigger'),
+                                tilt_threshold=int(opts.get('tilt_threshold', 30)),
+                                tilt_reference=opts.get('tilt_reference'))
                         else:
                             sensor = CivetSession(
                                 current, lambda kind, data, a=addr: self.events.put(('civet', (a, kind, data))),

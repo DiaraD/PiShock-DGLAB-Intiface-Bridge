@@ -596,3 +596,45 @@ def test_settings_page_session_card(window, monkeypatch):
     page.owui_url.set("localhost:3000")
     page._session_save()
     assert load_settings().session["openwebui_url"] == "http://127.0.0.1:3000"
+
+
+def test_scenes_page_writes_scenes_with_ai(window, monkeypatch):
+    import json as _json
+    import queue as _queue
+    app = window
+    app.set_external(f'dglab:{OPO.address}:A', True)
+    app.show_page('scenes')
+    page = app.pages['scenes']
+    # Not set up yet: a clear message, no request
+    page.ai_text.insert('1.0', 'two short warm-ups')
+    page.ai_write()
+    assert 'Set up Open WebUI first' in page.ai_status.cget('text')
+    # Copy instructions for any AI: the brief with this bridge's IDs and the wish
+    copied = []
+    monkeypatch.setattr(app, 'copy_text', lambda text, what: copied.append(text))
+    page.ai_copy()
+    assert f'dglab:{OPO.address}:A' in copied[0] and copied[0].endswith('two short warm-ups')
+    # Write it: a scripted model returns two scenes
+    app.settings.session = {**(app.settings.session or {}), 'openwebui_url': 'http://127.0.0.1:1'}
+    monkeypatch.setattr(app, 'session_key', lambda: 'sk-test')
+    page.ai_model.set('writer')
+    scenes = [{'name': f'Warm-up {i}', 'steps': [{'do': 'ramp', 'output': f'dglab:{OPO.address}:A', 'to': 20 + i,
+                                                   'seconds': 30}]} for i in (1, 2)]
+    calls = []
+    monkeypatch.setattr('pishock_bridge.hub.scene_ai.openwebui_complete',
+                        lambda url, key, model, messages, timeout=180: calls.append((url, key, model)) or
+                        _json.dumps({'scenes': scenes}))
+    page.ai_write()
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and not page.ai_scenes:
+        pump(app.root, 50)
+        app._drain()
+    assert calls == [('http://127.0.0.1:1', 'sk-test', 'writer')] and len(page.ai_scenes) == 2
+    assert load_settings().scene_ai == {'model_id': 'writer'}
+    assert '2 scenes written' in page.ai_status.cget('text')
+    page.open_ai_scene(1)
+    assert page.file_name.get() == 'Warm-up 2' and 'ready to play' in page.check.cget('text')
+    assert 'Opossum' in page.steps_view.cget('text') and '→ 22 % over 30 s' in page.steps_view.cget('text')
+    page.save_ai_scenes()
+    folder = load_settings.__globals__['config_directory']() / 'scenes'
+    assert (folder / 'Warm-up 1.json').exists() and (folder / 'Warm-up 2.json').exists()

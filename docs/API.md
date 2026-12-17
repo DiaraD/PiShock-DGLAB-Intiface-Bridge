@@ -88,6 +88,7 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 |---|---|
 | `pawprint.button` | `sensor`, `pressed` (`reason: "disconnected"` when released by a lost link) |
 | `pawprint.gesture` | `sensor`, `gesture`: `single`, `double` or `long` (a single is reported once the 0.4 s double-press window has passed; the long-press time is set on the Dashboard) |
+| `pawprint.tilt` | `sensor`, `tilted` (true/false), `amount` (angle units from the upright position), `percent` (0–100). Needs *Motion & angles* mode |
 | `pawprint.motion` | `sensor`, `moving`, `acceleration` (0–255) |
 | `pawprint.status` | `sensor`, `battery` (%), sent when it changes |
 | `pawprint.heartbeat` *(only if asked)* | `sensor`, `source` (`ping` or `raw`): about once a second while the button answers; paused while it is held |
@@ -175,6 +176,7 @@ The VRChat mapping lets avatar parameters drive outputs directly: map e.g. `Tail
 | `/bridge/pawprint/<address>/battery` | int % |
 | `/bridge/pawprint/<address>/acceleration` | float 0–255, every 100 ms |
 | `/bridge/pawprint/<address>/gesture` | `single`, `double` or `long` |
+| `/bridge/pawprint/<address>/tilted` | `True`/`False` |
 | `/bridge/civet/<address>/pressure` | float kPa, every 100 ms |
 | `/bridge/civet/<address>/level` | float 0–1: share of your calibrated clench, every 100 ms |
 | `/bridge/civet/<address>/prompt` | string: the current calibration/test prompt (e.g. for a VR overlay) |

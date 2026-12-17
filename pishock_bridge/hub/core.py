@@ -588,6 +588,8 @@ class Hub:
             elif sub == 'raw':
                 info['reading'] = payload
                 info['reading_time'] = time.monotonic()
+            elif sub == 'tilt':
+                info['tilted'] = bool(payload.get('tilted'))
             elif sub == 'pressure':
                 self._civet_pressure(address, info, payload)
                 return
@@ -694,7 +696,21 @@ class Hub:
         if family == 'civet':
             return info.get('level') if what == 'level' else info.get('kpa')
         reading = info.get('reading') or {}
+        if what == 'tilt':   # 0..100: how far from the upright position (128 angle units = 100)
+            return None if reading.get('tilt') is None else min(100.0, reading['tilt'] / 1.28)
         return reading.get(what or 'acceleration')
+
+    def pawprint_set_upright(self, address: str) -> list[int]:
+        """Store the Pawprint's current angles as its upright position (needs Motion & angles mode)."""
+        address = norm_address(address)
+        info = self.sensors.get(address, {})
+        reading = info.get('reading')
+        if not reading or time.monotonic() - info.get('reading_time', 0) > 1.5:
+            raise ConnectionError('No angle readings: switch the Pawprint to “Motion & angles” and keep it connected')
+        angles = [int(a) for a in reading['angle']]
+        self.settings.pawprint.setdefault(address, {})['tilt_reference'] = angles
+        self.save()
+        return angles
 
     # ------------------------------------------------------------------ external control (any thread)
     def check_output(self, text: str) -> OutputId:

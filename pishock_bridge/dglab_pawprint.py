@@ -147,13 +147,15 @@ class PawprintSession:
     'button' (pressed True/False), 'gesture' ('single', 'double' or 'long'),
     'motion' (moving True/False), 'heartbeat' (about once a second while the
     link answers), 'link' ({'silent': True/False}) and, in raw mode only,
-    'raw' (every reading, 10 per second). A 'single' is reported once the
+    'raw' (every reading, 10 per second) and 'tilt' ({tilted, amount, percent}:
+    how far the angles are from the stored upright position, reported when it
+    crosses ``tilt_threshold`` for 0.3 s and back below 70 % of it). A 'single' is reported once the
     double-press window has passed. ``motion_threshold`` is in the device's
     acceleration units (0..255 in raw readings).
     """
     def __init__(self, client, publish: Callable[[str, dict], None], color: int = 1,
                  motion_threshold: int = 40, long_press_ms: int = 800, clock=time.monotonic,
-                 detection: str = 'raw'):
+                 detection: str = 'raw', tilt_threshold: int = 30, tilt_reference=None):
         if detection not in DETECTIONS:
             raise ValueError(f'detection must be one of {DETECTIONS}')
         self.client, self.publish = client, publish
@@ -161,6 +163,11 @@ class PawprintSession:
         self.motion_threshold = motion_threshold
         self.long_press_ms = long_press_ms
         self.detection = detection
+        self.tilt_threshold = int(tilt_threshold)
+        self.tilt_reference = tuple(tilt_reference) if tilt_reference else None
+        self.tilted = False
+        self.tilt_amount = 0
+        self._tilt_since: float | None = None
         self.clock = clock
         self.commands: asyncio.Queue = asyncio.Queue()
         self.last: RawReading | None = None
@@ -194,11 +201,37 @@ class PawprintSession:
         self.motion_threshold = threshold
         self.detection = detection if detection in DETECTIONS else self.detection
         self.long_press_ms = int(options.get('long_press_ms', self.long_press_ms))
+        self.tilt_threshold = int(options.get('tilt_threshold', self.tilt_threshold))
+        reference = options.get('tilt_reference')
+        if reference and tuple(reference) != self.tilt_reference:
+            self.tilt_reference = tuple(reference)
+            self._tilt_since = None
 
     def mode_command(self) -> bytes:
         if self.detection == 'trigger':
             return cmd_mode_trigger(self.color, self.motion_threshold)
         return cmd_mode_raw(self.color)
+
+    # ------------------------------------------------------------ tilt (raw mode)
+    @staticmethod
+    def angle_difference(a: int, b: int) -> int:
+        """Smallest difference between two angle bytes (-128..127 wraps around)."""
+        return ((a - b + 128) % 256) - 128
+
+    def _tilt(self, reading: 'RawReading', now: float):
+        angles = (reading.x, reading.y, reading.z)
+        if self.tilt_reference is None:
+            self.tilt_reference = angles     # until an upright position is set: the first reading
+        amount = max(abs(self.angle_difference(a, r)) for a, r in zip(angles, self.tilt_reference))
+        self.tilt_amount = amount
+        want = amount >= self.tilt_threshold if not self.tilted else amount > self.tilt_threshold * 0.7
+        if want == self.tilted:
+            self._tilt_since = None
+            return
+        self._tilt_since = now if self._tilt_since is None else self._tilt_since
+        if now - self._tilt_since >= 0.3 - 1e-9:
+            self.tilted, self._tilt_since = want, None
+            self.publish('tilt', {'tilted': want, 'amount': amount, 'percent': round(min(100, amount / 1.28))})
 
     # ------------------------------------------------------------ gestures
     def _gestures(self, pressed: bool, changed: bool):
@@ -265,7 +298,8 @@ class PawprintSession:
             if moving != self.moving:
                 self.moving = moving
                 self.publish('motion', {'moving': moving, 'acceleration': reading.acceleration})
-            self.publish('raw', reading.as_dict())
+            self._tilt(reading, now)
+            self.publish('raw', {**reading.as_dict(), 'tilt': self.tilt_amount})
             self._frames += 1
             if self._frames % 10 == 1:
                 self._alive('raw')

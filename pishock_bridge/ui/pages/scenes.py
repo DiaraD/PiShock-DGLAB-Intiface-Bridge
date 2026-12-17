@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import threading
 import subprocess
 import sys
 import tkinter as tk
@@ -108,6 +110,8 @@ class ScenesPage(Page):
         self.list = tk.Frame(library.body, bg=C.surface)
         self.list.pack(fill='x')
         self.gap()
+        self._build_ai()
+        self.gap()
         self._build_editor()
         self.gap()
 
@@ -191,8 +195,145 @@ class ScenesPage(Page):
         self.text.pack(fill='x')
         self.text.bind('<KeyRelease>', lambda e: self._schedule_check())
         self.check = wrap_label(editor.body, '', style='Small.Card.TLabel', fill='x', pady=(S(6), 0))
+        tk.Label(editor.body, text='In plain words', bg=C.surface, fg=C.faint, font=F.small, anchor='w').pack(
+            fill='x', pady=(S(8), 0))
+        self.steps_view = tk.Label(editor.body, text='', bg=C.surface, fg=C.text, font=F.small, justify='left',
+                                   anchor='w')
+        self.steps_view.pack(fill='x')
+        self.steps_view.bind('<Configure>', lambda e: self.steps_view.configure(
+            wraplength=max(S(200), e.width - S(4))))
         self._check_job = None
         self.new()
+
+    # ---------------------------------------------------------------- AI
+    def _build_ai(self):
+        card = Card(self.body, 'Write with AI', 'Describe what you want in your own words, e.g. “five different '
+                                                '10-minute warm-ups on channel A with random pauses” or “a game: '
+                                                'press the paw within 3 s of the light turning red, 10 rounds”.')
+        card.pack(fill='x')
+        self.ai_text = tk.Text(card.body, height=4, bg=C.surface2, fg=C.text, insertbackground=C.text,
+                               font=F.base, relief='flat', highlightthickness=1, highlightbackground=C.border,
+                               wrap='word')
+        self.ai_text.pack(fill='x')
+        row = tk.Frame(card.body, bg=C.surface)
+        row.pack(fill='x', pady=(S(8), 0))
+        tk.Label(row, text='Model', bg=C.surface, fg=C.muted, font=F.small).pack(side='left')
+        session = self.app.settings.session or {}
+        self.ai_model = tk.StringVar(value=(self.app.settings.scene_ai or {}).get('model_id')
+                                     or session.get('master_model_id', ''))
+        ttk.Entry(row, textvariable=self.ai_model, width=24).pack(side='left', padx=(S(6), S(12)))
+        self.ai_button = ttk.Button(row, text='Write it', style='Accent.TButton', command=self.ai_write)
+        self.ai_button.pack(side='left')
+        ttk.Button(row, text='Copy instructions for any AI', style='Ghost.TButton',
+                   command=self.ai_copy).pack(side='left', padx=(S(8), 0))
+        self.ai_status = wrap_label(card.body, 'Uses the Open WebUI server from Settings → Session. The model '
+                                                'can differ from the session Master: one good at exact JSON '
+                                                'works best. Or copy the instructions into Claude or ChatGPT and '
+                                                'paste its answer into the editor.', style='Faint.Card.TLabel',
+                                    fill='x', pady=(S(6), 0))
+        self.ai_results = tk.Frame(card.body, bg=C.surface)
+        self.ai_results.pack(fill='x')
+        self.ai_scenes: list[dict] = []
+        self.app.on('scene-ai', self._ai_event)
+
+    def ai_copy(self):
+        from ...hub.scene_ai import instructions
+        text = instructions(self.app.hub)
+        wish = self.ai_text.get('1.0', 'end').strip()
+        if wish:
+            text += '\n\nWhat I want:\n' + wish
+        self.app.copy_text(text, 'Scene instructions for an AI')
+        self.ai_status.configure(text='Copied. Paste it into any AI chat, then paste the JSON it answers into '
+                                      'the editor below (several scenes: paste them one at a time, or use “Write it”).',
+                                 foreground=C.muted)
+
+    def ai_write(self):
+        from ...hub.scene_ai import SceneAIError, openwebui_complete, write_scenes
+        description = self.ai_text.get('1.0', 'end').strip()
+        session = self.app.settings.session or {}
+        url, model, key = session.get('openwebui_url', ''), self.ai_model.get().strip(), self.app.session_key()
+        if not description:
+            self.ai_status.configure(text='Describe the scene first.', foreground=C.danger)
+            return
+        if not (url and key and model):
+            self.ai_status.configure(text='Set up Open WebUI first (Settings → Session: address and API key) and '
+                                          'type a model name, or use “Copy instructions for any AI”.',
+                                     foreground=C.danger)
+            return
+        if model != (self.app.settings.scene_ai or {}).get('model_id'):
+            self.app.settings.scene_ai = {**(self.app.settings.scene_ai or {}), 'model_id': model}
+            self.app.persist(push=False)
+        self.ai_button.configure(state='disabled')
+        events, hub = self.app.ui_events, self.app.hub
+
+        def work():
+            try:
+                scenes = write_scenes(hub, description, lambda messages: openwebui_complete(url, key, model, messages),
+                                      progress=lambda text: events.put(('scene-ai', ('progress', text))))
+                events.put(('scene-ai', ('done', scenes)))
+            except SceneAIError as exc:
+                events.put(('scene-ai', ('error', str(exc))))
+            except Exception as exc:   # never leave the button disabled
+                events.put(('scene-ai', ('error', f'Unexpected error: {exc}')))
+        threading.Thread(target=work, daemon=True, name='SceneAI').start()
+
+    def _ai_event(self, payload):
+        kind, data = payload
+        if kind == 'progress':
+            self.ai_status.configure(text=data, foreground=C.muted)
+            return
+        self.ai_button.configure(state='normal')
+        if kind == 'error':
+            self.ai_status.configure(text=f'✕ {data}', foreground=C.danger)
+            return
+        self.show_ai_scenes(data)
+
+    def show_ai_scenes(self, scenes: list[dict]):
+        self.ai_scenes = scenes
+        for child in self.ai_results.winfo_children():
+            child.destroy()
+        if len(scenes) == 1:
+            self.ai_status.configure(text='✓ Written and checked. It is in the editor below: look it over, then Save.',
+                                     foreground=C.success)
+            self.open_ai_scene(0)
+            return
+        self.ai_status.configure(text=f'✓ {len(scenes)} scenes written and checked. Open one to look it over, or '
+                                      'save them all.', foreground=C.success)
+        for i, scene in enumerate(scenes):
+            row = tk.Frame(self.ai_results, bg=C.surface)
+            row.pack(fill='x', pady=S(2))
+            ttk.Button(row, text='Open', style='Small.TButton',
+                       command=lambda i=i: self.open_ai_scene(i)).pack(side='left')
+            tk.Label(row, text=f'{scene.get("name", "Untitled")} · {len(scene.get("steps", []))} steps',
+                     bg=C.surface, fg=C.text, font=F.base, anchor='w').pack(side='left', padx=(S(8), 0))
+        ttk.Button(self.ai_results, text=f'Save all {len(scenes)}', style='Accent.TButton',
+                   command=self.save_ai_scenes).pack(anchor='w', pady=(S(6), 0))
+
+    def _file_name_for(self, scene: dict, taken: set[str]) -> str:
+        base = re.sub(r'[^\w\- .()]', '', str(scene.get('name', 'ai-scene'))).strip(' .')[:70] or 'ai-scene'
+        name, n = base, 2
+        while name in taken:
+            name, n = f'{base} ({n})', n + 1
+        taken.add(name)
+        return name
+
+    def open_ai_scene(self, index: int):
+        scene = self.ai_scenes[index]
+        self._load(self._file_name_for(scene, set(list_scene_files())), json.dumps(scene, indent=2, ensure_ascii=False))
+
+    def save_ai_scenes(self):
+        taken = set(list_scene_files())
+        saved = []
+        for scene in self.ai_scenes:
+            name = self._file_name_for(scene, taken)
+            try:
+                save_scene_file(name, json.dumps(scene, indent=2, ensure_ascii=False))
+                saved.append(name)
+            except (SceneError, OSError) as exc:
+                self.app.set_error(f'{name}: {exc}')
+        self.app.log(f'Saved {len(saved)} AI-written scenes: {", ".join(saved)}', source='scene')
+        self.ai_status.configure(text=f'✓ Saved {len(saved)} scenes to the scenes folder.', foreground=C.success)
+        self.refresh()
 
     def _id_choices(self) -> list[str]:
         hub = self.app.hub
@@ -213,8 +354,10 @@ class ScenesPage(Page):
             scene = parse_scene_text(self.text.get('1.0', 'end'))
         except SceneError as exc:
             self.check.configure(text=f'✕ {exc}', foreground=C.danger)
+            self.steps_view.configure(text='')
             return None
         checked = validate_scene(scene)
+        self._show_steps(scene)
         problems = []
         settings = self.app.settings
         known = set(self.app.hub.all_outputs())
@@ -233,6 +376,16 @@ class ScenesPage(Page):
             self.check.configure(text=f'✓ {checked["name"]} · {len(checked["steps"])} steps · ready to play',
                                  foreground=C.success)
         return scene
+
+    def _show_steps(self, scene: dict | None):
+        from ...hub.scene_ai import describe_steps
+        if not scene:
+            self.steps_view.configure(text='')
+            return
+        names = {o['id']: o['name'] for o in self.app.hub.describe_outputs()}
+        lines = describe_steps(scene, names)
+        more = len(lines) - 60
+        self.steps_view.configure(text='\n'.join(lines[:60]) + (f'\n… and {more} more steps' if more > 0 else ''))
 
     def _load(self, name: str, text: str):
         self.file_name.set(name)

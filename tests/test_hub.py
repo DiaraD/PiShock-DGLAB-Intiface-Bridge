@@ -1030,3 +1030,112 @@ def test_controller_stop_cancels_locally_and_sends_m_e():
     assert broker.stops == ['1:2', '3:4'] and any('STOP sent' in line for line in logs)
     broker.connected = False
     assert asyncio.run(controller.stop(settings.devices[0], 'test')) is False
+
+
+# ---------------------------------------------------------------- AI-written scenes
+def test_scene_ai_brief_extract_and_checks(hub):
+    from pishock_bridge.hub.scene_ai import SceneAIError, extract, instructions, problems
+    allow(hub, DG_A)
+    brief = instructions(hub)
+    assert DG_A in brief and f'{DG_B}' in brief and 'NOT allowed' in brief and f'pawprint:{PAW_ADDR}' in brief
+    one = {'name': 'x', 'steps': [{'do': 'wait', 'seconds': 1}]}
+    assert extract(json.dumps(one)) == [one]
+    assert extract('Sure!\n```json\n' + json.dumps({'scenes': [one, one]}) + '\n```\nEnjoy') == [one, one]
+    assert extract('here: ' + json.dumps([one]) + ' done') == [one]
+    with pytest.raises(SceneAIError):
+        extract('I cannot do that.')
+    assert problems(hub, {'steps': [{'do': 'set', 'output': DG_A, 'level': 30}]}) == []
+    issues = problems(hub, {'steps': [{'do': 'set', 'output': DG_B, 'level': 30},
+                                      {'do': 'set', 'output': 'dglab:11:22:33:44:55:66:A', 'level': 5}]})
+    assert any('not allowed' in i for i in issues) and any('not one of the listed' in i for i in issues)
+    assert problems(hub, {'steps': [{'do': 'goto', 'to': 'nowhere'}]})
+
+
+def test_scene_ai_sends_problems_back_until_fixed(hub):
+    from pishock_bridge.hub.scene_ai import SceneAIError, write_scenes
+    allow(hub, DG_A)
+    bad = {'name': 'Warm-up', 'steps': [{'do': 'set', 'output': DG_B, 'level': 30}]}
+    good = [{'name': f'Warm-up {i}', 'steps': [{'do': 'ramp', 'output': DG_A, 'to': 20 + i * 5, 'seconds': 60},
+                                                {'do': 'wait', 'min': 5, 'max': 20}]} for i in range(3)]
+    replies = iter([json.dumps(bad), '```json\n' + json.dumps({'scenes': good}) + '\n```'])
+    seen = []
+
+    def complete(messages):
+        seen.append(messages)
+        return next(replies)
+    progress = []
+    scenes = write_scenes(hub, 'three warm-ups', complete, progress=progress.append)
+    assert scenes == good and len(seen) == 2
+    feedback = seen[1][-1]['content']
+    assert 'not allowed' in feedback and seen[1][0]['role'] == 'system' and DG_A in seen[1][0]['content']
+    assert any('problems' in p for p in progress)
+    with pytest.raises(SceneAIError, match='No valid scene after 3 tries'):
+        write_scenes(hub, 'x', lambda m: 'no json here')
+    with pytest.raises(SceneAIError, match='Describe'):
+        write_scenes(hub, '  ', lambda m: '')
+
+
+def test_scene_steps_in_plain_words():
+    from pishock_bridge.hub.scene_ai import describe_steps
+    scene = {'steps': [{'label': 'top'}, {'do': 'set', 'output': DG_A, 'level': 30},
+                       {'do': 'ramp', 'output': DG_A, 'to': 60, 'seconds': 10},
+                       {'do': 'wait', 'min': 3, 'max': 9},
+                       {'do': 'wait_for', 'event': 'press', 'timeout': 5, 'else': 'top'},
+                       {'do': 'goto', 'to': 'top', 'times': 3}]}
+    lines = describe_steps(scene, {DG_A: 'Opossum / channel A'})
+    assert lines == ['1. [top] — label “top” —', '2. Opossum / channel A → 30 %',
+                     '3. Opossum / channel A → 60 % over 10 s', '4. Wait 3–9 s (random)',
+                     '5. Wait for press (max 5 s, else → top)', '6. Go to “top” (3×)']
+
+
+# ---------------------------------------------------------------- Pawprint tilt (from the angles)
+def test_pawprint_tilt_from_angles_with_hysteresis_and_wraparound():
+    from pishock_bridge.dglab_pawprint import PawprintSession
+    clock = [0.0]
+    events = []
+    session = PawprintSession(None, lambda k, d: events.append((k, d)), clock=lambda: clock[0],
+                              detection='raw', tilt_threshold=30, tilt_reference=(0, 0, 120))
+
+    def feed(x, y, z, frames=1):
+        for _ in range(frames):
+            session.on_notify(None, bytes((0xD0, 1, 0, 0, 0, x & 0xFF, y & 0xFF, z & 0xFF, 0)))
+            clock[0] += 0.1
+    feed(0, 0, 120, 5)
+    feed(40, 0, 120, 1)              # a 0.1 s wobble: no event
+    feed(0, 0, 120, 3)
+    feed(35, 0, 120, 4)              # tilted for 0.3 s+
+    feed(25, 0, 120, 5)              # 25 > 70 % of 30: still tilted (hysteresis)
+    feed(10, 0, 120, 4)              # back upright
+    feed(0, 0, -120, 4)              # z from 120 to -120 is only 16 apart (wraps around): upright
+    tilts = [d for k, d in events if k == 'tilt']
+    assert [t['tilted'] for t in tilts] == [True, False]
+    assert tilts[0]['amount'] == 35 and session.tilt_amount == 16
+    raw = [d for k, d in events if k == 'raw']
+    assert raw[-1]['tilt'] == 16
+    session.configure({'tilt_reference': [10, 0, 120], 'tilt_threshold': 50})
+    assert session.tilt_reference == (10, 0, 120) and session.tilt_threshold == 50
+
+
+@pytest.mark.asyncio
+async def test_upright_position_and_scene_waits_for_tilt(hub):
+    from pishock_bridge.models import load_settings
+    hub.dg_events.put(('device-status', (PAW_ADDR, 'Connected')))
+    hub.dg_events.put(('pawprint', (PAW_ADDR, 'raw', {'pressed': False, 'acceleration': 3, 'angle': [5, -10, 120],
+                                                     'voltage': 0.0, 'sequence': 1, 'tilt': 0})))
+    hub.pump()
+    assert hub.pawprint_set_upright(PAW_ADDR) == [5, -10, 120]
+    assert load_settings(hub.settings_path).pawprint[PAW_ADDR]['tilt_reference'] == [5, -10, 120]
+    assert hub.sensor_value(f'pawprint:{PAW_ADDR}', 'tilt') == 0
+    allow(hub, DG_A)
+    server = hub.ensure_server(force=True)
+    scene = {'steps': [{'do': 'wait_for', 'event': 'tilt', 'timeout': 5, 'else': 'no'},
+                       {'do': 'set', 'output': DG_A, 'level': 40},
+                       {'do': 'wait_for', 'event': 'upright', 'timeout': 5}, {'label': 'no'}]}
+    server.call(server.player.play(scene)).result(3)
+    await asyncio.sleep(0.2)
+    hub.dg_events.put(('pawprint', (PAW_ADDR, 'tilt', {'tilted': True, 'amount': 40, 'percent': 31})))
+    hub.pump()
+    assert wait_until(lambda: hub.ble_manager.managers[OPOSSUM_ADDR].level('A') == 8)
+    hub.dg_events.put(('pawprint', (PAW_ADDR, 'tilt', {'tilted': False, 'amount': 5, 'percent': 4})))
+    hub.pump()
+    assert wait_until(lambda: not server.player.playing)
