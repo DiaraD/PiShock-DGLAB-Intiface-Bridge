@@ -1100,3 +1100,46 @@ def test_play_stop_cuts_the_line_and_drops_the_queue_but_speech_goes_on_after(ma
     assert wait(lambda: not player.metronome("state")["running"], 1)
     after = player.speak("Are you with me?", "neutral")             # the bridge still speaks after a stop
     assert spoken(rec, after) and "error" not in rec.data("play.spoken")[-1]
+
+
+def test_microphone_unmutes_when_the_timer_fires_a_clock_tick_early(tmp_path):
+    """Windows may run a timer ~15.6 ms early. The player then saw the quiet time not yet over,
+    did nothing, and the microphone stayed muted (seen as a failing build on Windows)."""
+    from pishock_bridge.play import player as player_module
+
+    class Loop:
+        def __init__(self):
+            self.now = 100.0
+            self.timers = []
+
+        def time(self):
+            return self.now
+
+        def call_later(self, delay, callback, *args):
+            self.timers.append((self.now + delay, callback, args))
+
+        def call_at(self, when, callback, *args):
+            self.timers.append((when, callback, args))
+
+        def run_timers(self, early=0.0):
+            """Run every timer that is due, each `early` seconds before its time."""
+            while self.timers:
+                self.timers.sort(key=lambda t: t[0])
+                when, callback, args = self.timers.pop(0)
+                self.now = max(self.now, when - early)
+                callback(*args)
+
+    cfg = PlayConfig.from_dict({"enabled": True, "cache_dir": str(tmp_path / "cache"), "unmute_delay_s": 0.1})
+    player = Player(cfg, lambda *a: None, lambda *a: None, backend=NullBackend(), cues={})
+    player.loop = Loop()
+    player._active, player._quiet_at, player._mic_proc = 0, 0.0, None   # as the player's loop starts them
+    player._begin()
+    assert player.muted
+    player._finish(0.1)
+    early = player_module.UNMUTE_TOLERANCE_S + 0.02                 # more than the tolerance
+    when, callback, args = player.loop.timers.pop(0)
+    player.loop.now = when - early                                  # the timer fires early ...
+    callback(*args)
+    assert player.muted                                             # ... too early to unmute yet,
+    player.loop.run_timers()                                        # but it checks again
+    assert not player.muted and player.loop.now >= player._quiet_at - player_module.UNMUTE_TOLERANCE_S

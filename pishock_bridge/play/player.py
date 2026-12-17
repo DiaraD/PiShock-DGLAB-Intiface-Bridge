@@ -28,6 +28,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -40,6 +41,8 @@ from .cues import load_cues
 from .paths import voice_home
 
 READY_TIMEOUT_S = 600.0     # first model load can be slow (and may download)
+# How close to the quiet time counts as "over": one tick of the clock the event loop uses (15.6 ms on Windows).
+UNMUTE_TOLERANCE_S = max(0.002, time.get_clock_info("monotonic").resolution)
 SYNTH_TIMEOUT_S = 120.0     # Chatterbox on a CPU is slow
 TICK_UNMUTE_S = 0.12
 NUMBER_WORDS = ("One.", "Two.", "Three.", "Four.", "Five.", "Six.", "Seven.", "Eight.", "Nine.", "Ten.")
@@ -711,8 +714,15 @@ class Player:
         self.loop.call_at(self._quiet_at, self._maybe_unmute)
 
     def _maybe_unmute(self) -> None:
-        if self._active == 0 and self.loop.time() >= self._quiet_at - 0.002:
-            self._set_mute(False)
+        if self._active:
+            return                                       # the sound still playing schedules this again
+        remaining = self._quiet_at - self.loop.time()
+        if remaining > UNMUTE_TOLERANCE_S:
+            # Windows may run a timer a clock tick (~15.6 ms) early. Doing nothing then left the
+            # microphone muted for good, so check again when the quiet time is really over.
+            self.loop.call_later(remaining, self._maybe_unmute)
+            return
+        self._set_mute(False)
 
     def _set_mute(self, value: bool) -> None:
         if self.muted == value:
