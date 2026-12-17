@@ -76,6 +76,7 @@ class Harness:
                 return True
             if answer in ("n", "no"):
                 return False
+            self.out("Please type y or n (or 'skip').")
 
     async def number(self, prompt: str, default: int) -> int:
         while True:
@@ -128,7 +129,14 @@ class Harness:
                         await asyncio.sleep(retry_pause)
         if failed:
             names = ", ".join(failed)
-            self.out(f"Could not connect {names}. " + CONNECT_HINT)
+            timeouts = all(isinstance(e, (asyncio.TimeoutError, TimeoutError)) for e in failed.values())
+            if timeouts and self.links:
+                # Found in the scan (otherwise it would be "not found") but the connection never completes
+                # while others are connected: almost always the adapter's limit on simultaneous connections.
+                self.out(f"Could not connect {names}, although it was found in the scan. "
+                         + LIMIT_HINT.format(count=len(self.links), first=names.split(",")[0]))
+            else:
+                self.out(f"Could not connect {names}. " + CONNECT_HINT)
             if allow_partial and self.links:
                 kept = ", ".join(self.links)
                 if await self.yes_no(f"Run the test with {kept} only?"):
@@ -520,6 +528,13 @@ async def assign(out=print) -> None:
 CONNECT_HINT = ("A button accepts one Bluetooth connection at a time: close the bridge app and the DG-LAB app "
                 "(or switch off the powerbox) so nothing else holds it, press the button once to wake it, "
                 "keep it within a few metres, and try again.")
+
+
+LIMIT_HINT = ("{count} buttons are already connected, so this is most likely the Bluetooth adapter's limit on "
+              "simultaneous connections (many built-in adapters take only 3-4, and every other connected Bluetooth "
+              "device counts: headphones, controllers, the powerbox). Disconnect other Bluetooth devices in Windows, "
+              "or plug in a separate USB Bluetooth 5 adapter. To confirm, check the button on its own: "
+              "python -m pishock_bridge.pawprint_harness check {first}")
 
 
 def _short(exc: BaseException) -> str:

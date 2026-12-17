@@ -361,8 +361,26 @@ async def test_a_button_that_never_answers_is_explained_and_can_be_left_out(tmp_
     with pytest.raises(ConnectionError, match="B4 did not connect"):
         await h.connect(("B1", "B4"), retry_pause=0)
     text = "\n".join(lines)
-    assert _Flaky.tries["DEAD"] == 3 and "close the bridge app" in text
+    assert _Flaky.tries["DEAD"] == 3
+    assert "simultaneous connections" in text and "check B4" in text     # found but never connects
     await h.close()
     h, lines = _harness(tmp_path, monkeypatch, {"B1": "AA", "B4": "DEAD"}, answers=["y"])
     assert await h.connect(("B1", "B4"), retry_pause=0, allow_partial=True) == ("B1",)
+    await h.close()
+
+
+@pytest.mark.asyncio
+async def test_a_button_not_found_gets_the_other_hint_and_bad_answers_are_answered(tmp_path, monkeypatch, status_file):
+    h, lines = _harness(tmp_path, monkeypatch, {"B1": "DEAD"})
+
+    async def not_found():
+        raise ConnectionError("B1 not found in 20 s of scanning")
+    monkeypatch.setattr(_Flaky, "connect", lambda self: not_found())
+    with pytest.raises(ConnectionError):
+        await h.connect(("B1",), retry_pause=0)
+    assert "close the bridge app" in "\n".join(lines)
+    replies = iter(["", "maybe", "y"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(replies))
+    assert await h.yes_no("Go on?") is True
+    assert "\n".join(lines).count("Please type y or n") == 2
     await h.close()
