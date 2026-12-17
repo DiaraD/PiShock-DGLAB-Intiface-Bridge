@@ -36,6 +36,16 @@ Without the window: `python -m pishock_bridge.play install` (add `--repair` to r
 
 Your own environment (e.g. `G:\AI\piper`) still works: set `python` in the play settings yourself.
 
+**After switching speech on,** the voice model loads first; the Voice page says "loading the … voice model"
+meanwhile. With Chatterbox this can take a few minutes the first time. A line asked for while it loads (Speak,
+or the Master) is spoken once the model is ready. Under *Speak* the page says what happened to the line: waiting
+for the model, playing on which device, played, or why it wasn't spoken; failures are also in the Activity log.
+
+**Sound to** (Voice page) picks the device the voice plays on, e.g. a headset instead of the PC speakers. It
+switches at once without reloading the model. The Activity log says which device is used. If the chosen device
+can't be opened (unplugged), the Windows default device plays instead and the log says so; if no output opens
+at all, the log warns that nothing will be heard.
+
 ## 2. The graphics card
 
 On your 4090, with the language model using most of its memory:
@@ -119,7 +129,7 @@ other settings are kept.
 | `voices`, `default_voice` | – | `{"name": {"reference_wav": "...", "voice": "bm_george"}}` |
 | `voice`, `reference_wav` | `bm_fable,bm_george`, – | The one voice used when `voices` is empty |
 | `torch_device`, `min_free_vram_gb` | `auto`, `4` | Chatterbox on `cuda`, `cpu`, or `auto` (the card when enough is free) |
-| `speaker` | system default | Output device name or number |
+| `speaker` | system default | Output device: *Sound to* on the Voice page (`"name, host API"`, e.g. `"Headset Earphone (Index), MME"`), or a number; changes without a model reload |
 | `output` | `speaker` | `speaker` or `headphones` |
 | `mic_enabled`, `mic_device` | `false`, system default | |
 | `whisper_model`, `whisper_device`, `language` | `small`, `cpu`, `en` | `language: ""` detects it |

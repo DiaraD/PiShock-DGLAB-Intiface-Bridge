@@ -36,8 +36,8 @@ LIMITS = {"speed": (0.5, 2.0), "volume": (0.0, 2.0), "exaggeration": (0.0, 2.0),
 # Which tone parameters change the sound an engine makes (volume is applied at playback).
 ENGINE_PARAMS = {"kokoro": ("speed",), "chatterbox": ("exaggeration", "cfg_weight"), "none": ()}
 # Settings the running audio can take over without reloading the voice model; any other change restarts it.
-LIVE_KEYS = ("voice", "reference_wav", "voices", "default_voice", "output", "mic_enabled", "unmute_delay_s",
-             "takes", "take_choice", "bank_on_start", "tones")
+LIVE_KEYS = ("voice", "reference_wav", "voices", "default_voice", "output", "speaker", "mic_enabled",
+             "unmute_delay_s", "takes", "take_choice", "bank_on_start", "tones")
 VOICE_NAME = re.compile(r"^[A-Za-z0-9 _.-]{1,40}$")
 
 

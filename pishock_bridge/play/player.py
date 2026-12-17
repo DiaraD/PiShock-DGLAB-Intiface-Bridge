@@ -124,6 +124,7 @@ class Player:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.thread: threading.Thread | None = None
         self.tts_ready = False
+        self.tts_loading = False
         self.tts_detail = "not started"
         self.tts_device = ""
         self.vram_gb = None
@@ -293,18 +294,21 @@ class Player:
         return {"output": mode}
 
     def update(self, cfg: PlayConfig) -> None:
-        """Take over settings that don't need the model reloaded (voices, tones, output, microphone)."""
+        """Take over settings that don't need the model reloaded (voices, tones, output, speaker, microphone)."""
         old, self.cfg = self.cfg, cfg
         if self.voice not in cfg.all_voices() or cfg.default_voice != old.default_voice:
             self.voice = cfg.first_voice()
         if cfg.output != old.output:
             self.set_output(cfg.output)
+        if cfg.speaker != old.speaker:
+            self._call(self._swap_backend)
         if cfg.mic_enabled != old.mic_enabled:
             threading.Thread(target=self.mic, args=("enable" if cfg.mic_enabled else "disable",),
                              daemon=True, name="PlayMic").start()
 
     def status(self) -> dict:
-        return {"tts": self.tts_ready, "detail": self.tts_detail, "engine": self.cfg.engine,
+        return {"tts": self.tts_ready, "loading": self.tts_loading, "detail": self.tts_detail,
+                "engine": self.cfg.engine, "speaker": self.speaker_name() if self.backend is not None else "",
                 "device": self.tts_device, "vram_gb": self.vram_gb, "voice": self.voice,
                 "voices": list(self.cfg.all_voices()), "output": self.output_mode,
                 "mic": self.mic_running, "muted": self.muted, "metronome": self.metronome_running,
@@ -385,6 +389,7 @@ class Player:
         self._cues_playing = 0
         self._cue_done = asyncio.Event()
         self._cue_done.set()
+        self._tts_settled = asyncio.Event()          # the speech worker is ready, or failed to start
         self._active = 0
         self._quiet_at = 0.0
         self._stop = asyncio.Event()
@@ -394,11 +399,7 @@ class Player:
         self._tasks: set = set()
         self._metro_task = self._count_task = self._mic_task = None
         if self.backend is None:
-            try:
-                self.backend = make_backend(self.cfg.speaker)
-            except Exception as exc:
-                self._note(f"Audio: no speaker ({exc}); nothing will be heard", "warn")
-                self.backend = NullBackend()
+            self._open_backend()
         if self.cues is None:
             self.cues = load_cues()
         if self.cache is None:
@@ -420,6 +421,41 @@ class Player:
             self.backend.close()
         except Exception:
             pass
+
+    def _open_backend(self) -> None:
+        """Open the speaker from the settings and say in the Activity log where sound goes."""
+        problems: list[str] = []
+        try:
+            self.backend = make_backend(self.cfg.speaker, problems)
+        except Exception as exc:
+            problems.append(f"{type(exc).__name__}: {exc}")
+            self.backend = NullBackend()
+        for problem in problems:
+            self._note(f"Audio: could not open {problem}", "warn")
+        self._speaker_name = None
+        silent = isinstance(self.backend, NullBackend)
+        self._note(f"Audio: sound plays on {self.speaker_name()}" + ("; nothing will be heard" if silent else ""),
+                   "warn" if silent or problems else "info")
+
+    def speaker_name(self) -> str:
+        """Where sound goes, e.g. "the Windows default device (Speakers (Realtek(R) Audio))"."""
+        if getattr(self, "_speaker_name", None) is None:
+            try:
+                self._speaker_name = self.backend.describe()
+            except Exception:
+                self._speaker_name = getattr(self.backend, "name", "unknown output")
+        return self._speaker_name
+
+    def _swap_backend(self) -> None:
+        """The speaker setting changed: close the old output and open the new one (no model reload)."""
+        old = self.backend
+        try:
+            old.stop()
+            old.close()
+        except Exception:
+            pass
+        self._open_backend()
+        self._safe_publish("play.state", {"tts": self.tts_ready, "mic": self.mic_running, "detail": self.tts_detail})
 
     def _task(self, coro) -> asyncio.Task:
         task = asyncio.get_running_loop().create_task(coro)
@@ -469,14 +505,21 @@ class Player:
     async def _tts_start(self) -> None:
         if self.cfg.engine == "none":
             self.tts_detail = "speech off (engine none)"
+            self._tts_settled.set()
             self._safe_publish("play.state", {"tts": False, "mic": self.mic_running, "detail": self.tts_detail})
             return
         outdir = tempfile.mkdtemp(prefix="bridge-tts-")
+        self.tts_loading = True
+        self.tts_detail = f"loading the {self.cfg.engine} voice model (the first start can take a few minutes)"
+        self._safe_publish("play.state", {"tts": False, "loading": True, "mic": self.mic_running,
+                                          "detail": self.tts_detail})
         try:
             self._tts_proc = await self.spawn(self._tts_argv(outdir), worker_env(self.cfg))
             first = await asyncio.wait_for(_first_message(self._tts_proc.stdout), timeout=READY_TIMEOUT_S)
         except Exception as exc:
             first = {"ready": False, "error": f"{type(exc).__name__}: {exc}"}
+        self.tts_loading = False
+        self._tts_settled.set()
         self.tts_ready = bool(first.get("ready"))
         self.tts_device = first.get("device", "")
         self.vram_gb = first.get("vram_gb")
@@ -557,11 +600,12 @@ class Player:
         self._work.set()
 
     async def _wait_ready(self) -> None:
-        for _ in range(50):
-            if self.tts_ready or "unavailable" in self.tts_detail or "ended" in self.tts_detail \
-                    or "engine none" in self.tts_detail:
-                return
-            await asyncio.sleep(0.1)
+        """Until the speech worker has loaded its model or failed to (a line asked for while the
+        model loads is spoken once it is ready, not dropped after a few seconds)."""
+        try:
+            await asyncio.wait_for(self._tts_settled.wait(), timeout=READY_TIMEOUT_S + 5)
+        except asyncio.TimeoutError:
+            pass
 
     async def _synth_loop(self) -> None:
         prep_n = itertools.count(1)
@@ -584,6 +628,7 @@ class Player:
                 if not self.tts_ready:
                     await self._wait_ready()
                 if not self.tts_ready:
+                    self._note(f"Audio: line {speech_id} not spoken ({self.tts_detail})"[:300], "warn")
                     self._spoken(speech_id, error=self.tts_detail)
                     return
                 path = await self._render(key, text, tone_name, params, voice, entry, speech_id)

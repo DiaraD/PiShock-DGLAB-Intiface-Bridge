@@ -73,6 +73,12 @@ Everything below has passed the automated tests with stand-in devices. None of i
 
 - [ ] From a terminal in the source folder: `python main.py --headless --play example-warm-up` (after fixing its IDs). Devices connect, the scene plays, Ctrl+C stops cleanly.
 
+## 8. Voice and session setup
+
+- [ ] Voice page, speech switched on: the line under the switch says *loading the … voice model*; press *Speak* right away. Under *Speak* it says it is waiting, then plays the line once the model is ready.
+- [ ] *Sound to*: pick your headset; *Speak* plays there (no model reload). Back to *Windows default device*. The Activity log names the device each time.
+- [ ] Session page: four buttons (B1 stop, B2 response, B3/B4 pull), no light. The checklist's *Bluetooth* row counts 7 devices with everything in use. Set *Bluetooth adapter holds* to 6: the row turns red and says to leave 1 out; set B4 to — and it turns green. Put both back.
+
 ## What to send back
 
 For anything that failed: what you did, what happened, and the matching lines from the Activity log (*Copy* button, or `bridge.log` via *Settings → Open folder*). The log never contains your API key or token.

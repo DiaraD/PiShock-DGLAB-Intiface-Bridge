@@ -118,9 +118,12 @@ def test_discovery_fills_every_output_and_button_without_typing(shub):
     assert names["shock"]["role"] == "pulse" and names["shock"]["use"] and names["shock"]["ceiling"] == 15
     assert not names["buzz"]["use"] and names["estim-a"]["ceiling"] == 30 and names["vibe-a"]["ceiling"] == 60
     assert session["buttons"] == {f"B{n}": sensor(n) for n in (1, 2, 3, 4)}       # from the colour numbers
-    assert session["beacon"] == sensor(6) and session["civet"] == f"civet:{CIVET_A}"
+    # four buttons and no light: a 6th PawPrint (colour 6) gets no role
+    assert session["beacon"] == "" and sensor(6) not in session["buttons"].values()
+    assert session["civet"] == f"civet:{CIVET_A}"
     rows = setup.checklist(session, found, {"tts": True, "detail": "chatterbox ready"}, model_ready=True)
     assert all(ok for _item, ok, _detail in rows), rows
+    assert "7 of 7 devices" in dict((i, d) for i, _ok, d in rows)["Bluetooth"]
     # the harness's assignment wins over colours; saved choices win over both
     hints = {"B1": PAWS[2], "B2": PAWS[1]}
     swapped = setup.auto_fill({}, found, hints)
@@ -319,3 +322,30 @@ def test_a_dry_run_runs_the_real_session_with_a_scripted_master(shub, monkeypatc
         assert shub.session_status()["dry_run"] is True
     finally:
         beats.stop.set()
+
+
+def test_four_buttons_and_the_bluetooth_warning(shub):
+    found = configure(shub)
+    session = dict(shub.settings.session)
+    # an older settings file with a B6 light: the light and any B5/B6 role are dropped
+    old = setup.auto_fill({**session, "beacon": sensor(6), "buttons": {**session["buttons"], "B6": sensor(6)}},
+                          found, {})
+    assert old["beacon"] == "" and set(old["buttons"]) == {"B1", "B2", "B3", "B4"}
+    # B1-B4, civet, Powerbox, Opossum = 7; PiShock doesn't count
+    names = setup.bluetooth_devices(session, found)
+    assert len(names) == 7 and not any("PiShock" in n for n in names)
+
+    def bluetooth(s):
+        return next((ok, detail) for item, ok, detail in setup.checklist(s, found, {}, True) if item == "Bluetooth")
+    ok, detail = bluetooth({**session, "bluetooth_limit": 6})
+    assert not ok and "leave 1 out" in detail                       # a warning ...
+    assert setup.checklist({**session, "bluetooth_limit": 6}, found, {}, True)   # ... the rest still listed
+    # leaving the Opossum out (both its outputs unticked) brings it back to 6
+    opossum = {o["id"] for o in found["outputs"] if o["kind"] == "Opossum vibration controller (V1)"} or \
+        {o["id"] for o in found["outputs"] if o["name"].startswith("vibe")}
+    fewer = [dict(o, use=False) if o["id"] in opossum else o for o in session["outputs"]]
+    assert bluetooth({**session, "bluetooth_limit": 6, "outputs": fewer})[0]
+    # so does setting B4 to none
+    assert bluetooth({**session, "bluetooth_limit": 6,
+                      "buttons": {k: v for k, v in session["buttons"].items() if k != "B4"}})[0]
+    assert setup.bluetooth_limit({"bluetooth_limit": "x"}) == setup.DEFAULT_BLUETOOTH_LIMIT

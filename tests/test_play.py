@@ -155,8 +155,8 @@ def stoppers():
 
 @pytest.fixture
 def make(tmp_path, stoppers):
-    """make(tts=..., mic=..., backend=..., spawn_error=..., **config) -> (player, recorder, procs)"""
-    def factory(tts=None, mic=None, backend=None, spawn_error=None, cfg=None, **cfg_kw):
+    """make(tts=..., mic=..., backend=..., spawn_error=..., wait_ready=..., **config) -> (player, recorder, procs)"""
+    def factory(tts=None, mic=None, backend=None, spawn_error=None, cfg=None, wait_ready=True, **cfg_kw):
         cfg_kw.setdefault("bank_on_start", False)
         cfg_kw.setdefault("unmute_delay_s", 0.1)
         cfg = cfg or PlayConfig.from_dict({"enabled": True, "cache_dir": str(tmp_path / "cache"), **cfg_kw})
@@ -179,8 +179,8 @@ def make(tmp_path, stoppers):
         player = Player(cfg, rec.publish, rec.log, backend=backend or NullBackend(), spawn=spawn, cues=cues)
         player.start()
         stoppers.append(player)
-        if tts is not None:
-            assert rec.wait_for(lambda t, d: t == "play.state")
+        if tts is not None and wait_ready:
+            assert rec.wait_for(lambda t, d: t == "play.state" and not d.get("loading"))
         return player, rec, procs
     return factory
 
@@ -554,7 +554,7 @@ def test_mic_enable_later_and_unavailable_mic(make):
 # ---------------------------------------------------------------- degradation
 def test_missing_speech_environment_degrades_to_silence(make):
     player, rec, _ = make(spawn_error=FileNotFoundError(r"G:\AI\piper\Scripts\python.exe"))
-    assert rec.wait_for(lambda t, d: t == "play.state")
+    assert rec.wait_for(lambda t, d: t == "play.state" and not d.get("loading"))
     line = player.speak("Check-in. Press two.", "neutral")
     assert spoken(rec, line)
     assert "error" in rec.data("play.spoken")[0] and not player.tts_ready
@@ -957,7 +957,7 @@ def test_real_worker_with_stub_chatterbox_voices_and_gpu_fallback(stubs, stopper
     player = Player(cfg, rec.publish, rec.log, backend=backend)
     player.start()
     stoppers.append(player)
-    assert rec.wait_for(lambda t, d: t == "play.state", timeout=20)
+    assert rec.wait_for(lambda t, d: t == "play.state" and not d.get("loading"), timeout=20)
     assert player.status()["device"] == "cuda" and player.status()["vram_gb"] == 3.2
     a = player.speak("Good.", "praise")
     b = player.speak("Good. Again.", "praise")
@@ -1143,3 +1143,108 @@ def test_microphone_unmutes_when_the_timer_fires_a_clock_tick_early(tmp_path):
     assert player.muted                                             # ... too early to unmute yet,
     player.loop.run_timers()                                        # but it checks again
     assert not player.muted and player.loop.now >= player._quiet_at - player_module.UNMUTE_TOLERANCE_S
+
+
+# ---------------------------------------------------------------- loading, speaker choice (Dec 17)
+class SlowStart(FakeProc):
+    """A speech worker that takes `delay` seconds to load its model before saying it is ready."""
+    delay = 5.5
+
+    async def readline(self):
+        if self.delay:
+            delay, self.delay = self.delay, 0
+            await asyncio.sleep(delay)
+        return await super().readline()
+
+
+def test_a_line_asked_for_while_the_model_loads_is_spoken_once_it_is_ready(make):
+    """It used to be dropped after 5 s ("not started"), silently: seen with Chatterbox's first start."""
+    player, rec, _ = make(tts=lambda: SlowStart(respond=tts_worker()), mic=None, wait_ready=False)
+    assert wait(lambda: player.status()["loading"], 2.0) and "loading the" in player.status()["detail"]
+    line = player.speak("Good.", "praise")
+    assert rec.wait_for(lambda t, d: t == "play.spoken" and d["id"] == line, timeout=15)
+    assert "error" not in rec.data("play.spoken")[-1]
+    assert player.status()["tts"] and not player.status()["loading"]
+
+
+def test_a_line_that_cannot_be_spoken_says_why_in_the_log(make):
+    player, rec, _ = make(tts=lambda: FakeProc(ready=False), mic=None)
+    line = player.speak("Good.", "praise")
+    assert rec.wait_for(lambda t, d: t == "play.spoken" and d["id"] == line)
+    assert "fake failure" in rec.data("play.spoken")[-1]["error"]
+    assert any(level == "warn" and f"line {line} not spoken" in text for level, text in rec.logs)
+
+
+def test_make_backend_falls_back_and_says_what_failed():
+    from pishock_bridge.play.audio import make_backend
+
+    class Mixer:
+        works = {""}
+
+        def __init__(self, device):
+            if device not in self.works:
+                raise RuntimeError(f"cannot open {device or 'default'}")
+            self.device = device
+
+    problems = []
+    backend = make_backend("Headset, MME", problems, mixer=Mixer)
+    assert isinstance(backend, Mixer) and backend.device == ""          # the default device instead
+    assert problems == ["the chosen device 'Headset, MME': RuntimeError: cannot open Headset, MME"]
+    Mixer.works = set()
+
+    class Simple:
+        pass
+    problems = []
+    assert isinstance(make_backend("", problems, mixer=Mixer, winsound=Simple), Simple)
+    assert problems == ["the default device: RuntimeError: cannot open default"]
+
+    def broken():
+        raise OSError("no winsound")
+    problems = []
+    assert isinstance(make_backend("", problems, mixer=Mixer, winsound=broken), NullBackend)
+    assert len(problems) == 2 and "nowhere" in NullBackend().describe()
+
+
+def test_switching_the_speaker_needs_no_model_reload(make, monkeypatch):
+    from pishock_bridge.play import player as player_module
+
+    class Named(NullBackend):
+        def __init__(self, device):
+            super().__init__()
+            self.device = device
+
+        def describe(self):
+            return f"device {self.device}"
+    opened = []
+
+    def fake_make_backend(speaker="", problems=None):
+        opened.append(speaker)
+        return Named(speaker)
+    monkeypatch.setattr(player_module, "make_backend", fake_make_backend)
+    player, rec, procs = make(tts=tts(), mic=None)
+    worker = procs["tts"]
+    player.update(PlayConfig.from_dict({**player.cfg.as_dict(), "speaker": "Headset, MME"}))
+    assert wait(lambda: player.status()["speaker"] == "device Headset, MME", 2.0)
+    assert opened == ["Headset, MME"] and procs["tts"] is worker              # same speech worker
+    assert any("sound plays on device Headset, MME" in text for _level, text in rec.logs)
+    assert not PlayConfig().needs_restart(PlayConfig.from_dict({"speaker": "Headset, MME"}))
+
+
+def test_output_devices_lists_each_device_once(monkeypatch):
+    import types
+    from pishock_bridge.play.audio import output_devices
+    devices = [
+        {"name": "Microsoft Sound Mapper - Output", "hostapi": 0, "max_output_channels": 2},
+        {"name": "Speakers (Realtek(R) Audio)", "hostapi": 0, "max_output_channels": 2},
+        {"name": "Headset Earphone (Index)", "hostapi": 0, "max_output_channels": 2},
+        {"name": "Microphone (Index)", "hostapi": 0, "max_output_channels": 0},
+        {"name": "Speakers (Realtek(R) Audio)", "hostapi": 1, "max_output_channels": 2},
+    ]
+
+    def query_devices(index=None, kind=None):
+        return devices[1] if kind == "output" else devices
+    fake = types.SimpleNamespace(query_devices=query_devices,
+                                 query_hostapis=lambda i: {"name": ["MME", "Windows WASAPI"][i]})
+    monkeypatch.setitem(sys.modules, "sounddevice", fake)
+    assert output_devices() == [("Speakers (Realtek(R) Audio), MME", "Speakers (Realtek(R) Audio)"),
+                                ("Headset Earphone (Index), MME", "Headset Earphone (Index)")]

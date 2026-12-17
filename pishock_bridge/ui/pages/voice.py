@@ -6,12 +6,14 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
+from ...play.audio import output_devices
 from ...play.config import TONES, VOICE_NAME, PlayConfig
 from ..theme import C, F, S
 from ..widgets import Card, LevelBar, Segmented, Switch
 from .base import Page, wrap_label
 
 WHISPER_MODELS = (("small", "Small (fast)"), ("medium", "Medium"), ("large-v3-turbo", "Large (best, slower)"))
+DEFAULT_DEVICE = 'Windows default device'
 
 
 class VoicePage(Page):
@@ -62,8 +64,15 @@ class VoicePage(Page):
                                                 lambda v: self.apply(engine=v), bg=C.surface))
         self._row(grid, 1, 'Listening on', Segmented(grid, (('speaker', 'PC speaker'), ('headphones', 'Headphones')),
                                                       play.output, lambda v: self.apply(output=v), bg=C.surface))
+        self.device_choice = tk.StringVar(value='')
+        self.device_box = ttk.Combobox(grid, textvariable=self.device_choice, state='readonly', width=44)
+        self.device_box.bind('<<ComboboxSelected>>', lambda _e: self.choose_device())
+        self._row(grid, 2, 'Sound to', self.device_box)
+        self._devices: list[tuple[str, str]] = []
+        self._fill_devices(play.speaker)
         wrap_label(speech.body, 'PC speaker: the microphone is muted while the bridge talks, so it doesn’t hear '
-                                'itself. Headphones: the microphone stays open all the time.',
+                                'itself. Headphones: the microphone stays open all the time. Sound to: the '
+                                'device the voice plays on (e.g. your headset instead of the PC speakers).',
                    style='Faint.Card.TLabel', fill='x', pady=(S(6), 0))
         self.speech_status = tk.StringVar(value='')
         wrap_label(speech.body, textvariable=self.speech_status, fill='x', pady=(S(8), 0))
@@ -76,6 +85,10 @@ class VoicePage(Page):
         ttk.Button(test, text='Speak', command=self.speak).pack(side='left', padx=(S(8), 0))
         ttk.Button(test, text='Bad take', style='Ghost.TButton', command=self.reject).pack(side='left',
                                                                                          padx=(S(8), 0))
+        self.speak_status = tk.StringVar(value='')
+        self._speak_id = None
+        wrap_label(speech.body, textvariable=self.speak_status, style='Faint.Card.TLabel', fill='x',
+                   pady=(S(6), 0))
         self.gap()
 
         # ------------------------------------------------------------ microphone
@@ -131,6 +144,29 @@ class VoicePage(Page):
         except (ValueError, TypeError):
             return False
 
+    def _fill_devices(self, current: str):
+        """The output devices Windows has now; the saved one is kept even if it is unplugged."""
+        self._devices = output_devices()
+        labels = [DEFAULT_DEVICE] + [name for _value, name in self._devices]
+        shown = DEFAULT_DEVICE
+        if current:
+            shown = next((name for value, name in self._devices if value == current), None)
+            if shown is None:
+                shown = f'{current} (not found now)'
+                labels.append(shown)
+        self.device_box.configure(values=labels)
+        self.device_choice.set(shown)
+
+    def choose_device(self):
+        label = self.device_choice.get()
+        if label.endswith(' (not found now)'):
+            return
+        value = '' if label == DEFAULT_DEVICE else next((v for v, name in self._devices if name == label), None)
+        if value is None:
+            return
+        if value != (self.app.settings.play or {}).get('speaker', ''):
+            self.apply(speaker=value)
+
     def _row(self, grid, row, label, widget):
         ttk.Label(grid, text=label, style='Card.TLabel', width=14).grid(row=row, column=0, sticky='w', pady=S(4))
         widget.grid(row=row, column=1, sticky='w', pady=S(4))
@@ -141,6 +177,7 @@ class VoicePage(Page):
         return ok
 
     def on_show(self):
+        self._fill_devices((self.app.settings.play or {}).get('speaker', ''))
         self.refresh()
 
     def refresh(self):
@@ -167,6 +204,7 @@ class VoicePage(Page):
             self.speech_status.set('Speech is off.')
         else:
             extra = f" · voice {status['voice']}" if status.get('voice') else ''
+            extra += f" · sound to {status['speaker']}" if status.get('speaker') else ''
             self.speech_status.set(f"{status.get('detail', '')}{extra}")
         self._fill_voices()
         audio = self.app.hub.audio
@@ -212,7 +250,14 @@ class VoicePage(Page):
             self.app.set_error(str(exc))
             return
         if not result.get('queued'):
+            self._speak_id = None
+            self.speak_status.set('')
             self.app.set_error('Speech is off: turn it on above (after installing the voice).')
+            return
+        self._speak_id = result.get('speech')
+        status = self.app.hub.play_status()
+        self.speak_status.set('Waiting for the voice model to load; the line plays once it is ready…'
+                              if status.get('loading') else 'Making the line…')
 
     def reject(self):
         """The last line sounded off: delete that take; a new one is recorded."""
@@ -235,6 +280,16 @@ class VoicePage(Page):
             self.heard.set(f"Heard: “{data.get('text', '')}”")
         elif topic in ('play.state', 'play.prepared', 'play.voice'):
             self.refresh()
+        elif topic == 'play.speaking' and self._speak_id is not None and data.get('id') == self._speak_id:
+            self.speak_status.set(f"Playing on {self.app.hub.play_status().get('speaker') or 'the speaker'}…")
+        elif topic == 'play.spoken' and self._speak_id is not None and data.get('id') == self._speak_id:
+            self._speak_id = None
+            if data.get('error'):
+                self.speak_status.set(f"Not spoken: {data['error']}")
+            elif data.get('interrupted'):
+                self.speak_status.set('Cut off (stopped or a cue played).')
+            else:
+                self.speak_status.set('Played. Heard nothing? Check “Sound to” and the volume of that device.')
 
     def _new_voice(self, name, entry):
         voices = dict((self.app.settings.play or {}).get('voices') or {})

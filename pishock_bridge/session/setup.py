@@ -2,10 +2,15 @@
 
 Nothing is typed. Buttons come from the paired PawPrints, outputs from the
 remembered DG-LAB devices (Coyote/Powerbox, Opossum) and the PiShock
-shockers, the civet from the paired civet. A first guess for which PawPrint is
-B1..B4 and B6 comes from the button-test assignment (if the PawPrint tests
-were run) or from each PawPrint's colour number on the Dashboard; the page
-lets you change it.
+shockers, the civet from the paired civet. There are four buttons: B1 stop,
+B2 response, B3 and B4 the pull buttons (D-rings; they still press like the
+others). A first guess for which PawPrint is which comes from the button-test
+assignment (if the PawPrint tests were run) or from each PawPrint's colour
+number on the Dashboard; the page lets you change it.
+
+The checklist also counts the Bluetooth devices a session uses against the
+adapter's limit (Session page, default 7) and says what to leave out; it warns,
+it doesn't block.
 """
 from __future__ import annotations
 
@@ -18,11 +23,12 @@ from ..hub.ids import dglab_output, pishock_output, sensor_id
 from ..models import config_directory
 
 DEFAULT_CEILING = {"estim": 30, "vibe": 60, "shock": 15, "buzz": 40}
-LABELS = ("B1", "B2", "B3", "B4", "B6")
+LABELS = ("B1", "B2", "B3", "B4")
+DEFAULT_BLUETOOTH_LIMIT = 7      # what the TP-Link UB500 Plus is advertised for; test cap measures the real one
 
 
 def harness_buttons() -> dict[str, str]:
-    """B1..B6 -> address from the PawPrint test harness's assignment, if it was run."""
+    """B1..B4 -> address from the PawPrint test harness's assignment, if it was run."""
     try:
         data = json.loads((config_directory() / "pawprint_tests" / "buttons.json").read_text(encoding="utf-8"))
         return {k: str(v).upper() for k, v in data.items() if isinstance(v, str)}
@@ -77,22 +83,18 @@ def auto_fill(saved: dict | None, found: dict, hints: dict[str, str] | None = No
     for b in found["buttons"]:
         if b.get("color") in range(1, 7) and b["color"] not in by_color:
             by_color[b["color"]] = b["id"]
-    chosen = {k: v for k, v in dict(session.get("buttons") or {}).items() if v and v.lower() in known_buttons}
-    beacon = session.get("beacon") if (session.get("beacon") or "").lower() in known_buttons else ""
-    taken = {v.lower() for v in chosen.values()} | ({beacon.lower()} if beacon else set())
+    chosen = {k: v for k, v in dict(session.get("buttons") or {}).items()
+              if k in LABELS and v and v.lower() in known_buttons}
+    taken = {v.lower() for v in chosen.values()}
     for label in LABELS:
-        current = beacon if label == "B6" else chosen.get(label)
-        if current:
+        if chosen.get(label):
             continue
         guess = by_address.get(hints.get(label, "").upper()) or by_color.get(int(label[1:]))
         if guess and guess.lower() not in taken:
             taken.add(guess.lower())
-            if label == "B6":
-                beacon = guess
-            else:
-                chosen[label] = guess
+            chosen[label] = guess
     session["buttons"] = chosen
-    session["beacon"] = beacon
+    session["beacon"] = ""            # there are four buttons, none of them a light (older settings had a B6)
     civet_ids = [c["id"] for c in found["civets"]]
     if session.get("civet") not in civet_ids:
         session["civet"] = civet_ids[0] if civet_ids else ""
@@ -112,6 +114,44 @@ def auto_fill(saved: dict | None, found: dict, hints: dict[str, str] | None = No
     return session
 
 
+def bluetooth_devices(session: dict, found: dict) -> list[str]:
+    """Names of the Bluetooth devices this session uses: the assigned buttons, the civet, and every DG-LAB
+    device with an output in use. PiShock goes over Wi-Fi and doesn't count."""
+    names = []
+    buttons = {b["id"].lower(): b for b in found["buttons"]}
+    for label in LABELS:
+        sensor = (session.get("buttons") or {}).get(label, "")
+        if sensor:
+            button = buttons.get(sensor.lower())
+            names.append(f"{label} ({button['name']})" if button else label)
+    civet = next((c for c in found["civets"] if c["id"] == session.get("civet")), None)
+    if civet:
+        names.append(civet["name"])
+    devices = {o["id"]: o["device"] for o in found["outputs"] if o["id"].startswith("dglab:")}
+    for output in session.get("outputs", []):
+        device = devices.get(output["id"])
+        if output.get("use") and not output.get("missing") and device and device not in names:
+            names.append(device)
+    return names
+
+
+def bluetooth_limit(session: dict) -> int:
+    try:
+        return max(1, int(session.get("bluetooth_limit", DEFAULT_BLUETOOTH_LIMIT)))
+    except (TypeError, ValueError):
+        return DEFAULT_BLUETOOTH_LIMIT
+
+
+def bluetooth_row(session: dict, found: dict) -> tuple[str, bool, str]:
+    """A warning, not a block: over the limit, some devices won't connect, and which to leave out is yours."""
+    names, limit = bluetooth_devices(session, found), bluetooth_limit(session)
+    if len(names) <= limit:
+        return ("Bluetooth", True, f"{len(names)} of {limit} devices: {', '.join(names) or 'none'}")
+    return ("Bluetooth", False, f"{len(names)} devices but the adapter holds {limit}: leave {len(names) - limit} "
+                                f"out (a button or the civet set to —, or every output of a device unticked). "
+                                f"Now: {', '.join(names)}")
+
+
 def checklist(session: dict, found: dict, audio_status: dict, model_ready: bool) -> list[tuple[str, bool, str]]:
     """(item, ok, detail) rows for the Session page. B1, B2 and the Master are required."""
     buttons = {b["id"].lower(): b for b in found["buttons"]}
@@ -123,8 +163,6 @@ def checklist(session: dict, found: dict, audio_status: dict, model_ready: bool)
         detail = (f"{button['name']} — {'connected' if button['connected'] else 'not connected'}" if button
                   else "not assigned")
         rows.append((f"{label} ({what})", ok if label in ("B1", "B2") else (ok or not sensor), detail))
-    beacon = buttons.get((session.get("beacon") or "").lower())
-    rows.append(("B6 (light)", True, beacon["name"] if beacon else "none (no light signals)"))
     civet = next((c for c in found["civets"] if c["id"] == session.get("civet")), None)
     rows.append(("Civet (edge cuts)", True, f"{civet['name']} — {'connected' if civet['connected'] else 'not connected'}"
                  if civet else "none"))
@@ -137,6 +175,7 @@ def checklist(session: dict, found: dict, audio_status: dict, model_ready: bool)
                      f"{output['ceiling']} %" + ("" if live.get("connected") else " — not connected")))
     if not used:
         rows.append(("Outputs", False, "none chosen"))
+    rows.append(bluetooth_row(session, found))
     rows.append(("Voice", bool(audio_status.get("tts")), audio_status.get("detail") or "off"))
     rows.append(("Microphone", True, "on" if audio_status.get("mic") else "off (no dictation, no spoken safeword)"))
     rows.append(("Master (Open WebUI)", model_ready, "ready" if model_ready

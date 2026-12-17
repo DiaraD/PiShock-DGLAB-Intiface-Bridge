@@ -39,6 +39,9 @@ class NullBackend:
     def close(self) -> None:
         pass
 
+    def describe(self) -> str:
+        return "nowhere (no sound output could be opened)"
+
 
 def resample(samples: np.ndarray, rate: int, target: int = MIX_RATE) -> np.ndarray:
     if rate == target or not len(samples):
@@ -65,6 +68,18 @@ class MixerBackend:
                                        device=self.device, callback=callback, latency="low")
         self.stream = stream_factory(self._callback)
         self.stream.start()
+
+    def describe(self) -> str:
+        """The device's name, as Windows shows it."""
+        try:
+            import sounddevice as sd
+            index = getattr(self.stream, "device", None)
+            name = sd.query_devices(index)["name"] if isinstance(index, int) else None
+        except Exception:
+            name = None
+        if self.device is None:
+            return f"the Windows default device ({name})" if name else "the Windows default device"
+        return name or str(self.device)
 
     def _callback(self, outdata, frames, _time, _status):
         mix = np.zeros(frames, dtype=np.float32)
@@ -132,18 +147,46 @@ class WinsoundBackend:
     def close(self) -> None:
         self.stop()
 
+    def describe(self) -> str:
+        return "the Windows default device (simple player: one sound at a time)"
 
-def make_backend(speaker: str = ""):
-    try:
-        return MixerBackend(speaker)
-    except Exception:
-        pass
-    if sys.platform == "win32":
+
+def make_backend(speaker: str = "", problems: list[str] | None = None, mixer=MixerBackend, winsound=None):
+    """The best output that opens: the chosen device, else the default device, else Windows' simple
+    player, else silence. What failed on the way is added to `problems` (shown in the Activity log)."""
+    problems = problems if problems is not None else []
+    for device in ([speaker, ""] if speaker else [""]):
         try:
-            return WinsoundBackend()
-        except Exception:
-            pass
+            return mixer(device)
+        except Exception as exc:
+            what = f"the chosen device {speaker!r}" if device else "the default device"
+            problems.append(f"{what}: {type(exc).__name__}: {exc}"[:300])
+    if winsound is not None or sys.platform == "win32":
+        try:
+            return (winsound or WinsoundBackend)()
+        except Exception as exc:
+            problems.append(f"the Windows simple player: {type(exc).__name__}: {exc}"[:300])
     return NullBackend()
+
+
+def output_devices() -> list[tuple[str, str]]:
+    """[(value for play.speaker, name to show)] for every output device. Only the default device's
+    host API is listed (on Windows MME), so each device appears once and takes any sample rate; the
+    value names the host API too, so sounddevice finds exactly that device."""
+    try:
+        import sounddevice as sd
+        hostapi = sd.query_devices(kind="output")["hostapi"]
+        api_name = sd.query_hostapis(hostapi)["name"]
+        devices = sd.query_devices()
+    except Exception:
+        return []
+    found = []
+    for info in devices:
+        name = str(info.get("name", "")).strip()
+        if info.get("hostapi") == hostapi and info.get("max_output_channels", 0) > 0 and name \
+                and "sound mapper" not in name.lower():
+            found.append((f"{name}, {api_name}", name))
+    return found
 
 
 def shape(samples: np.ndarray, volume: float) -> np.ndarray:

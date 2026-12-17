@@ -11,8 +11,7 @@ from ..theme import C, F, S
 from ..widgets import Card, Segmented, Stepper, Switch, section_label
 from .base import Page, wrap_label
 
-LABELS = (("B1", "B1 — stop"), ("B2", "B2 — response"), ("B3", "B3 — pull"), ("B4", "B4 — pull"),
-          ("B6", "B6 — light"))
+LABELS = (("B1", "B1 — stop"), ("B2", "B2 — response"), ("B3", "B3 — pull"), ("B4", "B4 — pull"))
 NONE = "—"
 
 
@@ -87,7 +86,8 @@ class SessionPage(Page):
         self.gap()
 
         # ------------------------------------------------------------ buttons
-        buttons = Card(self.body, 'Buttons', 'Which PawPrint does what. The first guess comes from the button '
+        buttons = Card(self.body, 'Buttons', 'Which PawPrint does what: four buttons, B3 and B4 being the pull '
+                                             'ones with the D-rings. The first guess comes from the button '
                                              'tests, or from each PawPrint\'s colour number on the Dashboard.')
         buttons.pack(fill='x')
         grid = ttk.Frame(buttons.body, style='Card.TFrame')
@@ -131,6 +131,15 @@ class SessionPage(Page):
                     onchange=lambda *_a, k=key: self._save_rule(k)).grid(row=row, column=1, sticky='w')
         row = ttk.Frame(rules.body, style='Card.TFrame')
         row.pack(fill='x', pady=(S(8), 0))
+        ttk.Label(row, text='Bluetooth adapter holds', style='Card.TLabel', width=28).pack(side='left')
+        self.bt_limit = tk.StringVar(value=str(setup.bluetooth_limit(saved)))
+        Stepper(row, self.bt_limit, 1, 12, 1, unit='devices', width=4,
+                onchange=lambda *_a: self._save_bluetooth_limit()).pack(side='left')
+        wrap_label(rules.body, 'How many Bluetooth devices connect at once; the checklist warns above it. Set it '
+                               'to what the adapter test (cap) held. PiShock uses Wi-Fi and doesn\'t count.',
+                   style='Faint.Card.TLabel', fill='x', pady=(S(4), 0))
+        row = ttk.Frame(rules.body, style='Card.TFrame')
+        row.pack(fill='x', pady=(S(8), 0))
         ttk.Label(row, text='Spoken safeword', style='Card.TLabel', width=28).pack(side='left')
         self.safeword = tk.StringVar(value=' '.join(saved.get('spoken_stop_words', ['red'])))
         entry = ttk.Entry(row, textvariable=self.safeword, width=14)
@@ -167,6 +176,14 @@ class SessionPage(Page):
             return
         self._save(**{key: int(value) if value.is_integer() else value})
 
+    def _save_bluetooth_limit(self):
+        try:
+            value = int(float(self.bt_limit.get()))
+        except ValueError:
+            return
+        if 1 <= value <= 12 and self._save(bluetooth_limit=value):
+            self._fill_checklist()
+
     def _save_safeword(self):
         words = [w.lower() for w in self.safeword.get().split() if w]
         if words:
@@ -198,7 +215,7 @@ class SessionPage(Page):
     def _fill_buttons(self):
         session = self.app.settings.session or {}
         for label, _text in LABELS + (('civet', ''),):
-            current = (session.get('civet') if label == 'civet' else session.get('beacon') if label == 'B6'
+            current = (session.get('civet') if label == 'civet'
                        else (session.get('buttons') or {}).get(label, ''))
             choices = self._choices(label)
             self.button_combos[label].configure(values=choices)
@@ -211,12 +228,8 @@ class SessionPage(Page):
         session = dict(self.app.settings.session or {})
         if label == 'civet':
             self._save(civet=sensor)
-        elif label == 'B6':
-            self._save(beacon=sensor)
         else:
             buttons = {k: v for k, v in dict(session.get('buttons') or {}).items() if v and v != sensor}
-            if session.get('beacon') == sensor:
-                self._save(beacon='')
             if sensor:
                 buttons[label] = sensor
             else:

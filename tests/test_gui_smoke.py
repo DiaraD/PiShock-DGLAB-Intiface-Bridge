@@ -525,6 +525,19 @@ def test_voice_page_install_settings_voices_and_audio_events(window, tmp_path):
     pump(app.root, 300)
     assert page.level_text.cget('text') == '-35 dB' and 'still here' in page.heard.get()
     page.speak()                                           # never raises, even without a working voice
+    assert page.speak_status.get()                         # says what is happening to the line
+    speech = page._speak_id
+    app.hub.bus.publish('play.spoken', {'id': speech, 'interrupted': False, 'error': 'speech unavailable: x'})
+    pump(app.root, 300)
+    assert page.speak_status.get() == 'Not spoken: speech unavailable: x'
+    # Sound to: the Windows default first; a saved device that isn't plugged in stays visible
+    assert page.device_box.cget('values')[0] == 'Windows default device'
+    page.apply(speaker='Headset, MME')
+    page.on_show()
+    assert page.device_choice.get() == 'Headset, MME (not found now)'
+    page.device_choice.set('Windows default device')
+    page.choose_device()
+    assert load_settings().play['speaker'] == ''
     page.apply(enabled=False)
     assert app.hub.audio is None
 
@@ -550,7 +563,13 @@ def test_session_page_fills_itself_from_the_bridge_and_runs_a_session(window, tm
     pump(app.root)
     session = load_settings().session
     assert session["buttons"] == {"B1": f"pawprint:{paws[1]}", "B2": f"pawprint:{paws[2]}"}
-    assert session["beacon"] == f"pawprint:{paws[6]}"
+    assert session["beacon"] == ""                         # four buttons, no light: paw 6 gets no role
+    assert set(page.button_vars) == {"B1", "B2", "B3", "B4", "civet"}
+    page.bt_limit.set("2")
+    page._save_bluetooth_limit()
+    assert load_settings().session["bluetooth_limit"] == 2
+    page.bt_limit.set("7")
+    page._save_bluetooth_limit()
     assert {o["name"] for o in session["outputs"]} >= {"estim-a", "estim-b"}
     assert page.button_vars["B1"].get().startswith("Paw 1")
     # the Master isn't set yet: not ready

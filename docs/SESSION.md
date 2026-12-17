@@ -19,11 +19,20 @@ address.
    Windows account (DPAPI), like the PiShock key. It is never in
    settings.json and never logged.
 2. **Session page.** The checklist fills itself in:
-   - **Buttons:** B1 to B4 and B6 (the light) come from the paired
-     PawPrints. The first guess uses the PawPrint test assignment if you
-     ran the tests; otherwise it uses each PawPrint's colour number on the
-     Dashboard. Change any of them with the drop-downs.
+   - **Buttons:** four PawPrints: B1 stop, B2 response, B3 and B4 pull
+     (the ones with the D-rings; a pull is a press, so they still work as
+     ordinary buttons). They come from the paired PawPrints. The first
+     guess uses the PawPrint test assignment if you ran the tests;
+     otherwise it uses each PawPrint's colour number on the Dashboard.
+     Change any of them with the drop-downs.
    - **Civet:** the paired civet.
+   - **Bluetooth:** how many Bluetooth devices the session uses (the
+     buttons, the civet, every DG-LAB device with an output in use) against
+     what the adapter holds (*Rules → Bluetooth adapter holds*, default 7;
+     set it to what test cap held). Above the limit the row turns red and
+     says how many to leave out: set a button or the civet to —, or untick
+     every output of a device. It only warns; you choose. PiShock uses
+     Wi-Fi and doesn't count.
    - **Outputs:** every output the bridge knows (the Powerbox/Coyote A and
      B, the Opossum A and B, PiShock shock and vibration). Each has:
      - the name the Master uses (`estim-a`, `vibe-a`, `shock`, …);
