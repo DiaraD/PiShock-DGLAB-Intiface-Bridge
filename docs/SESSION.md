@@ -142,6 +142,8 @@ is plain JSON: copy it under a new `id` to make your own.
 
 ## The Master's grammar
 
+TONE, N and Name are placeholders for a real value.
+
 ```
 tone:praise|scold|tease|command|neutral|cold|flat|playful
 speak "line"  (or say "line")         spoken if 12 words or fewer; longer lines are only shown
@@ -149,11 +151,12 @@ tts "line"                            always spoken, whatever its length (up to 
 level:30 | level:up | level:down | level:+5 | level:-5   every level output (5 % steps, clamped)
 level:estim=30,vibe=+10               per output or group (estim = estim-a and estim-b)
 level:hold                            explicitly no change (same as leaving level out)
-device:pulse | device:pulse:40        the pulse output: intensity capped at its ceiling
+device:pulse | device:pulse:N         the pulse output: intensity capped at its ceiling
 device:cut                            every level output to zero
 game:Name | next:Name | phase:Name | hint:text | escalate:text
 metronome:90 | metronome:off | countdown:5
-prepare:<tone> "line"                 made now, silently, played at once later
+prepare:TONE "line"                   made now, silently, played at once later
+                                      e.g. prepare:scold "There's the pull."
 voice:name
 stop:confirm | stop:now
 ```
@@ -162,7 +165,7 @@ stop:confirm | stop:now
 - **Tones.** The voice has five deliveries: praise, scold, tease, command and neutral. `cold` and `flat` are spoken like neutral, `playful` like tease.
 - **Pulses.** One pulse of `pulse_seconds` (0.3 s), at most one every `pulse_min_interval_s` (10 s by default). A pulse sooner is refused and logged as "pulse refused (too soon)". The brief states the real values and the pulse output's name, so the Master knows them before its first pulse.
 - **Late answers.** Answers count within `decision_timeout_s` (10 s). After that the default has already applied, the late answer is not carried out, and the Master's next log says "your reply to … came too late".
-- **Future.** If a second pulse output is ever added, the grammar would grow `device:pulse:<name>:<intensity>`. With one pulse output it isn't needed.
+- **Future.** If a second pulse output is ever added, the grammar would grow `device:pulse:NAME:N`. With one pulse output it isn't needed.
 
 ## Dry run
 

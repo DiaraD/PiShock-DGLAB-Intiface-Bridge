@@ -598,7 +598,7 @@ def test_templates_load_and_the_brief_tells_the_master_everything():
     core, _ = make_full()
     text = brief(template, core.cfg, ["blend", "warm"])
     for needle in ("estim-a: level, ceiling 40", "shock: pulse, ceiling 15", "level:estim=30,vibe=+10",
-                   'prepare:<tone> "line"', "OddBeats", "Voices: blend, warm", "can never"):
+                   'prepare:TONE "line"', "OddBeats", "Voices: blend, warm", "can never"):
         assert needle in text
     with pytest.raises(ValueError):
         Template.from_dict({"id": "x", "minutes": 10, "phases": [{"id": "A", "start_min": 1}], "games": {}})
@@ -677,3 +677,17 @@ def test_prepare_in_an_ordinary_reply_while_running():
     actions = core.apply(parse_reply('tone:praise | prepare:scold "That\'s a miss." | speak "Good."'))
     assert any(isinstance(a, Prepare) and a.lines == [("scold", "That's a miss.")] for a in actions)
     assert any(isinstance(a, Say) and a.text == "Good." for a in actions)   # the quoted prepare isn't spoken
+
+
+def test_the_brief_survives_markdown_and_its_examples_parse():
+    """The chat renders markdown, which drops anything that looks like an HTML tag (<tone> vanished
+    once in review). No placeholder may use angle brackets, and the examples must do what they say."""
+    import re as _re
+    core, _ = make_full()
+    text = brief(load_template("thirty-minutes"), core.cfg)
+    assert not _re.search(r"<[A-Za-z/][^>]*>", text)
+    example = _re.search(r"e\.g\. (prepare:\S+ \"[^\"]+\")", text).group(1)
+    cmd = parse_reply(example)
+    assert cmd.prepare == [("scold", "There's the pull.")] and not cmd.unknown
+    for line in ('prepare:TONE "line"'.replace("TONE", tone) for tone in ("praise", "playful", "flat")):
+        assert parse_reply(line).prepare and not parse_reply(line).unknown

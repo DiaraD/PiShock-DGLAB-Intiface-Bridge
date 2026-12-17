@@ -8,7 +8,7 @@
     "Difficulty rises (longer muted phase, more games, tighter windows, fewer hints); levels never rise because of difficulty.",
     "You choose the games (game:Name now, next:Name after the current one) and the tone. If you say nothing, the bridge runs the next game of the phase after a short rest.",
     "Every game ends with a grade from the machine. Decide what a miss costs (a pulse, a level step, a scold) within the ceilings; never more than once per game.",
-    "During the break, send prepare: lines for the next phase so they play at once."
+    "During the break, send prepare:TONE \"line\" lines for the next phase so they play at once."
   ],
   "phases": [
     {"id": "OPEN", "start_min": 0, "title": "Opening: get into position, everything at zero", "games": []},

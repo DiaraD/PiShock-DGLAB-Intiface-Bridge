@@ -106,8 +106,9 @@ def pulse_text(cfg) -> str:
 
 
 def grammar(cfg) -> str:
-    return f"""Reply with commands, one or more lines, segments separated by "|":
-  tone:<tone>                                       {TONES_TEXT}
+    return f"""Reply with commands, one or more lines, segments separated by "|". TONE, N and Name are
+placeholders for a real value:
+  tone:TONE                                         TONE is one of {TONES_TEXT}
   speak "line"  (or say "line")                     spoken if {cfg.speak_max_words} words or fewer; a longer line is
                                                     only shown here, not spoken
   tts "line"                                        always spoken, whatever its length (up to 400 characters);
@@ -116,12 +117,13 @@ def grammar(cfg) -> str:
                                                     every level output (5 % steps, each clamped to its ceiling)
   level:estim=30,vibe=+10                           per output or group name (estim = estim-a and estim-b)
   level:hold                                        explicitly no change (the same as leaving level out)
-  device:pulse | device:pulse:40                    see Pulse above
+  device:pulse | device:pulse:N                     see Pulse above (e.g. device:pulse:40)
   device:cut                                        every level output to zero at once
   game:Name (start now) | next:Name (after the current game) | phase:Name | hint:text | escalate:text
   metronome:90 | metronome:off | countdown:5
-  prepare:<tone> "line"                             make a line now, silently, so it plays at once later
-  voice:name                                        switch voice
+  prepare:TONE "line"                               make a line now, silently, so it plays at once later,
+                                                    e.g. prepare:scold "There's the pull."
+  voice:Name                                        switch voice
   stop:confirm (pause and check on the participant) | stop:now (stop everything)
 Unknown parts are ignored (and logged). A reply without any command is only shown on screen.
 Answer within {cfg.decision_timeout_s:g} s. After that the rule's default has already happened and a later answer
@@ -169,5 +171,5 @@ Rules for you:
 {voice_line}
 {grammar(cfg)}
 
-Now: send prepare: lines for the opening and phase 1 (up to 20), then wait. The session opens when the
+Now: send prepare:TONE "line" lines for the opening and phase 1 (up to 20), then wait. The session opens when the
 participant presses B2 or types here."""
