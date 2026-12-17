@@ -229,9 +229,24 @@ class SessionRunner:
         except Exception as exc:
             self._safe_log("conductor_error", decision=ask.decision_id, error=f"{type(exc).__name__}: {exc}"[:300])
             return
+        if reply is None:
+            self._report_stopped(ask.decision_id)
         if reply is not None:
             self._say("Master", reply)
             await self.feed(Event("conductor_reply", {"decision_id": ask.decision_id, "text": reply}))
+
+    def _report_stopped(self, decision) -> None:
+        """The conductor gave up on a reply and stopped its generation: say so (session log, Activity log)."""
+        stopped = getattr(self.conductor, "stopped", None)
+        if not stopped:
+            return
+        what = stopped[-1]
+        self._safe_log("conductor_stopped", decision=decision, how=what)
+        try:
+            self.hub.log(f"Session: the Master's reply was stopped on the server ({what})", source="session",
+                         level="warn")
+        except Exception:
+            pass
 
     async def feed(self, event: Event) -> None:
         try:

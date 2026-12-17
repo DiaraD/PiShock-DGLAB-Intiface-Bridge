@@ -105,7 +105,7 @@ class Settings:
     # Sessions (Session page): Open WebUI address and model, devices, roles and ceilings. The API key is
     # kept with Windows DPAPI (credentials.store_secret("openwebui", ...)), never here.
     session: dict = field(default_factory=dict)
-    scene_ai: dict = field(default_factory=dict)   # {"model_id": "..."}: model for “Write with AI” (Scenes page)
+    scene_ai: dict = field(default_factory=dict)   # “Write with AI” (Scenes page): model_id, max_tokens, timeout_s
 
     def validate(self) -> None:
         # v0.3.1: every value may be 0. A duration of 0 (or max shock 0 %) means
@@ -213,7 +213,9 @@ class Settings:
                 or not _valid_angles(v.get("tilt_reference")) for v in self.pawprint.values()):
             raise ValueError("Invalid Pawprint settings")
         if not isinstance(self.scene_ai, dict) or not isinstance(self.scene_ai.get("model_id", ""), str) \
-                or len(self.scene_ai.get("model_id", "")) > 200:
+                or len(self.scene_ai.get("model_id", "")) > 200 \
+                or self.scene_ai.get("max_tokens", 4096) not in range(256, 32769) \
+                or self.scene_ai.get("timeout_s", 120) not in range(15, 901):
             raise ValueError("Invalid scene AI settings")
         if not isinstance(self.play, dict):
             raise ValueError("Invalid play settings")

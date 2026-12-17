@@ -3,6 +3,7 @@ available). No PiShock, Intiface or Bluetooth output is triggered: backend
 events are injected into the same queues the real workers use."""
 import queue
 import json
+import threading
 import time
 from types import SimpleNamespace
 
@@ -617,6 +618,61 @@ def test_settings_page_session_card(window, monkeypatch):
     assert load_settings().session["openwebui_url"] == "http://127.0.0.1:3000"
 
 
+def test_scenes_page_paste_ai_answer_copy_the_problem_and_split(window):
+    """What an AI wrote, pasted as it comes: the editor cleans it up, says exactly what is wrong (with the
+    line), and copies that for the AI (report of 2026-12-18)."""
+    import json as _json
+    app = window
+    app.set_external(f'dglab:{OPO.address}:A', True)
+    app.show_page('scenes')
+    page = app.pages['scenes']
+    out = f'dglab:{OPO.address}:A'
+
+    def clipboard(text):
+        app.root.clipboard_clear()
+        app.root.clipboard_append(text)
+
+    # one scene, fenced, with words around it and steps keyed by action: opens as clean JSON, ready
+    keyed = {"name": "Keyed warm-up", "steps": [{"set": {"output": out, "level": 20}}, {"wait": 5}, {"stop": True}]}
+    clipboard('Here you go:\n```json\n' + _json.dumps(keyed) + '\n```\nHave fun!')
+    page.paste_answer()
+    text = page.text.get('1.0', 'end')
+    assert '"do": "set"' in text and '```' not in text and 'ready to play' in page.check.cget('text')
+    assert str(page.copy_error_button['state']) == 'disabled'
+    # broken JSON: the error names the line and shows it; Copy for the AI copies a fix request
+    clipboard('{\n  "name": "x",\n  "steps": [\n    {"do": "wait" "seconds": 5}\n  ]\n}')
+    page.paste_answer()
+    shown = page.check.cget('text')
+    assert 'line 4, column 19' in shown and '{"do": "wait" "seconds": 5}' in shown
+    assert str(page.copy_error_button['state']) == 'normal'
+    page.copy_error()
+    copied = app.root.clipboard_get()
+    assert copied.startswith("The bridge's scene editor did not accept the scene:")
+    assert '{"do": "wait" "seconds": 5}' in copied and 'answer with the corrected scene JSON only' in copied
+    # several problems at once
+    page.text.delete('1.0', 'end')
+    page.text.insert('1.0', _json.dumps({"steps": [{"do": "set", "output": out, "level": 300},
+                                                    {"do": "light", "color": "pink"}]}))
+    page.validate()
+    assert '2 problems' in page.check.cget('text') and '"color" must be one of' in page.check.cget('text')
+    # several scenes pasted into the editor: Split lists them, each with its check; Save all saves the good ones
+    good = {"name": "Good one", "steps": [{"do": "set", "output": out, "level": 10}]}
+    bad = {"name": "Bad one", "steps": [{"do": "light", "color": "pink"}]}
+    page.text.delete('1.0', 'end')
+    page.text.insert('1.0', _json.dumps({"scenes": [good, bad]}))
+    page.validate()
+    assert 'holds 2 scenes' in page.check.cget('text') and str(page.split_button['state']) == 'normal'
+    page.split()
+    assert len(page.ai_scenes) == 2 and '1 of them have problems' in page.ai_status.cget('text')
+    page.save_ai_scenes()
+    folder = load_settings.__globals__['config_directory']() / 'scenes'
+    assert (folder / 'Good one.json').exists() and not (folder / 'Bad one.json').exists()
+    # an empty clipboard says so
+    app.root.clipboard_clear()
+    page.paste_answer()
+    assert 'clipboard holds no text' in page.check.cget('text')
+
+
 def test_scenes_page_writes_scenes_with_ai(window, monkeypatch):
     import json as _json
     import queue as _queue
@@ -640,17 +696,46 @@ def test_scenes_page_writes_scenes_with_ai(window, monkeypatch):
     scenes = [{'name': f'Warm-up {i}', 'steps': [{'do': 'ramp', 'output': f'dglab:{OPO.address}:A', 'to': 20 + i,
                                                    'seconds': 30}]} for i in (1, 2)]
     calls = []
-    monkeypatch.setattr('pishock_bridge.hub.scene_ai.openwebui_complete',
-                        lambda url, key, model, messages, timeout=180: calls.append((url, key, model)) or
-                        _json.dumps({'scenes': scenes}))
+    limits = []
+    page.ai_max_tokens.set('2048')
+    page.ai_timeout.set('60')
+
+    def fake_complete(url, key, model, messages, timeout=0, max_tokens=0, cancel=None, on_progress=None):
+        calls.append((url, key, model))
+        limits.append((max_tokens, timeout, cancel is not None))
+        return _json.dumps({'scenes': scenes})
+    monkeypatch.setattr('pishock_bridge.hub.scene_ai.openwebui_complete', fake_complete)
     page.ai_write()
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline and not page.ai_scenes:
         pump(app.root, 50)
         app._drain()
     assert calls == [('http://127.0.0.1:1', 'sk-test', 'writer')] and len(page.ai_scenes) == 2
-    assert load_settings().scene_ai == {'model_id': 'writer'}
     assert '2 scenes written' in page.ai_status.cget('text')
+    assert limits[0][0] == 2048 and 55 < limits[0][1] <= 60 and limits[0][2]     # limits and a Stop
+    assert load_settings().scene_ai == {'model_id': 'writer', 'max_tokens': 2048, 'timeout_s': 60}
+    assert str(page.ai_stop_button['state']) == 'disabled' and str(page.ai_button['state']) == 'normal'
+    logged = [e[1] for e in app.log_entries if e[2] == 'scene']
+    assert any('asking "writer"' in t and 'at most 2048 tokens' in t and 'after 60 s' in t for t in logged)
+    # Stop: the running request is told to stop, and the page says so
+    started = threading.Event()
+
+    def slow_complete(url, key, model, messages, timeout=0, max_tokens=0, cancel=None, on_progress=None):
+        started.set()
+        assert cancel.wait(5)
+        from pishock_bridge.hub.scene_ai import SceneAIError
+        raise SceneAIError('The model was stopped: stopped by you after 0 s. Nothing keeps running on your server.')
+    monkeypatch.setattr('pishock_bridge.hub.scene_ai.openwebui_complete', slow_complete)
+    page.ai_write()
+    assert started.wait(3) and str(page.ai_stop_button['state']) == 'normal'
+    page.ai_write()                                        # a second click while running does nothing
+    page.ai_stop()
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and page._ai_cancel is not None:
+        pump(app.root, 50)
+        app._drain()
+    assert 'stopped by you' in page.ai_status.cget('text') and str(page.ai_button['state']) == 'normal'
+    monkeypatch.setattr('pishock_bridge.hub.scene_ai.openwebui_complete', fake_complete)
     page.open_ai_scene(1)
     assert page.file_name.get() == 'Warm-up 2' and 'ready to play' in page.check.cget('text')
     assert 'Opossum' in page.steps_view.cget('text') and '→ 22 % over 30 s' in page.steps_view.cget('text')

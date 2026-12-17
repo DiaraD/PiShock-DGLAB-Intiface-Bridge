@@ -712,6 +712,8 @@ class MainWindow:
                 problems.append('two outputs have the same name')
             if any(not str(w).strip() or ' ' in str(w).strip() for w in cfg.spoken_stop_words):
                 problems.append('the spoken safeword is one word')
+            if not 128 <= int(cfg.master_max_tokens) <= 16384:
+                problems.append("the Master's answer limit is 128 to 16384 tokens")
             if problems:
                 raise ValueError('; '.join(problems))
         except (ValueError, TypeError, KeyError) as exc:

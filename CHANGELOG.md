@@ -17,6 +17,20 @@
 - **Fix: the microphone could stay muted after the voice spoke** (speaker mode). Windows may run a timer a clock tick (~15.6 ms) early; the un-mute check then found the quiet time not quite over and never looked again. It now checks again when the time is really up. Found by `test_dictation_mute_resume_words_and_levels` failing in a Windows build.
 - **Speak while the voice model loads:** the line is spoken once the model is ready. It used to be dropped after 5 s without a word, with the Voice page saying "not started". The page now says "loading the … voice model" meanwhile, and under *Speak* what happened to the line (waiting, playing on which device, played, or why not). Lines that can't be spoken are also in the Activity log.
 - **Sound to** (Voice page): the device the voice plays on, switched without reloading the model. The Activity log says which device plays; an unplugged device falls back to the Windows default with a warning, and "nothing will be heard" is logged if no output opens.
+- **Fix: "Write with AI" could leave the model running and hog the graphics card.** It asked for the whole answer at once, with no token limit, and after its time-out the generation kept going on the server (Open WebUI doesn't stop an unstreamed request when the client gives up). Now every model call is limited (`pishock_bridge/model_call.py`): a token limit the model itself obeys (*Answer at most*, default 4096), a time limit for the whole job (*Stop after*, default 120 s) and a *Stop* button. The answer is streamed, so at a limit the bridge hangs up and Open WebUI stops the model. No retry after a stop; a second click while it runs does nothing; the Activity log says what was sent and how it ended; a thinking model that runs out of tokens is reported as such.
+- **Scenes from an AI chat** (report of 2026-12-18: four AI-written scenes in a row were refused).
+  - **The brief is exact now.** It says that every step is one flat object with `"do"`, shows a right and a wrong example, and gives one example of every step type plus a complete scene. It also settles the open questions: `pattern` null/omitted, the `intensity` key, `"value": "tilt"`, the checked light colours, label-only steps. A test checks that every example in it passes the real checker.
+  - **The checker reads what AIs write.** Steps written as `{"set": {...}}`, `{"do": {"type": ...}}`, `{"type": ...}`, `{"log": "text"}` or `{"stop": true}` are rewritten as `{"do": ...}`. Pasted text may have ``` fences, words around the JSON, curly quotes, `{"scenes": [...]}`, a list, or several JSON blocks.
+  - **Every problem is listed at once.** A JSON error shows its line, the lines around it, and a ^ under the spot. "No do" says what shape it wanted.
+  - **Light colours and speeds are checked.**
+  - **Scenes page:**
+    - *Paste AI answer* takes the whole answer from the clipboard;
+    - *Split* is for several scenes;
+    - *Copy for the AI* copies the problems as a fix request;
+    - *Save* writes cleaned-up text as standard JSON.
+
+  Write it and the player use the same reader.
+- **The session's Master is limited the same way:** every request carries a token limit (Rules → *The Master answers at most*, default 1500), and a reply not finished within 60 s, a cancelled decision or the end of the session stops the generation on the server (`/api/v1/chats/{id}/runs/cancel`; older Open WebUI: `/api/tasks/stop/…`). The Activity log says when.
 - **Sessions use four buttons:** B1 stop, B2 response, B3 and B4 pull (the ones with the D-rings). The B6 light is gone from the Session page and the checklist; an older saved light is dropped.
 - **Bluetooth check** in the session checklist: the devices a session uses (buttons, civet, each DG-LAB device with an output in use) against *Bluetooth adapter holds* (Rules, default 7; set it to what test cap held). Above it, the row warns and says how many to leave out; it doesn't block.
 

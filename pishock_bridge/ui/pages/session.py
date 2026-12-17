@@ -124,7 +124,8 @@ class SessionPage(Page):
                 ('checkin_min_s', 'Check-in, earliest', 30, 600, 10, 's', 90),
                 ('checkin_max_s', 'Check-in, latest', 30, 900, 10, 's', 180),
                 ('truth_window_s', "Answer window for the Master's questions", 10, 120, 5, 's', 30),
-                ('update_every_s', 'Tell the Master at least every', 0, 300, 5, 's', 30))):
+                ('update_every_s', 'Tell the Master at least every', 0, 300, 5, 's', 30),
+                ('master_max_tokens', 'The Master answers at most', 128, 16384, 128, 'tokens', 1500))):
             ttk.Label(grid, text=label, style='Card.TLabel', width=28).grid(row=row, column=0, sticky='w', pady=S(3))
             var = tk.StringVar(value=str(saved.get(key, default)))
             self.rule_vars[key] = var

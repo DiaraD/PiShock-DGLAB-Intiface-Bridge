@@ -18,6 +18,15 @@ address.
    *Test and list models* checks all three. The key is encrypted for your
    Windows account (DPAPI), like the PiShock key. It is never in
    settings.json and never logged.
+
+   **Limits, so the Master never hogs the graphics card.** Every request
+   carries a token limit (*Rules → The Master answers at most*, default
+   1500 tokens; thinking counts), and the model stops there. If no reply is
+   finished within 60 s, or the session ends, the bridge stops the
+   generation on the server (`/api/v1/chats/{id}/runs/cancel`, or
+   `/api/tasks/stop/…` on older Open WebUI) and the Activity log says so.
+   This stops every reply still running in the session chat; a late one
+   would be no use anyway, and the rule's default has already happened.
 2. **Session page.** The checklist fills itself in:
    - **Buttons:** four PawPrints: B1 stop, B2 response, B3 and B4 pull
      (the ones with the D-rings; a pull is a press, so they still work as

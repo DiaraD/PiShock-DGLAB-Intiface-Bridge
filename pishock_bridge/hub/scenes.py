@@ -19,6 +19,13 @@ Steps (``do``): set, ramp, pulse, pattern, release, wait, wait_for, goto,
 random, light, emit, log, stop. Any step may carry a ``label``; a step with
 only a label is a jump target. Levels and intensities are percent (0–100).
 
+What people (and AIs) paste is accepted generously and checked strictly:
+``parse_scenes_text`` skips ``` fences and text around the JSON, treats curly
+quotes as straight ones, and takes one scene, a list, or {"scenes": [...]}.
+Steps written as {"set": {"output": ..., "level": 30}} or
+{"do": {"type": "set", ...}} are rewritten as {"do": "set", ...}. Every
+problem is reported at once, a JSON error with the text of its line.
+
 The player is one control source ("scene"): its levels mix with Intiface /
 API / OSC (highest wins) and are released when the scene ends or is stopped.
 It uses only outputs with "Allow external control" on, checked before start.
@@ -45,6 +52,11 @@ EVENT_TOPICS = {'press': 'pawprint.button', 'release': 'pawprint.button', 'motio
                 'still': 'pawprint.motion', 'single': 'pawprint.gesture', 'double': 'pawprint.gesture',
                 'long': 'pawprint.gesture', 'tilt': 'pawprint.tilt', 'upright': 'pawprint.tilt', 'squeeze': 'civet.squeeze', 'relax': 'civet.relax',
                 'pressure': 'civet.pressure', 'level': 'civet.pressure'}
+LIGHT_COLORS = ('off', 'yellow', 'red', 'purple', 'blue', 'cyan', 'green', 'white')   # = dglab_pawprint.COLORS
+LIGHT_SPEEDS = ('slow', 'fast')
+SHORT_FORMS = {'log': 'text', 'goto': 'to', 'emit': 'name', 'release': 'output', 'wait': 'seconds',
+               'pattern': 'pattern'}        # {"log": "hi"} = {"do": "log", "text": "hi"}
+STEP_SHAPE = '{"do": "set", "output": "<output id>", "level": 30}'
 MAX_STEPS = 2000
 MAX_SCENE_BYTES = 512_000
 NAME_RE = re.compile(r'^[\w\- .()]{1,80}$')
@@ -71,122 +83,194 @@ def _number(step, key, low, high, default=None, index=0):
     return value
 
 
-def validate_scene(scene) -> dict:
-    """Check structure and values; returns a normalised copy. Raises SceneError."""
+def normalize_step(step):
+    """The standard shape {"do": "set", ...} from the other shapes models write:
+    {"set": {...}}, {"do": {"type": "set", ...}}, {"type": "set", ...}, {"log": "text"}, {"stop": true}.
+    Anything else is returned unchanged (and checked as it is)."""
+    if not isinstance(step, dict):
+        return step
+    extra = {k: step[k] for k in ('label', 'note') if k in step}
+    kind = step.get('do')
+    if isinstance(kind, dict):                               # {"do": {"type": "set", ...}}
+        inner = dict(kind)
+        name = inner.pop('type', None) or inner.pop('do', None) or inner.pop('action', None)
+        if name in STEP_TYPES:
+            return {'do': name, **{k: v for k, v in step.items() if k != 'do'}, **inner}
+        return step
+    if kind is not None:
+        return step
+    for alias in ('type', 'action'):                          # {"type": "set", ...}
+        if step.get(alias) in STEP_TYPES:
+            return {'do': step[alias], **{k: v for k, v in step.items() if k != alias}}
+    keyed = [k for k in step if k in STEP_TYPES]
+    others = set(step) - set(keyed) - {'label', 'note'}
+    if len(keyed) != 1 or others:
+        return step
+    name = keyed[0]
+    value = step[name]
+    if isinstance(value, dict):                               # {"set": {"output": ..., "level": 30}}
+        return {'do': name, **extra, **value}
+    if value in (True, None, {}) or (isinstance(value, list) and not value):
+        return {'do': name, **extra}                          # {"stop": true}
+    if name in SHORT_FORMS and isinstance(value, (str, int, float)):
+        return {'do': name, **extra, SHORT_FORMS[name]: value}  # {"log": "hi"}, {"wait": 5}
+    return step
+
+
+def scene_problems(scene) -> tuple[dict, list[str]]:
+    """(normalised result, every problem found). The result is valid only when the list is empty."""
     if not isinstance(scene, dict):
-        raise SceneError('A scene must be a JSON object')
+        return {}, ['A scene must be a JSON object, {"name": "...", "steps": [ ... ]}']
+    if 'steps' not in scene and isinstance(scene.get('scenes'), list):
+        return {}, [f'This holds {len(scene["scenes"])} scenes ({{"scenes": [...]}}); open them one by one']
     name = str(scene.get('name', 'Untitled'))[:80]
     steps = scene.get('steps')
     if not isinstance(steps, list) or not steps:
-        raise SceneError('A scene needs a non-empty "steps" list')
+        keys = ', '.join(sorted(map(str, scene))) or 'nothing'
+        return {}, [f'A scene needs a non-empty "steps" list (this has: {keys})']
     if len(steps) > MAX_STEPS:
-        raise SceneError(f'At most {MAX_STEPS} steps')
+        return {}, [f'At most {MAX_STEPS} steps']
+    steps = [normalize_step(step) for step in steps]
+    errors: list[str] = []
     labels = {}
     for index, step in enumerate(steps):
         if not isinstance(step, dict):
-            raise SceneError(f'Step {index + 1} must be an object')
+            errors.append(f'Step {index + 1} must be an object like {STEP_SHAPE}')
+            continue
         if 'label' in step:
             label = str(step['label'])
             if label in labels:
-                raise SceneError(f'Label "{label}" is used twice')
+                errors.append(f'Label "{label}" is used twice')
             labels[label] = index
     outputs, sensors = set(), set()
     for index, step in enumerate(steps):
-        kind = step.get('do')
-        if kind is None:
-            if set(step) - {'label', 'note'}:
-                raise SceneError(f'Step {index + 1} has no "do"')
+        if not isinstance(step, dict):
             continue
-        if kind not in STEP_TYPES:
-            raise SceneError(f'Step {index + 1}: unknown "do": {kind!r}')
-        if kind in ('set', 'ramp', 'pulse', 'pattern', 'follow') or (kind == 'release' and step.get('output', 'all') != 'all'):
+        try:
+            _check_step(index, step, labels, outputs, sensors)
+        except SceneError as exc:
+            errors.append(str(exc))
+    result = {'name': name, 'steps': steps, 'labels': labels, 'outputs': outputs, 'sensors': sensors,
+              'loop': bool(scene.get('loop', False)),
+              'reshaped': sum(1 for a, b in zip(scene['steps'], steps) if a is not b)}
+    return result, errors
+
+
+def validate_scene(scene) -> dict:
+    """Check structure and values; returns a normalised copy (steps in the standard shape).
+    Raises SceneError naming every problem."""
+    result, errors = scene_problems(scene)
+    if len(errors) == 1:
+        raise SceneError(errors[0])
+    if errors:
+        shown = errors[:15] + ([f'… and {len(errors) - 15} more'] if len(errors) > 15 else [])
+        raise SceneError(f'{len(errors)} problems:\n' + '\n'.join(f'- {e}' for e in shown))
+    return result
+
+
+def _check_step(index, step, labels, outputs, sensors) -> None:
+    """One step's checks (raises SceneError)."""
+    kind = step.get('do')
+    if kind is None:
+        if set(step) - {'label', 'note'}:
+            keys = ', '.join(f'"{k}"' for k in step)
+            raise SceneError(f'Step {index + 1} has no "do" (it has {keys}). Write each step as '
+                             f'{STEP_SHAPE}; a step with only a "label" is a jump target')
+        return
+    if kind not in STEP_TYPES:
+        raise SceneError(f'Step {index + 1}: unknown "do": {kind!r} (steps: {", ".join(sorted(STEP_TYPES))})')
+    if kind in ('set', 'ramp', 'pulse', 'pattern', 'follow') or (kind == 'release' and step.get('output', 'all') != 'all'):
+        try:
+            outputs.add(OutputId.parse(step.get('output')))
+        except ValueError as exc:
+            raise SceneError(f'Step {index + 1}: {exc}') from None
+    if kind == 'set':
+        _number(step, 'level', 0, 100, index=index)
+    elif kind == 'ramp':
+        _number(step, 'to', 0, 100, index=index)
+        _number(step, 'seconds', 0.1, 3600, index=index)
+        if 'from' in step:
+            _number(step, 'from', 0, 100, index=index)
+    elif kind == 'pulse':
+        _number(step, 'intensity', 0, 100, step.get('level'), index=index)
+        _number(step, 'seconds', 0.05, MAX_DURATION_MS / 1000, index=index)
+    elif kind == 'pattern':
+        if step.get('pattern') is not None and not isinstance(step.get('pattern'), str):
+            raise SceneError(f'Step {index + 1}: "pattern" must be a name or null')
+    elif kind == 'wait':
+        if 'min' in step or 'max' in step:
+            low = _number(step, 'min', 0, 86400, index=index)
+            if _number(step, 'max', 0, 86400, index=index) < low:
+                raise SceneError(f'Step {index + 1}: "max" is below "min"')
+        else:
+            _number(step, 'seconds', 0, 86400, index=index)
+    elif kind == 'wait_for':
+        if step.get('event') not in EVENTS:
+            raise SceneError(f'Step {index + 1}: "event" must be one of {", ".join(sorted(EVENTS))}')
+        if step.get('event') == 'signal' and not step.get('name'):
+            raise SceneError(f'Step {index + 1}: a signal wait needs a "name"')
+        if step.get('event') in ('pressure', 'level'):
+            if 'above' not in step and 'below' not in step:
+                raise SceneError(f'Step {index + 1}: a {step["event"]} wait needs "above" or "below" '
+                                 f'({"kPa" if step["event"] == "pressure" else "% of your calibrated clench"})')
+            for key in ('above', 'below'):
+                if key in step:
+                    _number(step, key, -100, 400, index=index)
+        if 'timeout' in step:
+            _number(step, 'timeout', 0, 86400, index=index)
+        if step.get('sensor', 'any') != 'any':
             try:
-                outputs.add(OutputId.parse(step.get('output')))
+                sensors.add(parse_sensor(step['sensor']))
             except ValueError as exc:
                 raise SceneError(f'Step {index + 1}: {exc}') from None
-        if kind == 'set':
-            _number(step, 'level', 0, 100, index=index)
-        elif kind == 'ramp':
-            _number(step, 'to', 0, 100, index=index)
-            _number(step, 'seconds', 0.1, 3600, index=index)
-            if 'from' in step:
-                _number(step, 'from', 0, 100, index=index)
-        elif kind == 'pulse':
-            _number(step, 'intensity', 0, 100, step.get('level'), index=index)
-            _number(step, 'seconds', 0.05, MAX_DURATION_MS / 1000, index=index)
-        elif kind == 'pattern':
-            if step.get('pattern') is not None and not isinstance(step.get('pattern'), str):
-                raise SceneError(f'Step {index + 1}: "pattern" must be a name or null')
-        elif kind == 'wait':
-            if 'min' in step or 'max' in step:
-                low = _number(step, 'min', 0, 86400, index=index)
-                if _number(step, 'max', 0, 86400, index=index) < low:
-                    raise SceneError(f'Step {index + 1}: "max" is below "min"')
-            else:
-                _number(step, 'seconds', 0, 86400, index=index)
-        elif kind == 'wait_for':
-            if step.get('event') not in EVENTS:
-                raise SceneError(f'Step {index + 1}: "event" must be one of {", ".join(sorted(EVENTS))}')
-            if step.get('event') == 'signal' and not step.get('name'):
-                raise SceneError(f'Step {index + 1}: a signal wait needs a "name"')
-            if step.get('event') in ('pressure', 'level'):
-                if 'above' not in step and 'below' not in step:
-                    raise SceneError(f'Step {index + 1}: a {step["event"]} wait needs "above" or "below" '
-                                     f'({"kPa" if step["event"] == "pressure" else "% of your calibrated clench"})')
-                for key in ('above', 'below'):
-                    if key in step:
-                        _number(step, key, -100, 400, index=index)
-            if 'timeout' in step:
-                _number(step, 'timeout', 0, 86400, index=index)
-            if step.get('sensor', 'any') != 'any':
-                try:
-                    sensors.add(parse_sensor(step['sensor']))
-                except ValueError as exc:
-                    raise SceneError(f'Step {index + 1}: {exc}') from None
-        elif kind == 'follow':
+    elif kind == 'follow':
+        try:
+            sensors.add(parse_sensor(step.get('sensor')))
+        except ValueError as exc:
+            raise SceneError(f'Step {index + 1}: {exc}') from None
+        _number(step, 'seconds', 0.1, 86400, index=index)
+        low = _number(step, 'in_min', -100, 400, 0, index=index)
+        if _number(step, 'in_max', -100, 400, 40, index=index) == low:
+            raise SceneError(f'Step {index + 1}: "in_min" and "in_max" must differ')
+        _number(step, 'out_min', 0, 100, 0, index=index)
+        _number(step, 'out_max', 0, 100, 100, index=index)
+    elif kind in ('zero', 'calibrate'):
+        try:
+            address = parse_sensor(step.get('sensor'))
+        except ValueError as exc:
+            raise SceneError(f'Step {index + 1}: {exc}') from None
+        sensors.add(address)
+    elif kind == 'light':
+        if step.get('color') not in LIGHT_COLORS:
+            raise SceneError(f'Step {index + 1}: "color" must be one of {", ".join(LIGHT_COLORS)}')
+        if step.get('blink') is not None and step['blink'] not in LIGHT_COLORS:
+            raise SceneError(f'Step {index + 1}: "blink" must be one of {", ".join(LIGHT_COLORS)}')
+        if step.get('speed') is not None and step['speed'] not in LIGHT_SPEEDS:
+            raise SceneError(f'Step {index + 1}: "speed" must be slow or fast')
+        if step.get('sensor', 'all') != 'all':
             try:
-                sensors.add(parse_sensor(step.get('sensor')))
+                sensors.add(parse_sensor(step['sensor']))
             except ValueError as exc:
                 raise SceneError(f'Step {index + 1}: {exc}') from None
-            _number(step, 'seconds', 0.1, 86400, index=index)
-            low = _number(step, 'in_min', -100, 400, 0, index=index)
-            if _number(step, 'in_max', -100, 400, 40, index=index) == low:
-                raise SceneError(f'Step {index + 1}: "in_min" and "in_max" must differ')
-            _number(step, 'out_min', 0, 100, 0, index=index)
-            _number(step, 'out_max', 0, 100, 100, index=index)
-        elif kind in ('zero', 'calibrate'):
-            try:
-                address = parse_sensor(step.get('sensor'))
-            except ValueError as exc:
-                raise SceneError(f'Step {index + 1}: {exc}') from None
-            sensors.add(address)
-        elif kind == 'light':
-            if step.get('sensor', 'all') != 'all':
-                try:
-                    sensors.add(parse_sensor(step['sensor']))
-                except ValueError as exc:
-                    raise SceneError(f'Step {index + 1}: {exc}') from None
-        elif kind == 'random':
-            options = step.get('options')
-            if not isinstance(options, list) or not options:
-                raise SceneError(f'Step {index + 1}: "options" must list labels')
-            for option in options:
-                label = option.get('label') if isinstance(option, dict) else option
-                if label not in labels:
-                    raise SceneError(f'Step {index + 1}: unknown label "{label}"')
-        if kind == 'goto':
-            target = step.get('to', step.get('target'))
-            if target is None:
-                raise SceneError(f'Step {index + 1}: "goto" needs "to": "<label>"')
-            if target not in labels:
-                raise SceneError(f'Step {index + 1}: unknown label "{target}"')
-            if 'times' in step:
-                _number(step, 'times', 1, 100000, index=index)
-        for jump in ('else',):
-            if jump in step and step[jump] not in labels:
-                raise SceneError(f'Step {index + 1}: unknown label "{step[jump]}"')
-    return {'name': name, 'steps': steps, 'labels': labels, 'outputs': outputs, 'sensors': sensors,
-            'loop': bool(scene.get('loop', False))}
+    elif kind == 'random':
+        options = step.get('options')
+        if not isinstance(options, list) or not options:
+            raise SceneError(f'Step {index + 1}: "options" must list labels')
+        for option in options:
+            label = option.get('label') if isinstance(option, dict) else option
+            if label not in labels:
+                raise SceneError(f'Step {index + 1}: unknown label "{label}"')
+    if kind == 'goto':
+        target = step.get('to', step.get('target'))
+        if target is None:
+            raise SceneError(f'Step {index + 1}: "goto" needs "to": "<label>"')
+        if target not in labels:
+            raise SceneError(f'Step {index + 1}: unknown label "{target}"')
+        if 'times' in step:
+            _number(step, 'times', 1, 100000, index=index)
+    for jump in ('else',):
+        if jump in step and step[jump] not in labels:
+            raise SceneError(f'Step {index + 1}: unknown label "{step[jump]}"')
 
 
 def load_scene_file(name: str) -> dict:
@@ -198,9 +282,14 @@ def load_scene_file(name: str) -> dict:
     if path.stat().st_size > MAX_SCENE_BYTES:
         raise SceneError('Scene file is too large')
     try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError) as exc:
+        scenes, _notes = parse_scenes_text(path.read_text(encoding='utf-8'))
+    except OSError as exc:
         raise SceneError(f'Could not read {path.name}: {exc}') from None
+    except SceneError as exc:
+        raise SceneError(f'{path.name}: {exc}') from None
+    if len(scenes) != 1:
+        raise SceneError(f'{path.name} holds {len(scenes)} scenes; open it on the Scenes page and Split it')
+    data = scenes[0]
     data.setdefault('name', path.stem)
     return data
 
@@ -212,21 +301,103 @@ def _scene_path(name: str) -> Path:
     return scenes_directory() / f'{name}.json'
 
 
-def parse_scene_text(text: str) -> dict:
-    """JSON text → validated scene (raises SceneError with a line number for JSON errors)."""
+CURLY = str.maketrans({'“': '"', '”': '"', '„': '"', '″': '"'})
+
+
+def _json_error(text: str, exc: json.JSONDecodeError) -> SceneError:
+    """'JSON error on line 17, column 5: Expecting ',' delimiter' and the lines around it, with a marker."""
+    lines = text.split('\n')
+    shown = []
+    for number in range(max(1, exc.lineno - 1), min(len(lines), exc.lineno + 1) + 1):
+        content = lines[number - 1].rstrip()
+        shown.append(f'{"→" if number == exc.lineno else " "} {number:>4} | {content[:160]}')
+        if number == exc.lineno:
+            shown.append(' ' * (9 + max(0, exc.colno - 1)) + '^')
+    return SceneError(f'JSON error on line {exc.lineno}, column {exc.colno}: {exc.msg}\n' + '\n'.join(shown))
+
+
+def _json_values(text: str) -> tuple[list, list[str]]:
+    """Every JSON object/list in pasted text: ``` fences and words around it are skipped."""
+    notes: list[str] = []
+    decoder = json.JSONDecoder()
+    values, position = [], 0
+    while True:
+        starts = [i for i in (text.find('{', position), text.find('[', position)) if i >= 0]
+        if not starts:
+            break
+        start = min(starts)
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError as exc:
+            if values:              # what follows a complete scene isn't JSON: ignore it
+                notes.append(f'text after line {text[:position].count(chr(10)) + 1} was ignored')
+                break
+            raise
+        values.append(value)
+        position = end
+    if not values:
+        raise SceneError('No JSON found: a scene starts with { and looks like {"name": "...", "steps": [ ... ]}')
+    first = min(i for i in (text.find('{'), text.find('[')) if i >= 0)
+    if text[:first].strip().strip('`').strip().lower() not in ('', 'json'):
+        notes.append('text before the JSON was ignored')
+    return values, notes
+
+
+def parse_scenes_text(text: str) -> tuple[list[dict], list[str]]:
+    """Pasted text → the scenes in it, unchecked, and notes on what was cleaned up.
+    Accepts one scene, a list of scenes, {"scenes": [...]}, several JSON blocks, ``` fences and
+    text around them, and curly quotes. Raises SceneError (a JSON error shows its line)."""
+    if not isinstance(text, str) or not text.strip():
+        raise SceneError('Nothing to read: paste a scene, {"name": "...", "steps": [ ... ]}')
     try:
-        data = json.loads(text)
-    except ValueError as exc:
-        line = getattr(exc, 'lineno', None)
-        raise SceneError(f'JSON error{f" on line {line}" if line else ""}: {getattr(exc, "msg", exc)}') from None
-    validate_scene(data)
-    return data
+        values, notes = _json_values(text)
+    except json.JSONDecodeError as exc:
+        straight = text.translate(CURLY)
+        if straight == text:
+            raise _json_error(text, exc) from None
+        try:
+            values, notes = _json_values(straight)
+        except json.JSONDecodeError:
+            raise _json_error(text, exc) from None
+        notes.append('curly quotes “ ” were read as straight ones')
+    scenes: list = []
+    for value in values:
+        if isinstance(value, dict) and 'steps' not in value and isinstance(value.get('scenes'), list):
+            scenes += value['scenes']
+        elif isinstance(value, list) and value and all(isinstance(v, dict) and 'steps' in v for v in value):
+            scenes += value
+        else:
+            scenes.append(value)
+    if any(not isinstance(s, dict) for s in scenes):
+        raise SceneError('A scene must be a JSON object, {"name": "...", "steps": [ ... ]}')
+    return scenes, notes
+
+
+def clean_scene(scene: dict) -> dict:
+    """The scene as it is saved: steps in the standard shape, other keys kept."""
+    result, _errors = scene_problems(scene)
+    return {**scene, 'steps': result.get('steps', scene.get('steps'))}
+
+
+def parse_scene_text(text: str) -> dict:
+    """Pasted text holding one scene → that scene (checked). Raises SceneError naming every problem."""
+    scenes, _notes = parse_scenes_text(text)
+    if len(scenes) != 1:
+        raise SceneError(f'This holds {len(scenes)} scenes; open them one at a time (Split)')
+    validate_scene(scenes[0])
+    return scenes[0]
 
 
 def save_scene_file(name: str, text: str, overwrite: bool = True) -> Path:
-    """Validate and write a scene file (UTF-8, pretty-printed as given)."""
+    """Validate and write a scene file (UTF-8). Text that needed cleaning up (fences, words around the
+    JSON, curly quotes, steps in another shape) is saved as clean, standard JSON; else as given."""
     path = _scene_path(name)
-    parse_scene_text(text)
+    scenes, notes = parse_scenes_text(text)
+    if len(scenes) != 1:
+        raise SceneError(f'This holds {len(scenes)} scenes; open them one at a time (Split)')
+    checked = validate_scene(scenes[0])
+    if notes or checked['reshaped']:
+        text = json.dumps(clean_scene(scenes[0]), indent=2, ensure_ascii=False)
     if len(text.encode('utf-8')) > MAX_SCENE_BYTES:
         raise SceneError('Scene file is too large')
     if path.exists() and not overwrite:

@@ -68,6 +68,8 @@ Everything below has passed the automated tests with stand-in devices. None of i
 - [ ] A broken scene (delete a bracket) shows the JSON error and its line number, and cannot be saved.
 - [ ] *Write with AI*: describe a scene in plain words and press *Write it* (needs Open WebUI from Settings → Session). Check the step list *in plain words*, then save. Try asking for several at once ("three warm-ups, each different"): *Save all*. **Report** which model you used and whether it needed fixes.
 - [ ] *Copy instructions for any AI*: paste into Claude or ChatGPT, paste its answer into the editor: it should check as *ready to play*.
+- [ ] Ask an AI chat for a scene, copy its whole answer (fences and all) and press *Paste AI answer*: it opens as clean JSON. Break it (delete a comma): the check shows the line with a ^; *Copy for the AI*, paste into the chat, paste its fix back. Ask for three scenes at once and paste: a list with *Save all*.
+- [ ] *Write it* with your Qwen, and watch the graphics card (Task Manager → Performance → GPU): press *Stop* while it is writing; within a few seconds the card goes idle and Qwen still answers in Open WebUI. Then set *Stop after* to 15 s and write again: it stops by itself and the card goes idle. The Activity log shows what was sent and how it ended.
 
 ## 7. Headless
 

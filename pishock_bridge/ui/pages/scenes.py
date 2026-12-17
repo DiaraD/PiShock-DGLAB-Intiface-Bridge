@@ -10,10 +10,12 @@ import sys
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-from ...hub.scenes import (SceneError, delete_scene_file, list_scene_files, load_scene_file, parse_scene_text,
+from ...hub.scene_ai import DEFAULT_MAX_TOKENS, DEFAULT_TIME_LIMIT_S
+from ...hub.scenes import (SceneError, clean_scene, delete_scene_file, list_scene_files, load_scene_file,
+                           parse_scenes_text, scene_problems,
                            read_scene_text, save_scene_file, scenes_directory, validate_scene)
 from ..theme import C, F, S
-from ..widgets import Card, Chip
+from ..widgets import Card, Chip, Stepper
 from .base import Page, wrap_label
 
 EXAMPLE_NOTE = ('Replace the output IDs (Control page → Copy IDs) and allow external control for those '
@@ -173,6 +175,8 @@ class ScenesPage(Page):
         self.file_name = tk.StringVar(value='')
         ttk.Entry(top, textvariable=self.file_name, width=24).pack(side='left', padx=(S(8), S(12)))
         ttk.Button(top, text='New', style='Small.TButton', command=self.new).pack(side='left')
+        ttk.Button(top, text='Paste AI answer', style='Small.TButton', command=self.paste_answer).pack(
+            side='left', padx=(S(6), 0))
         for text, command in (('Save & play', self.save_and_play), ('Save', self.save)):
             ttk.Button(top, text=text, style='Accent.TButton' if text == 'Save' else 'TButton',
                        command=command).pack(side='right', padx=(S(6), 0))
@@ -195,6 +199,19 @@ class ScenesPage(Page):
         self.text.pack(fill='x')
         self.text.bind('<KeyRelease>', lambda e: self._schedule_check())
         self.check = wrap_label(editor.body, '', style='Small.Card.TLabel', fill='x', pady=(S(6), 0))
+        fixes = tk.Frame(editor.body, bg=C.surface)
+        fixes.pack(fill='x', pady=(S(4), 0))
+        self.copy_error_button = ttk.Button(fixes, text='Copy for the AI', style='Small.TButton',
+                                            command=self.copy_error, state='disabled')
+        self.copy_error_button.pack(side='left')
+        self.split_button = ttk.Button(fixes, text='Split', style='Small.TButton', command=self.split,
+                                       state='disabled')
+        self.split_button.pack(side='left', padx=(S(6), 0))
+        tk.Label(fixes, text='Copy for the AI: the problem and the lines it is on, ready to paste back into the '
+                             'chat that wrote the scene.', bg=C.surface, fg=C.faint, font=F.small,
+                 anchor='w').pack(side='left', padx=(S(8), 0))
+        self._problem = ''
+        self._pasted_scenes: list[dict] = []
         tk.Label(editor.body, text='In plain words', bg=C.surface, fg=C.faint, font=F.small, anchor='w').pack(
             fill='x', pady=(S(8), 0))
         self.steps_view = tk.Label(editor.body, text='', bg=C.surface, fg=C.text, font=F.small, justify='left',
@@ -224,12 +241,29 @@ class ScenesPage(Page):
         ttk.Entry(row, textvariable=self.ai_model, width=24).pack(side='left', padx=(S(6), S(12)))
         self.ai_button = ttk.Button(row, text='Write it', style='Accent.TButton', command=self.ai_write)
         self.ai_button.pack(side='left')
+        self.ai_stop_button = ttk.Button(row, text='Stop', command=self.ai_stop, state='disabled')
+        self.ai_stop_button.pack(side='left', padx=(S(8), 0))
         ttk.Button(row, text='Copy instructions for any AI', style='Ghost.TButton',
                    command=self.ai_copy).pack(side='left', padx=(S(8), 0))
+        limits = tk.Frame(card.body, bg=C.surface)
+        limits.pack(fill='x', pady=(S(8), 0))
+        saved = self.app.settings.scene_ai or {}
+        tk.Label(limits, text='Answer at most', bg=C.surface, fg=C.muted, font=F.small).pack(side='left')
+        self.ai_max_tokens = tk.StringVar(value=str(saved.get('max_tokens', DEFAULT_MAX_TOKENS)))
+        Stepper(limits, self.ai_max_tokens, 256, 32768, 512, unit='tokens', width=6,
+                onchange=lambda *_a: self._save_ai_limits()).pack(side='left', padx=(S(6), S(14)))
+        tk.Label(limits, text='Stop after', bg=C.surface, fg=C.muted, font=F.small).pack(side='left')
+        self.ai_timeout = tk.StringVar(value=str(saved.get('timeout_s', DEFAULT_TIME_LIMIT_S)))
+        Stepper(limits, self.ai_timeout, 15, 900, 15, unit='s', width=4,
+                onchange=lambda *_a: self._save_ai_limits()).pack(side='left', padx=(S(6), 0))
+        self._ai_cancel: threading.Event | None = None
         self.ai_status = wrap_label(card.body, 'Uses the Open WebUI server from Settings → Session. The model '
                                                 'can differ from the session Master: one good at exact JSON '
-                                                'works best. Or copy the instructions into Claude or ChatGPT and '
-                                                'paste its answer into the editor.', style='Faint.Card.TLabel',
+                                                'works best. The model stops at the token limit (thinking counts); '
+                                                'at the time limit or Stop the bridge hangs up and Open WebUI stops '
+                                                'the model, so nothing keeps running on your graphics card. Or copy '
+                                                'the instructions into Claude or ChatGPT and paste its answer into '
+                                                'the editor.', style='Faint.Card.TLabel',
                                     fill='x', pady=(S(6), 0))
         self.ai_results = tk.Frame(card.body, bg=C.surface)
         self.ai_results.pack(fill='x')
@@ -247,8 +281,31 @@ class ScenesPage(Page):
                                       'the editor below (several scenes: paste them one at a time, or use “Write it”).',
                                  foreground=C.muted)
 
+    def _ai_limits(self) -> tuple[int, int]:
+        try:
+            tokens = int(float(self.ai_max_tokens.get()))
+            seconds = int(float(self.ai_timeout.get()))
+        except ValueError:
+            return DEFAULT_MAX_TOKENS, DEFAULT_TIME_LIMIT_S
+        return min(max(tokens, 256), 32768), min(max(seconds, 15), 900)
+
+    def _save_ai_limits(self):
+        tokens, seconds = self._ai_limits()
+        saved = self.app.settings.scene_ai or {}
+        if (saved.get('max_tokens'), saved.get('timeout_s')) != (tokens, seconds):
+            self.app.settings.scene_ai = {**saved, 'max_tokens': tokens, 'timeout_s': seconds}
+            self.app.persist(push=False)
+
+    def ai_stop(self):
+        if self._ai_cancel is not None:
+            self._ai_cancel.set()
+            self.ai_status.configure(text='Stopping…', foreground=C.muted)
+
     def ai_write(self):
-        from ...hub.scene_ai import SceneAIError, openwebui_complete, write_scenes
+        import time
+        from ...hub.scene_ai import SceneAIError, instructions, openwebui_complete, write_scenes
+        if self._ai_cancel is not None:
+            return                                      # one request at a time
         description = self.ai_text.get('1.0', 'end').strip()
         session = self.app.settings.session or {}
         url, model, key = session.get('openwebui_url', ''), self.ai_model.get().strip(), self.app.session_key()
@@ -263,15 +320,39 @@ class ScenesPage(Page):
         if model != (self.app.settings.scene_ai or {}).get('model_id'):
             self.app.settings.scene_ai = {**(self.app.settings.scene_ai or {}), 'model_id': model}
             self.app.persist(push=False)
+        self._save_ai_limits()
+        max_tokens, time_limit = self._ai_limits()
         self.ai_button.configure(state='disabled')
+        self.ai_stop_button.configure(state='normal')
+        cancel = self._ai_cancel = threading.Event()
         events, hub = self.app.ui_events, self.app.hub
+        brief_size = len(instructions(hub)) + len(description)
+        hub.log(f'Write with AI: asking "{model}" ({brief_size:,} characters of instructions and description; '
+                f'answer at most {max_tokens} tokens; everything stops after {time_limit} s)', source='scene')
+        ends_at = time.monotonic() + time_limit
+
+        def progress(text):
+            events.put(('scene-ai', ('progress', text)))
+
+        def call(messages):
+            left = ends_at - time.monotonic()
+            if left < 5:
+                raise SceneAIError(f'The time limit of {time_limit} s is used up')
+
+            def receiving(seconds, tokens, thinking):
+                progress(f'Receiving… {tokens} tokens so far{" (thinking)" if thinking else ""} · '
+                         f'{max(0, ends_at - time.monotonic()):.0f} s left')
+            return openwebui_complete(url, key, model, messages, timeout=left, max_tokens=max_tokens,
+                                      cancel=cancel, on_progress=receiving)
 
         def work():
+            started = time.monotonic()
             try:
-                scenes = write_scenes(hub, description, lambda messages: openwebui_complete(url, key, model, messages),
-                                      progress=lambda text: events.put(('scene-ai', ('progress', text))))
+                scenes = write_scenes(hub, description, call, progress=progress)
+                hub.log(f'Write with AI: {len(scenes)} scene(s) in {time.monotonic() - started:.0f} s', source='scene')
                 events.put(('scene-ai', ('done', scenes)))
             except SceneAIError as exc:
+                hub.log(f'Write with AI: {exc}', source='scene', level='warn')
                 events.put(('scene-ai', ('error', str(exc))))
             except Exception as exc:   # never leave the button disabled
                 events.put(('scene-ai', ('error', f'Unexpected error: {exc}')))
@@ -280,34 +361,47 @@ class ScenesPage(Page):
     def _ai_event(self, payload):
         kind, data = payload
         if kind == 'progress':
-            self.ai_status.configure(text=data, foreground=C.muted)
+            if self._ai_cancel is None or not self._ai_cancel.is_set():
+                self.ai_status.configure(text=data, foreground=C.muted)
             return
+        self._ai_cancel = None
         self.ai_button.configure(state='normal')
+        self.ai_stop_button.configure(state='disabled')
         if kind == 'error':
             self.ai_status.configure(text=f'✕ {data}', foreground=C.danger)
             return
         self.show_ai_scenes(data)
 
-    def show_ai_scenes(self, scenes: list[dict]):
+    def show_ai_scenes(self, scenes: list[dict], pasted: bool = False):
+        """Several scenes (written by Write it, or pasted): a row each, with its check, Open and Save all."""
         self.ai_scenes = scenes
         for child in self.ai_results.winfo_children():
             child.destroy()
-        if len(scenes) == 1:
+        if len(scenes) == 1 and not pasted:
             self.ai_status.configure(text='✓ Written and checked. It is in the editor below: look it over, then Save.',
                                      foreground=C.success)
             self.open_ai_scene(0)
             return
-        self.ai_status.configure(text=f'✓ {len(scenes)} scenes written and checked. Open one to look it over, or '
-                                      'save them all.', foreground=C.success)
+        broken = 0
         for i, scene in enumerate(scenes):
+            _checked, errors = scene_problems(scene)
+            broken += bool(errors)
             row = tk.Frame(self.ai_results, bg=C.surface)
             row.pack(fill='x', pady=S(2))
             ttk.Button(row, text='Open', style='Small.TButton',
                        command=lambda i=i: self.open_ai_scene(i)).pack(side='left')
-            tk.Label(row, text=f'{scene.get("name", "Untitled")} · {len(scene.get("steps", []))} steps',
-                     bg=C.surface, fg=C.text, font=F.base, anchor='w').pack(side='left', padx=(S(8), 0))
-        ttk.Button(self.ai_results, text=f'Save all {len(scenes)}', style='Accent.TButton',
-                   command=self.save_ai_scenes).pack(anchor='w', pady=(S(6), 0))
+            mark = f'✕ {len(errors)} problem{"s" if len(errors) != 1 else ""}' if errors else '✓'
+            tk.Label(row, text=f'{mark} · {scene.get("name", "Untitled")} · {len(scene.get("steps", []) or [])} steps',
+                     bg=C.surface, fg=C.danger if errors else C.text, font=F.base, anchor='w').pack(
+                side='left', padx=(S(8), 0))
+        what = 'found in the pasted text' if pasted else 'written and checked'
+        hint = (f' {broken} of them have problems: Open one to see them and copy them for the AI.' if broken
+                else ' Open one to look it over, or save them all.')
+        self.ai_status.configure(text=f'{"⚠" if broken else "✓"} {len(scenes)} scenes {what}.{hint}',
+                                 foreground=C.warning if broken else C.success)
+        ttk.Button(self.ai_results, text=f'Save all {len(scenes) - broken}' + (' that pass' if broken else ''),
+                   style='Accent.TButton', command=self.save_ai_scenes,
+                   state='normal' if len(scenes) > broken else 'disabled').pack(anchor='w', pady=(S(6), 0))
 
     def _file_name_for(self, scene: dict, taken: set[str]) -> str:
         base = re.sub(r'[^\w\- .()]', '', str(scene.get('name', 'ai-scene'))).strip(' .')[:70] or 'ai-scene'
@@ -325,6 +419,8 @@ class ScenesPage(Page):
         taken = set(list_scene_files())
         saved = []
         for scene in self.ai_scenes:
+            if scene_problems(scene)[1]:
+                continue                                 # open it to see and fix its problems
             name = self._file_name_for(scene, taken)
             try:
                 save_scene_file(name, json.dumps(scene, indent=2, ensure_ascii=False))
@@ -347,16 +443,37 @@ class ScenesPage(Page):
                 pass
         self._check_job = self.app.root.after(400, self.validate)
 
+    def _report(self, text: str, colour, problem: str = ''):
+        self.check.configure(text=text, foreground=colour)
+        self._problem = problem
+        self.copy_error_button.configure(state='normal' if problem else 'disabled')
+
     def validate(self) -> dict | None:
         """Check the editor text; show the result. Returns the scene when it is valid."""
         self._check_job = None
+        self._pasted_scenes = []
+        self.split_button.configure(state='disabled', text='Split')
         try:
-            scene = parse_scene_text(self.text.get('1.0', 'end'))
+            scenes, notes = parse_scenes_text(self.text.get('1.0', 'end'))
         except SceneError as exc:
-            self.check.configure(text=f'✕ {exc}', foreground=C.danger)
+            self._report(f'✕ {exc}', C.danger, str(exc))
             self.steps_view.configure(text='')
             return None
-        checked = validate_scene(scene)
+        if len(scenes) != 1:
+            self._pasted_scenes = scenes
+            self.split_button.configure(state='normal', text=f'Split into {len(scenes)} scenes')
+            self._report(f'This holds {len(scenes)} scenes. Split opens each on its own (or saves them all).',
+                         C.warning)
+            self.steps_view.configure(text='')
+            return None
+        scene = scenes[0]
+        checked, errors = scene_problems(scene)
+        if errors:
+            text = errors[0] if len(errors) == 1 else f'{len(errors)} problems:\n' + '\n'.join(
+                f'- {e}' for e in errors[:15])
+            self._report(f'✕ {text}', C.danger, text)
+            self._show_steps(scene)
+            return None
         self._show_steps(scene)
         problems = []
         settings = self.app.settings
@@ -369,17 +486,56 @@ class ScenesPage(Page):
         for address in sorted(checked['sensors']):
             if address not in self.app.ble_manager.devices:
                 problems.append(f'sensor {address} is not paired')
+        tidy = notes + ([f'{checked["reshaped"]} steps written in another shape'] if checked['reshaped'] else [])
+        tidy_text = f' ({"; ".join(tidy)}; Save writes it as clean JSON)' if tidy else ''
         if problems:
-            self.check.configure(text='⚠ Valid, but it will not start yet: ' + '; '.join(problems),
-                                 foreground=C.warning)
+            self._report('⚠ Valid, but it will not start yet: ' + '; '.join(problems) + tidy_text, C.warning,
+                         'Valid, but it will not start: ' + '; '.join(problems))
         else:
-            self.check.configure(text=f'✓ {checked["name"]} · {len(checked["steps"])} steps · ready to play',
-                                 foreground=C.success)
+            self._report(f'✓ {checked["name"]} · {len(checked["steps"])} steps · ready to play{tidy_text}',
+                         C.success)
         return scene
+
+    def copy_error(self):
+        """The problem as a message for the AI that wrote the scene (paste it back into that chat)."""
+        if not self._problem:
+            return
+        self.app.copy_text('The bridge\'s scene editor did not accept the scene:\n\n' + self._problem
+                           + '\n\nFix it and answer with the corrected scene JSON only. Each step is one flat '
+                             'object with "do", e.g. {"do": "set", "output": "<output id>", "level": 30}.',
+                           'Scene problem for the AI')
+
+    def paste_answer(self):
+        """Read an AI's answer from the clipboard: one scene opens cleaned up, several as a list."""
+        try:
+            text = self.app.root.clipboard_get()
+        except tk.TclError:
+            self._report('✕ The clipboard holds no text: copy the AI\'s answer first.', C.danger)
+            return
+        try:
+            scenes, _notes = parse_scenes_text(text)
+        except SceneError:
+            scenes = None
+        if scenes and len(scenes) > 1:
+            self.ai_scenes = [clean_scene(s) for s in scenes]
+            self.show_ai_scenes(self.ai_scenes, pasted=True)
+            return
+        if scenes:
+            self._load(self._file_name_for(scenes[0], set(list_scene_files())),
+                       json.dumps(clean_scene(scenes[0]), indent=2, ensure_ascii=False))
+            return
+        self.text.delete('1.0', 'end')                  # as pasted, so the error's line numbers match
+        self.text.insert('1.0', text)
+        self.validate()
+
+    def split(self):
+        if self._pasted_scenes:
+            self.ai_scenes = [clean_scene(s) for s in self._pasted_scenes]
+            self.show_ai_scenes(self.ai_scenes, pasted=True)
 
     def _show_steps(self, scene: dict | None):
         from ...hub.scene_ai import describe_steps
-        if not scene:
+        if not scene or not isinstance(scene.get('steps'), list):
             self.steps_view.configure(text='')
             return
         names = {o['id']: o['name'] for o in self.app.hub.describe_outputs()}

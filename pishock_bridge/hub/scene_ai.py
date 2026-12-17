@@ -16,37 +16,63 @@ from __future__ import annotations
 
 import json
 import re
-import urllib.error
-import urllib.request
 
 from .ids import OutputId
-from .scenes import SceneError, validate_scene
+from .scenes import SceneError, parse_scenes_text, scene_problems
 
 STEP_REFERENCE = """\
-A scene is JSON: {"name": "...", "loop": false, "steps": [ ... ]}.
-Levels and intensities are percent (0-100). Times are seconds. Any step may
-have a "label"; a step with only {"label": "x"} is a jump target.
+A scene is one JSON object:
+{"name": "Warm-up", "loop": false, "steps": [ step, step, ... ]}
 
-Steps ("do"):
-- set      {"output", "level"}                      hold a level until changed
-- ramp     {"output", "to", "seconds", "from"?}     smooth change
-- pulse    {"output", "intensity", "seconds"}       PiShock: one command (max 15 s); DG-LAB: level for that long
-- pattern  {"output", "pattern"}                    DG-LAB waveform name; null = the saved one
-- release  {"output"} or {"output": "all"}          drop this scene's level
-- wait     {"seconds"} or {"min", "max"}            fixed or random wait
-- wait_for {"event", "timeout"?, "else"?, "sensor"?, "name"?, "above"?, "below"?}
+EVERY STEP IS ONE FLAT OBJECT WITH "do" NAMING THE ACTION, and its settings beside it:
+  right: {"do": "set", "output": "OUT", "level": 30}
+  wrong: {"set": {"output": "OUT", "level": 30}}
+Levels and intensities are percent (0-100); times are seconds. Any step may also have
+"label": "name". A step with ONLY a label, {"label": "loop"}, is a jump target and needs no "do".
+OUT stands for an output ID and SENSOR for a sensor ID from the lists below.
+
+One example of every step:
+{"do": "set", "output": "OUT", "level": 30}                  hold a level until changed
+{"do": "ramp", "output": "OUT", "to": 60, "seconds": 20}     smooth change ("from": 10 optional)
+{"do": "pulse", "output": "OUT", "intensity": 40, "seconds": 1}
+    PiShock: one command (max 15 s); DG-LAB: that level for that long. The key is "intensity".
+{"do": "pattern", "output": "OUT", "pattern": "dg:TIDE"}     DG-LAB waveform; "pattern": null
+    (or leaving "pattern" out) = the waveform saved for that output
+{"do": "release", "output": "OUT"}                           drop this scene's level ("output": "all" = every one)
+{"do": "wait", "seconds": 10}                                or {"do": "wait", "min": 5, "max": 15} (random)
+{"do": "wait_for", "event": "press", "timeout": 20, "else": "too_slow"}
     Pawprint events: press, release, single, double, long, motion, still, tilt, upright
-    Civet events: squeeze, relax, level (above/below: % of the calibrated clench)
-    signal (with "name"): sent by another program
-    On timeout it jumps to the "else" label, or continues.
-- follow   {"sensor", "output", "value"?, "seconds", "in_min", "in_max", "out_min", "out_max"}
-    maps a live sensor value onto an output; Civet: "value": "level" (0-100);
-    Pawprint: acceleration 0-255 (default) or "value": "tilt" (0-100)
-- goto     {"to", "times"?}                         jump to a label (repeat "times" then fall through)
-- random   {"options": ["label", ...]} or [{"label", "weight"}]
-- light    {"color", "blink"?, "speed"?, "sensor"?}  Pawprint light: off yellow red purple blue cyan green white
-- calibrate / zero {"sensor"}                       Civet only
-- emit     {"name"} · log {"text"} · stop
+    Civet events: squeeze, relax, and level with "above" or "below" (% of the calibrated clench):
+      {"do": "wait_for", "event": "level", "above": 60, "sensor": "SENSOR", "timeout": 30}
+    "signal" with "name": sent by another program. "sensor" is optional (default: any).
+    On timeout it jumps to the "else" label; without "else" it just continues.
+{"do": "follow", "sensor": "SENSOR", "output": "OUT", "value": "level", "seconds": 60,
+ "in_min": 0, "in_max": 100, "out_min": 0, "out_max": 50}
+    maps a live sensor value onto an output for that long. Civet: "value": "level" (0-100).
+    Pawprint: "value": "tilt" (0-100), or leave "value" out for acceleration (0-255).
+{"do": "goto", "to": "loop", "times": 3}                     jump to a label; with "times", repeat that
+    often, then fall through
+{"do": "random", "options": ["a", "b"]}                      or "options": [{"label": "a", "weight": 3}, ...]
+{"do": "light", "color": "red", "blink": "yellow", "speed": "fast"}
+    Pawprint light. Colours (checked): off yellow red purple blue cyan green white.
+    "blink" and "speed" (slow, fast) are optional; "sensor" too (default: every Pawprint).
+{"do": "calibrate", "sensor": "SENSOR"} and {"do": "zero", "sensor": "SENSOR"}   Civet only
+{"do": "emit", "name": "done"}   {"do": "log", "text": "round 2"}   {"do": "stop"}
+
+A complete scene:
+{"name": "Paw game", "steps": [
+  {"do": "light", "color": "green"},
+  {"label": "round"},
+  {"do": "wait", "min": 3, "max": 8},
+  {"do": "light", "color": "red"},
+  {"do": "wait_for", "event": "press", "timeout": 3, "else": "slow"},
+  {"do": "light", "color": "green"},
+  {"do": "goto", "to": "round", "times": 9},
+  {"do": "stop"},
+  {"label": "slow"},
+  {"do": "pulse", "output": "OUT", "intensity": 20, "seconds": 1},
+  {"do": "goto", "to": "round", "times": 9}
+]}
 """
 
 RULES = """\
@@ -55,8 +81,9 @@ Rules:
 - Use only outputs marked "allowed"; others will be refused when the scene starts.
 - Keep shock pulses short and low unless the request says otherwise; never exceed what is asked.
 - Every "goto"/"else"/"random" target must be a label that exists.
-- Answer with JSON only, no explanations. For several scenes answer {"scenes": [ ... ]},
-  each with its own descriptive "name".
+- Answer with the JSON only, no explanations: one scene as the object itself; several scenes as
+  {"scenes": [ scene, scene, ... ]}, each with its own descriptive "name". A ```json fence around it
+  is fine. The bridge's editor and "Write it" both accept these forms.
 """
 
 
@@ -93,7 +120,15 @@ def instructions(hub) -> str:
 
 
 def extract(text: str) -> list[dict]:
-    """Scenes from a model's reply: a JSON object, a list, {"scenes": [...]}, with or without ``` fences."""
+    """Scenes from a model's reply: a JSON object, a list, {"scenes": [...]}, with or without ``` fences
+    and words around them (the same reader as the editor's)."""
+    if isinstance(text, str) and text.strip():
+        try:
+            scenes, _notes = parse_scenes_text(text)
+            return scenes
+        except SceneError as exc:
+            if 'JSON error' in str(exc):
+                raise SceneAIError(f'The reply is not valid JSON: {exc}') from None
     if not isinstance(text, str) or not text.strip():
         raise SceneAIError('The reply was empty')
     candidates = re.findall(r'```(?:json)?\s*(.*?)```', text, flags=re.S) or [text]
@@ -116,10 +151,9 @@ def extract(text: str) -> list[dict]:
 
 def problems(hub, scene: dict) -> list[str]:
     """Everything that would stop this scene from being saved or started."""
-    try:
-        checked = validate_scene(scene)
-    except SceneError as exc:
-        return [str(exc)]
+    checked, errors = scene_problems(scene)
+    if errors:
+        return errors
     out = []
     known = {o['id']: o for o in hub.describe_outputs()}
     for output in sorted(checked['outputs'], key=lambda o: o.public):
@@ -134,31 +168,36 @@ def problems(hub, scene: dict) -> list[str]:
     return out
 
 
-def openwebui_complete(url: str, key: str, model: str, messages: list[dict], timeout: float = 180) -> str:
-    """One non-streamed completion from Open WebUI (OpenAI-style /api/chat/completions)."""
-    body = json.dumps({'model': model, 'messages': messages, 'stream': False}).encode('utf-8')
-    request = urllib.request.Request(url.rstrip('/') + '/api/chat/completions', data=body, method='POST',
-                                     headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'})
+DEFAULT_MAX_TOKENS = 4096      # the whole answer, thinking included; a few scenes fit easily
+DEFAULT_TIME_LIMIT_S = 120     # for the whole "Write it", fixes included
+
+
+def openwebui_complete(url: str, key: str, model: str, messages: list[dict], timeout: float = DEFAULT_TIME_LIMIT_S,
+                       max_tokens: int = DEFAULT_MAX_TOKENS, cancel=None, on_progress=None) -> str:
+    """One answer from Open WebUI, streamed and limited (see model_call): the model stops at
+    ``max_tokens``; at ``timeout`` or ``cancel`` the bridge hangs up and Open WebUI stops it."""
+    from ..model_call import ModelCallError, ModelStopped, stream_chat
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            data = json.loads(response.read() or b'{}')
-    except urllib.error.HTTPError as exc:
-        raise SceneAIError(f'Open WebUI answered HTTP {exc.code}: {exc.read()[:200].decode("utf-8", "replace")}') \
-            from None
-    except urllib.error.URLError as exc:
-        raise SceneAIError(f'Could not reach Open WebUI at {url}: {exc.reason}') from None
-    except (TimeoutError, OSError, ValueError) as exc:
-        raise SceneAIError(f'Open WebUI did not answer properly: {exc}') from None
-    try:
-        return data['choices'][0]['message']['content']
-    except (KeyError, IndexError, TypeError):
-        raise SceneAIError('Unexpected answer from Open WebUI (no choices[0].message.content)') from None
+        result = stream_chat(url, key, model, messages, max_tokens=max_tokens, time_limit_s=timeout,
+                             cancel=cancel, on_progress=on_progress)
+    except ModelStopped as exc:
+        raise SceneAIError(f'The model was stopped: {exc}. Nothing keeps running on your server.') from None
+    except ModelCallError as exc:
+        raise SceneAIError(str(exc)) from None
+    if result.finish_reason == 'length':
+        raise SceneAIError(f'The model used up its limit of {max_tokens} tokens before finishing'
+                           + (' (most of it thinking)' if result.thinking else '')
+                           + '. Ask for fewer or shorter scenes, raise "at most … tokens", or use a model '
+                             'without thinking.')
+    return result.text
 
 
 def write_scenes(hub, description: str, complete, attempts: int = 3, progress=lambda text: None) -> list[dict]:
     """Ask the model, check, send problems back; returns scenes that pass every check.
 
-    ``complete(messages) -> str`` performs one model call (Open WebUI in the app, a fake in tests).
+    ``complete(messages) -> str`` performs one model call (Open WebUI in the app, a fake in tests). A call
+    that fails (time limit, Stop, token limit, server error) ends it at once: only answers that arrived
+    but had problems are sent back for a fix.
     """
     description = (description or '').strip()
     if not description:
@@ -196,8 +235,9 @@ def describe_steps(scene: dict, names: dict[str, str] | None = None) -> list[str
             return str(text)
         return names.get(public, public)
 
+    from .scenes import normalize_step
     lines = []
-    for i, step in enumerate(scene.get('steps', []), start=1):
+    for i, step in enumerate((normalize_step(st) for st in scene.get('steps', [])), start=1):
         kind = step.get('do')
         label = f' [{step["label"]}]' if step.get('label') else ''
         if kind is None:

@@ -19,6 +19,15 @@ Two ways of writing into a chat exist, depending on the Open WebUI version
 ``mode="auto"`` tries ``server`` once, checks that the message landed, and
 otherwise uses ``tree`` for the rest of the session. *Test* on the Settings
 page reports which one your server needs.
+
+Limits (so the Master never hogs the graphics card): every request carries
+``max_tokens`` (Open WebUI passes it to Ollama as ``num_predict``), and when
+the bridge stops waiting for a reply (``reply_wait_s``, a cancelled decision,
+the end of the session) it stops the generation on the server:
+``POST /api/v1/chats/{id}/runs/cancel`` (current Open WebUI), else
+``POST /api/tasks/stop/{task_id}`` for the task ids older versions return or
+list under ``GET /api/tasks/chat/{id}``. That stops every reply still running
+in the session chat, which is what is wanted: a late one is no use any more.
 """
 from __future__ import annotations
 
@@ -57,25 +66,60 @@ class OpenWebUIConductor:
         self.own: set[str] = set()        # ids the bridge wrote or whose reply it asked for
         self._lock = asyncio.Lock()       # one writer at a time (tree mode rewrites the chat)
         self.last_latency: float | None = None
+        self.max_tokens = int(getattr(cfg, "master_max_tokens", 1500) or 1500)
+        self.task_ids: list[str] = []     # older Open WebUI: ids of running replies, to stop them
+        self.stopped: list[str] = []      # what was stopped, and how (for the session log / tests)
 
     # ------------------------------------------------------------ HTTP
-    def _request(self, method: str, path: str, body: dict | None = None):
+    def _request(self, method: str, path: str, body: dict | None = None, timeout: float = 30):
         data = None if body is None else json.dumps(body).encode("utf-8")
         request = urllib.request.Request(self.base + path, data=data, method=method, headers={
             "Authorization": f"Bearer {self.key}", "Content-Type": "application/json",
             "Accept": "application/json"})
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read()[:300].decode("utf-8", "replace")
             raise ChatError(f"{method} {path}: HTTP {exc.code} {detail}") from None
         except urllib.error.URLError as exc:
             raise ChatError(f"{method} {path}: {exc.reason}") from None
+        except (TimeoutError, OSError) as exc:
+            raise ChatError(f"{method} {path}: {type(exc).__name__}: {exc}") from None
         return json.loads(raw) if raw.strip() else None
 
-    async def _call(self, method: str, path: str, body: dict | None = None):
-        return await asyncio.to_thread(self._request, method, path, body)
+    async def _call(self, method: str, path: str, body: dict | None = None, timeout: float = 30):
+        return await asyncio.to_thread(self._request, method, path, body, timeout)
+
+    def _remember_task(self, answer) -> None:
+        if isinstance(answer, dict) and isinstance(answer.get("task_id"), str):
+            self.task_ids.append(answer["task_id"])
+
+    async def stop_generation(self, reason: str) -> str | None:
+        """Stop every reply still being generated in the session chat. Returns how, or None."""
+        if not self.chat_id:
+            return None
+        how = None
+        try:
+            await self._call("POST", f"/api/v1/chats/{self.chat_id}/runs/cancel", {}, timeout=5)
+            how = "runs/cancel"
+        except ChatError:
+            ids = list(dict.fromkeys(self.task_ids))
+            if not ids:
+                try:
+                    listed = await self._call("GET", f"/api/tasks/chat/{self.chat_id}", timeout=5)
+                    ids = [t for t in (listed or {}).get("task_ids", []) if isinstance(t, str)]
+                except ChatError:
+                    ids = []
+            for task_id in ids:
+                try:
+                    await self._call("POST", f"/api/tasks/stop/{task_id}", timeout=5)
+                    how = "tasks/stop"
+                except ChatError:
+                    pass
+        self.task_ids.clear()
+        self.stopped.append(f"{reason}: {how or 'no stop endpoint answered'}")
+        return how
 
     async def _chat(self) -> dict:
         record = await self._call("GET", f"/api/v1/chats/{self.chat_id}")
@@ -178,19 +222,31 @@ class OpenWebUIConductor:
             self.seen.add(message["id"])
 
     async def decide(self, line: str) -> str | None:
-        """Write the context line, trigger the Master, return its finished reply."""
+        """Write the context line, trigger the Master, return its finished reply. If no reply is
+        finished within ``reply_wait_s`` (or the wait is cancelled or fails), the generation is
+        stopped on the server, so it doesn't keep the graphics card busy."""
         started = time.perf_counter()
-        async with self._lock:
-            assistant_id = await self._push(line)
-        deadline = time.perf_counter() + self.reply_wait_s
-        while time.perf_counter() < deadline:
-            await asyncio.sleep(self.reply_poll_s)
-            message = (await self._chat())["history"]["messages"].get(assistant_id)
-            if message and message.get("done") and (message.get("content") or message.get("error")):
-                self.seen.add(assistant_id)
-                self.last_latency = time.perf_counter() - started
-                return message.get("content") or None
-        return None
+        finished = False
+        try:
+            async with self._lock:
+                assistant_id = await self._push(line)
+            deadline = time.perf_counter() + self.reply_wait_s
+            while time.perf_counter() < deadline:
+                await asyncio.sleep(self.reply_poll_s)
+                message = (await self._chat())["history"]["messages"].get(assistant_id)
+                if message and message.get("done") and (message.get("content") or message.get("error")):
+                    finished = True
+                    self.seen.add(assistant_id)
+                    self.last_latency = time.perf_counter() - started
+                    return message.get("content") or None
+            return None
+        finally:
+            if not finished and self.chat_id:
+                why = f"no reply within {self.reply_wait_s:g} s"
+                try:
+                    await asyncio.shield(self.stop_generation(why))
+                except (asyncio.CancelledError, Exception):
+                    pass
 
     async def _push(self, line: str) -> str:
         chat = await self._chat()
@@ -201,8 +257,8 @@ class OpenWebUIConductor:
             body = {"model": self.model, "chat_id": self.chat_id, "parent_id": leaf, "id": assistant_id,
                     "user_message": {k: user[k] for k in ("id", "role", "content", "parentId", "timestamp")},
                     "messages": [{"role": "user", "content": line}], "session_id": self.session_id,
-                    "stream": False}
-            await self._call("POST", "/api/chat/completions", body)
+                    "stream": False, "max_tokens": self.max_tokens}
+            self._remember_task(await self._call("POST", "/api/chat/completions", body))
             if user["id"] in (await self._chat())["history"]["messages"]:
                 self.mode = "server"
                 self.own.update((user["id"], assistant_id))
@@ -223,10 +279,10 @@ class OpenWebUIConductor:
         history = [{"role": m["role"], "content": m.get("content", "")}
                    for m in self._path(chat, user["id"]) if m.get("content")]
         body = {"model": self.model, "chat_id": self.chat_id, "id": assistant_id, "messages": history,
-                "session_id": self.session_id, "stream": False,
+                "session_id": self.session_id, "stream": False, "max_tokens": self.max_tokens,
                 "background_tasks": {"title_generation": False, "tags_generation": False,
                                      "follow_up_generation": False}}
-        await self._call("POST", "/api/chat/completions", body)
+        self._remember_task(await self._call("POST", "/api/chat/completions", body))
         return assistant_id
 
     async def poll(self) -> list[tuple[str, str]]:
@@ -250,4 +306,5 @@ class OpenWebUIConductor:
         return out
 
     async def close(self) -> None:
-        return None
+        """The session is over: nothing of it may keep generating."""
+        await self.stop_generation("session ended")

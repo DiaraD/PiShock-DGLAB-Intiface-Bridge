@@ -1,4 +1,5 @@
 """Open WebUI conductor against a small fake Open WebUI (both write modes, the sessions folder)."""
+import asyncio
 import json
 import threading
 import time
@@ -17,8 +18,12 @@ REPLY = 'tone:praise | device:none | speak "Good."'
 class FakeOpenWebUI:
     """In-memory chats. ``server_mode`` = the server inserts ``user_message`` itself."""
     def __init__(self, server_mode: bool, reply=REPLY, reply_delay=0.05, key="sk-test", folders=True,
-                 folder_id_on_create=True):
+                 folder_id_on_create=True, runs_api=True, task_ids=False):
         self.server_mode, self.reply, self.reply_delay, self.key = server_mode, reply, reply_delay, key
+        # runs_api: current Open WebUI (POST /api/v1/chats/{id}/runs/cancel); task_ids: older versions
+        # (completions answer {"task_id"}, POST /api/tasks/stop/{id})
+        self.runs_api, self.task_ids = runs_api, task_ids
+        self.stops: list[str] = []          # every stop request, by path
         self.folders_enabled, self.folder_id_on_create = folders, folder_id_on_create
         self.chats: dict[str, dict] = {}
         self.folders: dict[str, dict] = {}
@@ -52,6 +57,10 @@ class FakeOpenWebUI:
                     if not owner.folders_enabled:
                         return self._send(403, {"detail": "folders are off"})
                     return self._send(200, [{"id": k, **v} for k, v in owner.folders.items()])
+                if self.path.startswith("/api/tasks/chat/"):
+                    if not owner.task_ids:
+                        return self._send(404, {"detail": "Not Found"})
+                    return self._send(200, {"task_ids": ["t-listed"]})
                 chat_id = self.path.rsplit("/", 1)[-1]
                 with owner.lock:
                     chat = owner.chats.get(chat_id)
@@ -80,6 +89,16 @@ class FakeOpenWebUI:
                         if body.get("folder_id"):
                             owner.chat_folder[chat_id] = body["folder_id"]
                     return self._send(200, {"id": chat_id, "chat": body["chat"], "folder_id": body.get("folder_id")})
+                if self.path.endswith("/runs/cancel"):
+                    if not owner.runs_api:
+                        return self._send(404, {"detail": "Not Found"})
+                    owner.stops.append(self.path)
+                    return self._send(200, {"status": True})
+                if self.path.startswith("/api/tasks/stop/"):
+                    if not owner.task_ids:
+                        return self._send(404, {"detail": "Not Found"})
+                    owner.stops.append(self.path)
+                    return self._send(200, {"status": True})
                 if self.path.endswith("/folder") and self.path.startswith("/api/v1/chats/"):
                     owner.chat_folder[self.path.split("/")[4]] = body["folder_id"]
                     return self._send(200, {"id": self.path.split("/")[4]})
@@ -91,6 +110,8 @@ class FakeOpenWebUI:
                 if self.path == "/api/chat/completions":
                     owner.completions.append(body)
                     owner._complete(body)
+                    if owner.task_ids:
+                        return self._send(200, {"status": True, "task_id": f"t{len(owner.completions)}"})
                     return self._send(200, {"status": True, "run_ids": ["r1"], "chat_id": body.get("chat_id")})
                 self._send(404, {"detail": "no route"})
 
@@ -228,5 +249,60 @@ async def test_without_folders_the_chat_still_starts_and_an_older_server_gets_it
         c = conductor(server)
         await c.start()
         assert server.chat_folder.get(c.chat_id) == next(iter(server.folders))
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_every_request_has_a_token_limit_and_a_reply_given_up_on_is_stopped():
+    """The Master must not keep the graphics card busy after the bridge stopped waiting for it."""
+    server = FakeOpenWebUI(True, reply=None)
+    try:
+        cfg = SessionConfig(openwebui_url=server.url, api_key="sk-test", master_model_id="master",
+                            master_max_tokens=700)
+        c = OpenWebUIConductor(cfg, reply_poll_s=0.02, reply_wait_s=0.3)
+        await c.start()
+        assert await c.decide("[bridge] anyone?") is None
+        assert server.completions[-1]["max_tokens"] == 700
+        assert server.stops == [f"/api/v1/chats/{c.chat_id}/runs/cancel"]
+        assert c.stopped == ["no reply within 0.3 s: runs/cancel"]
+        # a decision the runner cancels (its own time limit) stops the generation too
+        task = asyncio.create_task(c.decide("[bridge] again?"))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(server.stops) == 2
+        await c.close()                                      # the session's end stops whatever is left
+        assert len(server.stops) == 3 and c.stopped[-1] == "session ended: runs/cancel"
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_mode", [True, False])
+async def test_an_older_open_webui_gets_its_tasks_stopped(server_mode):
+    server = FakeOpenWebUI(server_mode, reply=None, runs_api=False, task_ids=True)
+    try:
+        c = conductor(server, reply_wait_s=0.3)
+        await c.start()
+        assert await c.decide("[bridge] anyone?") is None
+        # every task this decision started (tree mode: the server-mode try first, then the tree write)
+        assert server.stops == [f"/api/tasks/stop/t{n}" for n in range(1, len(server.completions) + 1)]
+        assert c.stopped[-1].endswith("tasks/stop")
+        await c.close()                                      # no task id left: listed by chat
+        assert server.stops[-1] == "/api/tasks/stop/t-listed"
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_a_reply_in_time_is_not_stopped():
+    server = FakeOpenWebUI(True)
+    try:
+        c = conductor(server)
+        await c.start()
+        assert await c.decide("[bridge] hello") == REPLY
+        assert server.stops == [] and c.stopped == []
     finally:
         server.close()

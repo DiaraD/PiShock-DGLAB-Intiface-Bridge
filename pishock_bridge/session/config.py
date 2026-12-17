@@ -74,6 +74,7 @@ class SessionConfig:
     require_frames: bool = True       # B1/B2 heartbeats must be arriving before a session can open
     reconnect_settle_s: float = 1.5   # ignore B2-B4 game presses this long after a button reconnects
     decision_timeout_s: float = 10.0
+    master_max_tokens: int = 1500     # the Master's longest answer (thinking counts); the model stops there
     update_every_s: float = 30.0      # also send the Master what happened when it has been quiet this long (0 = off)
     civet_cut: bool = True
 
@@ -148,6 +149,8 @@ class SessionConfig:
             problems.append("spoken_stop_words must be single words")
         if self.chat_poll_s <= 0 or self.chat_poll_s > 2:
             problems.append("chat_poll_s must be in (0, 2]")
+        if not 128 <= int(self.master_max_tokens) <= 16384:
+            problems.append("master_max_tokens must be 128..16384")
         if problems:
             raise ValueError("Session: " + "; ".join(problems))
         return self
@@ -161,7 +164,7 @@ class SessionConfig:
     # ------------------------------------------------------------ settings.json
     SAVED = ("openwebui_url", "master_model_id", "folder", "template", "buttons", "beacon", "civet",
              "pulse_intensity", "pulse_min_interval_s", "checkin_min_s", "checkin_max_s", "update_every_s",
-             "truth_window_s", "spoken_stop_words", "heard_to_master", "civet_cut")
+             "truth_window_s", "spoken_stop_words", "heard_to_master", "civet_cut", "master_max_tokens")
 
     @classmethod
     def from_settings(cls, data: dict | None) -> "SessionConfig":
