@@ -98,16 +98,44 @@ class Harness:
         self.log.marker("observation", f"{key}={value}")
 
     # ------------------------------------------------------------ links
-    async def connect(self, labels: tuple[str, ...]) -> None:
+    async def connect(self, labels: tuple[str, ...], attempts: int = 3, allow_partial: bool = False,
+                      retry_pause: float = 3.0) -> tuple[str, ...]:
+        """Connect one button at a time, each up to `attempts` times. Returns the labels connected.
+
+        With allow_partial, a button that never answers can be left out (the operator is asked);
+        otherwise it stops the test with an explanation."""
         mapping = load_buttons()
         missing = [lbl for lbl in labels if lbl not in mapping]
         if missing:
             raise SystemExit(f"No button assigned to {', '.join(missing)}. Run 'assign' first.")
+        failed: dict[str, BaseException] = {}
         for label in labels:
             link = pp.PawPrintLink(label, mapping[label], self.log, on_disconnect=self._lost)
-            self.out(f"Connecting {label} ({mapping[label]})…")
-            await link.connect()
-            self.links[label] = link
+            for attempt in range(1, attempts + 1):
+                self.out(f"Connecting {label} ({mapping[label]})…" + (f" try {attempt} of {attempts}"
+                                                                     if attempt > 1 else ""))
+                try:
+                    await link.connect()
+                    self.links[label] = link
+                    failed.pop(label, None)
+                    break
+                except Exception as exc:
+                    failed[label] = exc
+                    self.log.state(label, "connect_failed", note=f"{type(exc).__name__}: {str(exc)[:80]}")
+                    await link.close()
+                    self.out(f"  {label} did not connect ({_short(exc)})")
+                    if attempt < attempts:
+                        await asyncio.sleep(retry_pause)
+        if failed:
+            names = ", ".join(failed)
+            self.out(f"Could not connect {names}. " + CONNECT_HINT)
+            if allow_partial and self.links:
+                kept = ", ".join(self.links)
+                if await self.yes_no(f"Run the test with {kept} only?"):
+                    return tuple(self.links)
+            first = next(iter(failed.values()))
+            raise ConnectionError(f"{names} did not connect ({_short(first)})")
+        return tuple(self.links)
 
     def _lost(self, label: str) -> None:
         if not self.auto_reconnect:
@@ -334,8 +362,9 @@ def _wait_for_line(child: subprocess.Popen, needle: str, timeout: float) -> bool
 async def proc_j(h: Harness, minutes: float = 120, **_):
     labels = tuple(lbl for lbl in LABELS if lbl in load_buttons())
     h.out(f"Test j: {', '.join(labels)} in raw mode for {minutes:g} minutes (raw mode uses more power).")
+    h.out("Close the bridge app and the DG-LAB app first: a button accepts one Bluetooth connection.")
     await h.enter("Charge every button fully and unplug the chargers. When ready,")
-    await h.connect(labels)
+    labels = await h.connect(labels, allow_partial=True)
     for label in labels:
         h.links[label].log_raw_every = 50          # one raw row per 5 s per button keeps the CSV small
         await h.links[label].set_mode(pp.mode_raw(), "j raw mode")
@@ -427,7 +456,7 @@ async def run_test(test_id: str, minutes: float | None = None, out=print) -> ana
         out(f"[{test_id}] skipped. Fallback stays in force: {spec.fallback}")
         return None
     except Exception as exc:           # a failed connection or command: record it, keep the fallback
-        reason = f"{type(exc).__name__}: {str(exc)[:160]}"
+        reason = _short(exc)
         log.marker("error", reason)
         status.record(test_id, "inconclusive", f"The run stopped with an error ({reason}).", {}, str(log.path))
         out(f"[{test_id}] stopped with an error ({reason}). Fallback stays in force: {spec.fallback}")
@@ -486,6 +515,17 @@ async def assign(out=print) -> None:
         log.close()
     save_buttons(mapping)
     out("Saved: " + ", ".join(f"{k}={v}" for k, v in sorted(mapping.items())))
+
+
+CONNECT_HINT = ("A button accepts one Bluetooth connection at a time: close the bridge app and the DG-LAB app "
+                "(or switch off the powerbox) so nothing else holds it, press the button once to wake it, "
+                "keep it within a few metres, and try again.")
+
+
+def _short(exc: BaseException) -> str:
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return "timed out"
+    return f"{type(exc).__name__}: {str(exc)[:100]}" if str(exc) else type(exc).__name__
 
 
 def _friendly(exc: BaseException) -> str:

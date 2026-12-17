@@ -317,3 +317,52 @@ async def test_assign_explains_a_button_it_cannot_use(tmp_path, monkeypatch, sta
     text = "\n".join(lines)
     assert "Could not use that button" in text and "powerbox" in text
     assert "Saved: " in text and "B2" not in text.split("Saved: ")[1]
+
+
+# ---------------------------------------------------------------- connecting several buttons (test j)
+class _Flaky(_CheckClient):
+    """Fails the first N connects per address (address 'DEAD' never connects)."""
+    tries: dict = {}
+
+    def __init__(self, address, disconnected_callback=None, timeout=None):
+        super().__init__(address, disconnected_callback, timeout)
+        self.address = address
+
+    async def connect(self):
+        _Flaky.tries[self.address] = _Flaky.tries.get(self.address, 0) + 1
+        if self.address == "DEAD" or _Flaky.tries[self.address] < 2:
+            raise asyncio.TimeoutError()
+        self.is_connected = True
+
+
+def _harness(tmp_path, monkeypatch, buttons, answers=()):
+    _Flaky.tries = {}
+    monkeypatch.setattr(runner, "load_buttons", lambda: buttons)
+    monkeypatch.setattr(pp, "PawPrintLink", lambda *a, **k: pp_link_with(_Flaky, *a, **k))
+    replies = iter(answers)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(replies))
+    lines = []
+    log = runner.new_log("j")
+    return runner.Harness(log, lines.append), lines
+
+
+@pytest.mark.asyncio
+async def test_connect_retries_a_slow_button(tmp_path, monkeypatch, status_file):
+    h, lines = _harness(tmp_path, monkeypatch, {"B1": "AA", "B2": "BB"})
+    assert await h.connect(("B1", "B2"), retry_pause=0) == ("B1", "B2")
+    assert _Flaky.tries == {"AA": 2, "BB": 2}
+    assert "B1 did not connect (timed out)" in "\n".join(lines) and "try 2 of 3" in "\n".join(lines)
+    await h.close()
+
+
+@pytest.mark.asyncio
+async def test_a_button_that_never_answers_is_explained_and_can_be_left_out(tmp_path, monkeypatch, status_file):
+    h, lines = _harness(tmp_path, monkeypatch, {"B1": "AA", "B4": "DEAD"})
+    with pytest.raises(ConnectionError, match="B4 did not connect"):
+        await h.connect(("B1", "B4"), retry_pause=0)
+    text = "\n".join(lines)
+    assert _Flaky.tries["DEAD"] == 3 and "close the bridge app" in text
+    await h.close()
+    h, lines = _harness(tmp_path, monkeypatch, {"B1": "AA", "B4": "DEAD"}, answers=["y"])
+    assert await h.connect(("B1", "B4"), retry_pause=0, allow_partial=True) == ("B1",)
+    await h.close()

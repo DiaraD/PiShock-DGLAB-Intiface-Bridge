@@ -380,12 +380,18 @@ class PawPrintLink:
             await asyncio.wait_for(self.client.write_gatt_char(CHAR_WRITE, bytes(packet), response=False),
                                    timeout=3.0)
 
-    async def connect(self) -> None:
+    async def connect(self, timeout: float = 20.0) -> None:
+        target = self.address
         if self.client_factory is None:
-            from bleak import BleakClient
+            # Real Bluetooth: find the button by scanning first. On Windows a connect by bare address
+            # often times out when the device isn't in the system's cache yet.
+            from bleak import BleakClient, BleakScanner
             self.client_factory = BleakClient
-        self.client = self.client_factory(self.address, disconnected_callback=self._disconnected,
-                                          timeout=15.0)
+            found = await BleakScanner.find_device_by_address(self.address, timeout=timeout)
+            if found is None:
+                raise ConnectionError(f"{self.label} not found in {timeout:g} s of scanning")
+            target = found
+        self.client = self.client_factory(target, disconnected_callback=self._disconnected, timeout=timeout)
         await self.client.connect()
         self.response = write_with_response(self.client)
         self.log.state(self.label, "connected",
