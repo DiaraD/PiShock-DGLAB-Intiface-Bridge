@@ -175,9 +175,12 @@ def test_a_session_runs_on_the_bridge_and_b1_stops_before_any_session_code(shub)
         assert snap["state"] == "RUNNING" and snap["game"] == "Count" and snap["levels"]["estim-a"] == 25
         # B1: the hub releases everything on the main thread, in the same call
         runner.core.handle = None                       # even if the session's own code were broken
+        before = len(shub.service.stops)
         press(shub, 1)
         assert coyote_level(shub) == 0
-        assert shub.service.stops and "B1" in shub.service.stops[-1][1]
+        # the first STOP after the press is the hub's own, sent in the same call; the session's fail-safe
+        # (its code is broken here on purpose) may add a second one at any moment after it
+        assert len(shub.service.stops) > before and "B1" in shub.service.stops[before][1]
         assert shub.audio.names("stop_audio")
     finally:
         beats.stop.set()
