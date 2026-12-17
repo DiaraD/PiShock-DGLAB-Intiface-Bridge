@@ -181,7 +181,8 @@ class MainWindow:
 
     def build_ui(self):
         from .pages import (DashboardPage, PiShockPage, DGLabPage, WaveformsPage, IntifacePage, LogPage,
-                            SettingsPage, ControlPage, ScenesPage, VoicePage)
+                            SettingsPage, ControlPage, ScenesPage, VoicePage,
+                            SessionPage)
         for child in self.root.winfo_children():
             child.destroy()
         self.listeners.clear()
@@ -209,7 +210,8 @@ class MainWindow:
         for name, icon, text in (('dashboard', '◉', 'Dashboard'), ('pishock', '⚡', 'PiShock'),
                                  ('dglab', '⦿', 'DG-LAB devices'), ('waveforms', '∿', 'Waveforms'),
                                  ('intiface', '⇄', 'Intiface'), ('control', '⌘', 'Control'),
-                                 ('scenes', '▶', 'Scenes'), ('voice', '♪', 'Voice'),
+                                 ('session', '◉', 'Session'), ('scenes', '▶', 'Scenes'),
+                                 ('voice', '♪', 'Voice'),
                                  ('log', '☰', 'Activity log')):
             button = NavButton(side, icon, text, lambda n=name: self.show_page(n))
             button.pack(fill='x')
@@ -266,6 +268,7 @@ class MainWindow:
             'control': ControlPage(self, self.page_host),
             'scenes': ScenesPage(self, self.page_host),
             'voice': VoicePage(self, self.page_host),
+            'session': SessionPage(self, self.page_host),
             'log': LogPage(self, self.page_host),
             'settings': SettingsPage(self, self.page_host),
         }
@@ -275,7 +278,7 @@ class MainWindow:
 
     TITLES = {'dashboard': 'Dashboard', 'pishock': 'PiShock', 'dglab': 'DG-LAB devices',
               'waveforms': 'Waveforms', 'intiface': 'Intiface', 'control': 'Control (API · OSC)',
-              'scenes': 'Scenes', 'voice': 'Voice', 'log': 'Activity log', 'settings': 'Settings'}
+              'scenes': 'Scenes', 'voice': 'Voice', 'session': 'Session', 'log': 'Activity log', 'settings': 'Settings'}
 
     def show_page(self, name: str):
         self.page_name = name
@@ -696,6 +699,50 @@ class MainWindow:
             self._voice_installer = Installer()
         return self._voice_installer
 
+    # ------------------------------------------------------------ sessions
+    def apply_session_settings(self, **changes) -> bool:
+        """Check and save session settings (devices, roles, ceilings, rules, the Master's address)."""
+        from ..session.config import OutputRole, SessionConfig
+        candidate = {**(self.settings.session or {}), **changes}
+        try:
+            cfg = SessionConfig.from_settings(candidate)
+            problems = [p for o in cfg.outputs for p in o.validate()]
+            names = [o.name for o in cfg.outputs]
+            if len(names) != len(set(names)):
+                problems.append('two outputs have the same name')
+            if any(not str(w).strip() or ' ' in str(w).strip() for w in cfg.spoken_stop_words):
+                problems.append('the spoken safeword is one word')
+            if problems:
+                raise ValueError('; '.join(problems))
+        except (ValueError, TypeError, KeyError) as exc:
+            self.set_error(f'Not saved: {exc}')
+            return False
+        self.settings.session = candidate
+        self.clear_error()
+        return self.persist(push=False)
+
+    def session_key(self) -> str:
+        try:
+            from ..credentials import load_secret
+            return load_secret('openwebui')
+        except Exception:
+            return ''
+
+    def store_session_key(self, value: str) -> None:
+        from ..credentials import store_secret
+        store_secret('openwebui', value)
+
+    def forget_session_key(self) -> None:
+        try:
+            from ..credentials import clear_secret
+            clear_secret('openwebui')
+        except Exception:
+            pass
+
+    def session_model_ready(self) -> bool:
+        session = self.settings.session or {}
+        return bool(session.get('openwebui_url') and session.get('master_model_id') and self.session_key())
+
     def apply_play_settings(self, **changes) -> bool:
         """Validate and save speech/microphone settings; audio follows at once."""
         from ..play.config import PlayConfig
@@ -997,6 +1044,8 @@ class MainWindow:
                 self.emit('civet-run', topic, data)
             elif topic.startswith(('play.', 'hear.')):
                 self.emit('audio', topic, data)
+            elif topic.startswith('session.'):
+                self.emit('session', topic, data)
             elif topic.startswith('scene.'):
                 if topic == 'scene.error':
                     self.log(f'Scene "{data["name"]}" step {data["step"]}: {data["error"]}', source='scene',

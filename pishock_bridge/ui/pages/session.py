@@ -1,0 +1,349 @@
+"""Session page: pick a template, check what the bridge found, start, watch, stop."""
+from __future__ import annotations
+
+import tkinter as tk
+import webbrowser
+from tkinter import ttk
+
+from ...session import setup
+from ...session.template import list_templates
+from ..theme import C, F, S
+from ..widgets import Card, Segmented, Stepper, Switch, section_label
+from .base import Page, wrap_label
+
+LABELS = (("B1", "B1 — stop"), ("B2", "B2 — response"), ("B3", "B3 — pull"), ("B4", "B4 — pull"),
+          ("B6", "B6 — light"))
+NONE = "—"
+
+
+class SessionPage(Page):
+    def build(self):
+        app = self.app
+        self.found = {"buttons": [], "civets": [], "outputs": []}
+
+        # ------------------------------------------------------------ run
+        run = Card(self.body, 'Session', 'Everything runs in the bridge. The Master is asked at decision points '
+                                         'and never holds anything up.')
+        run.pack(fill='x')
+        top = ttk.Frame(run.body, style='Card.TFrame')
+        top.pack(fill='x')
+        ttk.Label(top, text='Template', style='Card.TLabel').pack(side='left')
+        self.templates = list_templates()
+        self.template = tk.StringVar(value=self._template_title((app.settings.session or {}).get('template')))
+        combo = ttk.Combobox(top, textvariable=self.template, values=[t for _i, t in self.templates],
+                             state='readonly', width=26)
+        combo.pack(side='left', padx=(S(10), 0))
+        combo.bind('<<ComboboxSelected>>', lambda e: self._save(template=self._template_id(self.template.get())))
+        self.start_button = ttk.Button(top, text='Start', style='Accent.TButton', command=self.start)
+        self.start_button.pack(side='left', padx=(S(16), 0))
+        self.open_button = ttk.Button(top, text='Open now', command=lambda: self.hotkey('open'))
+        self.open_button.pack(side='left', padx=(S(8), 0))
+        self.end_button = ttk.Button(top, text='End', command=lambda: self.hotkey('end'))
+        self.end_button.pack(side='left', padx=(S(8), 0))
+        self.chat_button = ttk.Button(run.actions, text='Open the chat', style='Ghost.TButton',
+                                      command=self.open_chat)
+        self.chat_button.pack(side='left', padx=(0, S(8)))
+        self.stop_button = ttk.Button(run.actions, text='STOP', style='Danger.TButton',
+                                      command=lambda: self.hotkey('stop'))
+        self.stop_button.pack(side='left')
+        self.state_text = tk.StringVar(value='No session.')
+        tk.Label(run.body, textvariable=self.state_text, bg=C.surface, fg=C.text, font=F.h2,
+                 anchor='w').pack(fill='x', pady=(S(12), S(2)))
+        self.detail_text = tk.StringVar(value='')
+        wrap_label(run.body, textvariable=self.detail_text, fill='x')
+        self.result_text = tk.StringVar(value='')
+        wrap_label(run.body, textvariable=self.result_text, style='Faint.Card.TLabel', fill='x', pady=(S(4), 0))
+        self.gap()
+
+        # ------------------------------------------------------------ checklist
+        check = Card(self.body, 'Checklist', 'Filled in from what the bridge knows: paired PawPrints, remembered '
+                                             'DG-LAB devices, PiShock shockers. B1, B2 and the Master are needed.')
+        check.pack(fill='x')
+        ttk.Button(check.actions, text='Refresh', style='Ghost.TButton', command=self.rescan).pack()
+        self.check_rows = ttk.Frame(check.body, style='Card.TFrame')
+        self.check_rows.pack(fill='x')
+        self.gap()
+
+        # ------------------------------------------------------------ buttons
+        buttons = Card(self.body, 'Buttons', 'Which PawPrint does what. The first guess comes from the button '
+                                             'tests, or from each PawPrint\'s colour number on the Dashboard.')
+        buttons.pack(fill='x')
+        grid = ttk.Frame(buttons.body, style='Card.TFrame')
+        grid.pack(fill='x')
+        self.button_vars: dict[str, tk.StringVar] = {}
+        self.button_combos: dict[str, ttk.Combobox] = {}
+        for row, (label, text) in enumerate(LABELS + (("civet", "Civet — edge"),)):
+            ttk.Label(grid, text=text, style='Card.TLabel', width=16).grid(row=row, column=0, sticky='w', pady=S(3))
+            var = tk.StringVar(value=NONE)
+            combo = ttk.Combobox(grid, textvariable=var, state='readonly', width=34)
+            combo.grid(row=row, column=1, sticky='w', pady=S(3))
+            combo.bind('<<ComboboxSelected>>', lambda e, k=label: self._pick_button(k))
+            self.button_vars[label], self.button_combos[label] = var, combo
+        self.gap()
+
+        # ------------------------------------------------------------ outputs
+        outs = Card(self.body, 'Outputs', 'Every output the session may drive, with the name the Master uses and '
+                                          'its ceiling. The session never goes above a ceiling.')
+        outs.pack(fill='x')
+        self.output_rows = ttk.Frame(outs.body, style='Card.TFrame')
+        self.output_rows.pack(fill='x')
+        self.gap()
+
+        # ------------------------------------------------------------ rules
+        rules = Card(self.body, 'Rules', 'The safety rules themselves are fixed; these are the numbers around them.')
+        rules.pack(fill='x')
+        saved = app.settings.session or {}
+        grid = ttk.Frame(rules.body, style='Card.TFrame')
+        grid.pack(fill='x')
+        self.rule_vars = {}
+        for row, (key, label, low, high, step, unit, default) in enumerate((
+                ('pulse_intensity', 'Pulse (default)', 0, 100, 5, '%', 10),
+                ('pulse_min_interval_s', 'Pulses at most every', 10, 120, 5, 's', 10),
+                ('checkin_min_s', 'Check-in, earliest', 30, 600, 10, 's', 90),
+                ('checkin_max_s', 'Check-in, latest', 30, 900, 10, 's', 180),
+                ('update_every_s', 'Tell the Master at least every', 0, 300, 5, 's', 30))):
+            ttk.Label(grid, text=label, style='Card.TLabel', width=28).grid(row=row, column=0, sticky='w', pady=S(3))
+            var = tk.StringVar(value=str(saved.get(key, default)))
+            self.rule_vars[key] = var
+            Stepper(grid, var, low, high, step, unit=unit, width=5,
+                    onchange=lambda *_a, k=key: self._save_rule(k)).grid(row=row, column=1, sticky='w')
+        row = ttk.Frame(rules.body, style='Card.TFrame')
+        row.pack(fill='x', pady=(S(8), 0))
+        ttk.Label(row, text='Spoken safeword', style='Card.TLabel', width=28).pack(side='left')
+        self.safeword = tk.StringVar(value=' '.join(saved.get('spoken_stop_words', ['red'])))
+        entry = ttk.Entry(row, textvariable=self.safeword, width=14)
+        entry.pack(side='left')
+        entry.bind('<FocusOut>', lambda e: self._save_safeword())
+        entry.bind('<Return>', lambda e: self._save_safeword())
+        row = ttk.Frame(rules.body, style='Card.TFrame')
+        row.pack(fill='x', pady=(S(6), 0))
+        ttk.Label(row, text='What is said goes to the Master', style='Card.TLabel', width=28).pack(side='left')
+        self.heard = tk.BooleanVar(value=saved.get('heard_to_master', True))
+        Switch(row, self.heard, command=lambda: self._save(heard_to_master=self.heard.get())).pack(side='left')
+        wrap_label(rules.body, 'Always on, whatever is set here: B1 stops everything at once; the spoken safeword, '
+                               'a stop word typed in the chat, a missed check-in or a lost B1/B2 stop; bursts '
+                               'pause. Only the participant\'s typed sentence with "continue" resumes.',
+                   style='Faint.Card.TLabel', fill='x', pady=(S(10), 0))
+
+        app.on('session', self.on_session)
+        self.rescan()
+
+    # ------------------------------------------------------------ helpers
+    def _template_title(self, template_id):
+        return next((t for i, t in self.templates if i == template_id), self.templates[0][1] if self.templates else '')
+
+    def _template_id(self, title):
+        return next((i for i, t in self.templates if t == title), 'thirty-minutes')
+
+    def _save(self, **changes) -> bool:
+        return self.app.apply_session_settings(**changes)
+
+    def _save_rule(self, key):
+        try:
+            value = float(self.rule_vars[key].get())
+        except ValueError:
+            return
+        self._save(**{key: int(value) if value.is_integer() else value})
+
+    def _save_safeword(self):
+        words = [w.lower() for w in self.safeword.get().split() if w]
+        if words:
+            self._save(spoken_stop_words=words)
+
+    def on_show(self):
+        self.rescan()
+
+    # ------------------------------------------------------------ devices
+    def rescan(self):
+        self.found = setup.discover(self.app.hub)
+        filled = setup.auto_fill(self.app.settings.session, self.found)
+        if filled != (self.app.settings.session or {}):
+            self.app.settings.session = filled
+            self.app.persist(push=False)
+        self._fill_buttons()
+        self._fill_outputs()
+        self._fill_checklist()
+        self.refresh_state()
+
+    def _choices(self, label):
+        items = self.found['civets'] if label == 'civet' else self.found['buttons']
+        return [NONE] + [f"{b['name']} ({b['id'].split(':', 1)[1]})" for b in items]
+
+    def _id_from_choice(self, label, choice):
+        items = self.found['civets'] if label == 'civet' else self.found['buttons']
+        return next((b['id'] for b in items if choice.startswith(b['name'] + ' (')), '')
+
+    def _fill_buttons(self):
+        session = self.app.settings.session or {}
+        for label, _text in LABELS + (('civet', ''),):
+            current = (session.get('civet') if label == 'civet' else session.get('beacon') if label == 'B6'
+                       else (session.get('buttons') or {}).get(label, ''))
+            choices = self._choices(label)
+            self.button_combos[label].configure(values=choices)
+            items = self.found['civets'] if label == 'civet' else self.found['buttons']
+            match = next((c for c, b in zip(choices[1:], items) if current and b['id'].lower() == current.lower()), NONE)
+            self.button_vars[label].set(match)
+
+    def _pick_button(self, label):
+        sensor = self._id_from_choice(label, self.button_vars[label].get())
+        session = dict(self.app.settings.session or {})
+        if label == 'civet':
+            self._save(civet=sensor)
+        elif label == 'B6':
+            self._save(beacon=sensor)
+        else:
+            buttons = {k: v for k, v in dict(session.get('buttons') or {}).items() if v and v != sensor}
+            if session.get('beacon') == sensor:
+                self._save(beacon='')
+            if sensor:
+                buttons[label] = sensor
+            else:
+                buttons.pop(label, None)
+            self._save(buttons=buttons)
+        self._fill_buttons()
+        self._fill_checklist()
+
+    def _fill_outputs(self):
+        for child in self.output_rows.winfo_children():
+            child.destroy()
+        outputs = (self.app.settings.session or {}).get('outputs', [])
+        live = {o['id']: o for o in self.found['outputs']}
+        if not outputs:
+            wrap_label(self.output_rows, 'No outputs known yet: connect the Powerbox, Opossum or PiShock first.',
+                       style='Faint.Card.TLabel', fill='x')
+            return
+        header = ttk.Frame(self.output_rows, style='Card.TFrame')
+        header.pack(fill='x')
+        for text, width in (('Use', 5), ('Name', 12), ('Device', 26), ('Role', 16), ('Ceiling', 14)):
+            ttk.Label(header, text=text, style='Muted.Card.TLabel', width=width).pack(side='left')
+        self.output_vars = []
+        for index, output in enumerate(outputs):
+            info = live.get(output['id'], {})
+            row = ttk.Frame(self.output_rows, style='Card.TFrame')
+            row.pack(fill='x', pady=S(2))
+            use = tk.BooleanVar(value=bool(output.get('use')) and not output.get('missing'))
+            ttk.Checkbutton(row, variable=use, command=lambda i=index, v=use: self._set_output(i, use=v.get()),
+                            width=3).pack(side='left')
+            name = tk.StringVar(value=output['name'])
+            entry = ttk.Entry(row, textvariable=name, width=12)
+            entry.pack(side='left', padx=(0, S(6)))
+            entry.bind('<FocusOut>', lambda e, i=index, v=name: self._set_output(i, name=v.get().strip().lower()))
+            device = (f"{info.get('device', '?')} {info.get('channel', '')}" if info
+                      else 'not around right now')
+            dot = '●' if info.get('connected') else '○'
+            tk.Label(row, text=f'{dot} {device}', bg=C.surface, fg=C.text if info.get('connected') else C.faint,
+                     font=F.base, width=26, anchor='w').pack(side='left')
+            Segmented(row, (('level', 'Level'), ('pulse', 'Pulse')), output.get('role', 'level'),
+                      lambda v, i=index: self._set_output(i, role=v), bg=C.surface).pack(side='left',
+                                                                                     padx=(0, S(8)))
+            ceiling = tk.StringVar(value=str(output.get('ceiling', 0)))
+            Stepper(row, ceiling, 0, 100, 5, unit='%', width=4,
+                    onchange=lambda *_a, i=index, v=ceiling: self._set_output(i, ceiling=v.get())).pack(side='left')
+            self.output_vars.append((use, name, ceiling))
+
+    def _set_output(self, index, **changes):
+        outputs = [dict(o) for o in (self.app.settings.session or {}).get('outputs', [])]
+        if not 0 <= index < len(outputs):
+            return
+        if 'ceiling' in changes:
+            try:
+                changes['ceiling'] = max(0, min(100, int(float(changes['ceiling']))))
+            except ValueError:
+                return
+        outputs[index].update(changes)
+        if self._save(outputs=outputs):
+            self._fill_checklist()
+
+    def _fill_checklist(self):
+        for child in self.check_rows.winfo_children():
+            child.destroy()
+        session = self.app.settings.session or {}
+        rows = setup.checklist(session, self.found, self.app.hub.play_status(), self.app.session_model_ready())
+        for item, ok, detail in rows:
+            line = tk.Frame(self.check_rows, bg=C.surface)
+            line.pack(fill='x', pady=S(1))
+            tk.Label(line, text='✓' if ok else '✗', bg=C.surface, fg=C.success if ok else C.danger, font=F.base,
+                     width=2).pack(side='left')
+            tk.Label(line, text=item, bg=C.surface, fg=C.text, font=F.base, width=22, anchor='w').pack(side='left')
+            tk.Label(line, text=detail, bg=C.surface, fg=C.muted, font=F.base, anchor='w').pack(side='left')
+        self.ready = all(ok for item, ok, _d in rows
+                         if item.startswith(('B1', 'B2', 'Master')))
+
+    # ------------------------------------------------------------ running
+    def start(self):
+        self.rescan()
+        if not self.ready:
+            self.app.set_error('Not ready: see the checklist (B1, B2 and the Master are needed).')
+            return
+        try:
+            self.app.hub.start_session()
+        except (ValueError, RuntimeError, LookupError) as exc:
+            self.app.set_error(str(exc))
+            return
+        self.app.clear_error()
+        self.refresh_state()
+
+    def hotkey(self, name):
+        try:
+            self.app.hub.session_hotkey(name)
+        except ConnectionError:
+            pass
+        self.refresh_state()
+
+    def open_chat(self):
+        session = self.app.hub.session
+        if session is not None and session.chat_url:
+            webbrowser.open(session.chat_url)
+
+    def on_session(self, topic, data):
+        if topic == 'session.state':
+            self.show(data)
+
+    def refresh_state(self):
+        self.show(self.app.hub.session_status())
+
+    def show(self, snap):
+        state = snap.get('state', 'NONE')
+        running = state not in ('NONE', 'ENDED')
+        self.start_button.configure(state='disabled' if running else 'normal')
+        self.open_button.configure(state='normal' if state == 'SETUP' else 'disabled')
+        self.end_button.configure(state='normal' if running else 'disabled')
+        self.stop_button.configure(state='normal' if running else 'disabled')
+        self.chat_button.configure(state='normal' if snap.get('chat_url') else 'disabled')
+        if state == 'NONE':
+            self.state_text.set('No session.')
+            self.detail_text.set('Pick a template, check the list below, then Start.')
+            self.result_text.set('')
+            return
+        clock = snap.get('session_s') or 0
+        minutes = snap.get('minutes') or 0
+        names = {'SETUP': 'Waiting to open', 'RUNNING': 'Running', 'PAUSED': 'Paused', 'STOPPED': 'STOPPED',
+                 'ENDED': 'Ended'}
+        headline = f"{names.get(state, state)} · {clock // 60:02d}:{clock % 60:02d} of {minutes:g} min"
+        if snap.get('phase_id'):
+            headline += f" · {snap['phase_id']}"
+        self.state_text.set(headline)
+        parts = []
+        if snap.get('stop_reason'):
+            parts.append(f"Stopped: {snap['stop_reason']}")
+        if snap.get('game'):
+            parts.append(f"Game {snap['game']} ({snap.get('game_left_s', 0)} s left)")
+        levels = ', '.join(f'{k} {v} %' for k, v in (snap.get('levels') or {}).items())
+        if levels:
+            parts.append(f'Levels: {levels}')
+        if snap.get('checkin_open'):
+            parts.append('Check-in open: press B2')
+        elif snap.get('next_checkin_s') is not None:
+            parts.append(f"Next check-in in {snap['next_checkin_s']} s")
+        master = 'Master: asked, answering…' if snap.get('waiting_for_master') else 'Master: idle'
+        if snap.get('latency_s'):
+            master += f" (last reply {snap['latency_s']} s)"
+        if snap.get('misses'):
+            master += f", {snap['misses']} unanswered"
+        parts.append(master)
+        if snap.get('error'):
+            parts.append(snap['error'])
+        self.detail_text.set(' · '.join(parts))
+        results = snap.get('results') or []
+        self.result_text.set('Last games: ' + ', '.join(f"{r['game']} {r['grade']}" for r in results)
+                             if results else '')

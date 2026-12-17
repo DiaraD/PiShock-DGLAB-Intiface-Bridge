@@ -95,6 +95,9 @@ class Hub:
         self.civet_results: dict[str, dict] = {}                 # address -> last test outcome
         self.save_error: str | None = None
         self.audio = None              # play.player.Player while play.enabled
+        self.session = None            # session.runner.SessionRunner while a session runs
+        self._session_watchdog = False
+        self._session_published = 0.0
         self._audio_config: dict | None = None
         self._audio_lock = threading.Lock()
 
@@ -142,18 +145,25 @@ class Hub:
         return future
 
     def release_all_external(self):
-        """Panic button: stop the scene, drop every API/OSC/scene level, and send a
+        """Panic button: stop the session and the scene, drop every API/OSC/scene/session level, and send a
         PiShock STOP to every shocker (so a pulse already running is cut too)."""
+        session = self.session
+        if session is not None:
+            try:
+                session.hotkey("stop")
+            except Exception:
+                pass
         if self.service and self.service.mixer:
             try:
                 self.pishock_stop(reason='Release all external')
             except (ConnectionError, ValueError):
                 pass
         self.stop_scene()
+        self.play_stop()
         if self.server is not None:
             for source in list(self.server.held):
                 self.server.held[source].levels.clear()
-        for source in ['scene', 'osc', 'http', *(self.server.clients if self.server else ())]:
+        for source in ['session', 'scene', 'osc', 'http', *(self.server.clients if self.server else ())]:
             self.release(source)
             self.clear_patterns(source)
         with self.lock:
@@ -162,6 +172,10 @@ class Hub:
         self.log('All external levels released; PiShock STOP sent to every connected shocker', source='hub')
 
     def shutdown(self, wait: float = 2.5):
+        session, self.session = self.session, None
+        if session is not None:
+            session.hard_stop("bridge closing")
+            session.close(wait=1.0)
         audio, self.audio = self.audio, None
         if audio is not None:
             audio.stop(wait=1.0)
@@ -172,6 +186,97 @@ class Hub:
         if self.service:
             self.service.stop()
             self.service = None
+
+    # ------------------------------------------------------------------ sessions
+    def session_config(self):
+        """The session settings with the Open WebUI key from DPAPI; raises ValueError when incomplete."""
+        from ..session.config import SessionConfig
+        cfg = SessionConfig.from_settings(self.settings.session)
+        try:
+            from ..credentials import load_secret
+            cfg.api_key = load_secret("openwebui")
+        except Exception:
+            cfg.api_key = ""
+        return cfg.validate()
+
+    def start_session(self, conductor=None, template=None, **runner_options) -> dict:
+        from ..session.runner import SessionRunner
+        from ..session.template import load_template
+        if self.session is not None and self.session.running and self.session.core.state.value != 'ENDED':
+            raise RuntimeError('A session is already running')
+        cfg = self.session_config()
+        template = template or load_template(cfg.template)
+        if conductor is None and not (cfg.openwebui_url and cfg.master_model_id and cfg.api_key):
+            raise ValueError('Set the Open WebUI address, API key and model on the Settings page')
+        for output in cfg.outputs:
+            OutputId.parse(output.id)
+        runner = SessionRunner(self, cfg, template, conductor, **runner_options)
+        self.session = runner
+        self._session_watchdog = False
+        runner.start()
+        self.log(f'Session started: {template.title}', source='session')
+        self.bus.publish('session.state', runner.snapshot())
+        return runner.snapshot()
+
+    def session_hotkey(self, name: str) -> dict:
+        if self.session is None:
+            raise ConnectionError('No session is running')
+        self.session.hotkey(name)
+        return self.session.snapshot()
+
+    def session_status(self) -> dict:
+        return self.session.snapshot() if self.session is not None else {'state': 'NONE'}
+
+    def session_level(self, output_text: str, percent) -> dict:
+        """A session's own level. The session's checklist chose this output and its ceiling (the state
+        machine clamps first), so *Allow external control* is not needed here."""
+        output = OutputId.parse(output_text)
+        if output not in self.all_outputs():
+            raise LookupError(f'No such output: {output.public}')
+        return self._apply_level(output, 'session', percent)
+
+    def session_pulse(self, output_text: str, intensity, seconds):
+        output = OutputId.parse(output_text)
+        if output.family != 'pishock':
+            raise ValueError('Pulses go to PiShock outputs')
+        return self.pishock_pulse(output, intensity, seconds)
+
+    def _session_b1(self, sensor: str, pressed: bool) -> None:
+        """B1 stops the session here, on the main thread, before the event reaches the session: no game,
+        script or Master code is between the button and the devices."""
+        session = self.session
+        if not pressed or session is None or not session.b1 or sensor.lower() != session.b1:
+            return
+        try:
+            session.hard_stop('B1 pressed')
+        except Exception:
+            pass
+
+    def _session_tick(self, now: float) -> None:
+        session = self.session
+        if session is None:
+            return
+        ended = session.core.state.value == 'ENDED'
+        dead = session.thread is not None and not session.thread.is_alive() and not ended
+        stalled = session.running and not ended and now - session.alive_at > 1.0
+        if (dead or stalled) and not self._session_watchdog:
+            self._session_watchdog = True
+            for step in (lambda: self.release('session'), lambda: self.pishock_stop(reason='session stalled'),
+                         self.play_stop):
+                try:
+                    step()
+                except Exception:
+                    pass
+            self.log('The session stopped answering: every session level released, PiShock STOP sent',
+                     source='session', level='warn')
+        elif not (dead or stalled):
+            self._session_watchdog = False
+        if now - self._session_published >= 0.5:
+            self._session_published = now
+            try:
+                self.bus.publish('session.state', session.snapshot())
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ audio (play/hear)
     # Audio runs on its own thread; nothing here waits on it, and StopAll never touches it.
@@ -238,12 +343,19 @@ class Hub:
                 raise ValueError('each line needs "text" (at most 400 characters) and may have "tone"')
         return self._player().prepare(lines, voice, takes)
 
-    def play_bank(self, action='list', voice=None) -> dict:
+    def play_bank(self, action='list', voice=None, speech=None) -> dict:
         if action == 'list':
             return self._player().bank(voice)
         if action == 'clear':
             return {'removed': self._player().clear_bank(voice)}
-        raise ValueError('"action" must be list or clear')
+        if action == 'reject':
+            return self._player().reject(None if speech is None else int(speech))
+        raise ValueError('"action" must be list, clear or reject')
+
+    def play_stop(self) -> dict:
+        """Silence: cut the line playing, drop queued lines, stop metronome and countdown. Never waits."""
+        audio = self.audio
+        return {'stopped': bool(audio is not None and audio.stop_audio())}
 
     def play_voice(self, name=None) -> dict:
         player = self._player()
@@ -467,6 +579,8 @@ class Hub:
                 info['battery'] = payload.get('battery')
             elif sub == 'button':
                 info['pressed'] = bool(payload.get('pressed'))
+                if kind == 'pawprint':
+                    self._session_b1(sensor_id(address, kind), bool(payload.get('pressed')))
             elif sub == 'motion':
                 info['moving'] = bool(payload.get('moving'))
             elif sub == 'gesture':
@@ -593,7 +707,9 @@ class Hub:
         return output
 
     def set_level(self, output_text: str, source: str, percent) -> dict:
-        output = self.check_output(output_text)
+        return self._apply_level(self.check_output(output_text), source, percent)
+
+    def _apply_level(self, output: OutputId, source: str, percent) -> dict:
         level = percent_to_level(percent)
         if output.family == 'pishock':
             if not self.service or not self.service.mixer:
@@ -836,10 +952,11 @@ class Hub:
         return {'sensitivity': sensitivity, 'adaptive': bool(adaptive)}
 
     def tick(self):
-        """Time-outs for Civet runs (call regularly from the main thread)."""
+        """Time-outs for Civet runs, the session watchdog (call regularly from the main thread)."""
         now = time.monotonic()
         for address, (kind, run) in list(self.civet_runs.items()):
             self._civet_run_events(address, kind, run.tick(now))
+        self._session_tick(now)
 
     def snapshot(self) -> dict:
         return {'version': __version__, 'outputs': self.describe_outputs(), 'sensors': self.describe_sensors(),

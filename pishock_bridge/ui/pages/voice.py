@@ -74,6 +74,8 @@ class VoicePage(Page):
         self.test_tone = Segmented(test, [(t, t) for t in TONES], 'praise', None, bg=C.surface)
         self.test_tone.pack(side='left', padx=(S(8), 0))
         ttk.Button(test, text='Speak', command=self.speak).pack(side='left', padx=(S(8), 0))
+        ttk.Button(test, text='Bad take', style='Ghost.TButton', command=self.reject).pack(side='left',
+                                                                                         padx=(S(8), 0))
         self.gap()
 
         # ------------------------------------------------------------ microphone
@@ -110,8 +112,9 @@ class VoicePage(Page):
         self.gap()
 
         # ------------------------------------------------------------ bank
-        bank = Card(self.body, 'Line bank', 'Every line said once is kept, so it plays at once next time. '
-                                            'The relay can also have lines made ahead of time.')
+        bank = Card(self.body, 'Line bank', 'Every line said once is kept, so it plays at once next time; '
+                                            'the best of its takes is played. Bad take removes the one just '
+                                            'heard and records a new one.')
         bank.pack(fill='x')
         ttk.Button(bank.actions, text='Clear', style='Ghost.TButton', command=self.clear_bank).pack()
         self.bank_text = tk.StringVar(value='')
@@ -210,6 +213,18 @@ class VoicePage(Page):
             return
         if not result.get('queued'):
             self.app.set_error('Speech is off: turn it on above (after installing the voice).')
+
+    def reject(self):
+        """The last line sounded off: delete that take; a new one is recorded."""
+        try:
+            result = self.app.hub.play_bank('reject')
+        except (ConnectionError, ValueError) as exc:
+            self.app.set_error(str(exc))
+            return
+        if result.get('rejected'):
+            self.app.log(f"Take of \"{result['text']}\" removed; recording a new one", source='play')
+        else:
+            self.app.set_error(f"Nothing to remove ({result.get('reason', 'no take')})")
 
     def on_audio(self, topic, data):
         if topic == 'hear.level':

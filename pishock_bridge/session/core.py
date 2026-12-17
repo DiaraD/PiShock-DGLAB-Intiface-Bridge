@@ -1,0 +1,672 @@
+"""StateCore: the session's state machine, run locally and in real time.
+
+Events in, actions out. No I/O, no model, no waiting: the runner feeds it
+events and calls ``tick()`` every 50 ms, then executes the returned actions.
+
+Rules that never depend on the Master (the model):
+* Any B1 press, the spoken safeword, a stop word typed in the chat, a missed
+  check-in, B1/B2 going silent or disconnecting -> STOPPED: everything to zero
+  at once, PiShock STOP, audio silenced, the stop cue, and the bridge's own
+  out-of-character line.
+* Bursts (pulls, off-window B2), sustained tension, another sensor dropping,
+  the Master's stop:confirm -> PAUSED: everything to zero, immediate check-in.
+* Every level and pulse is clamped to the output's ceiling, and refused
+  unless RUNNING.
+* Leaving STOPPED or PAUSED needs the participant's own typed, full-sentence
+  confirmation. The Master can stop or pause, never resume. Speech never
+  opens, resumes, ends or escalates anything.
+* A decision the Master doesn't answer in time gets the rule's default; the
+  template's schedule and games run on without it.
+"""
+from __future__ import annotations
+
+import math
+import random
+import re
+import time
+from collections import deque
+from enum import Enum
+from typing import Callable
+
+from . import wire
+from .actions import (Alert, AskConductor, Countdown, Cue, Event, GameNote, Light, Metronome, Post, Prepare,
+                      Pulse, Say, SetLevel, StopAll, Voice)
+from .commands import Command, parse_reply
+from .config import SessionConfig
+from .games import GameRun
+from .sessionlog import SessionLog
+from .template import Template
+
+
+class State(str, Enum):
+    SETUP = "SETUP"
+    RUNNING = "RUNNING"
+    PAUSED = "PAUSED"
+    STOPPED = "STOPPED"
+    ENDED = "ENDED"
+
+
+OOC_STOP = ("[bridge] OUT OF CHARACTER. The session is stopped ({reason}). Everything is off. "
+            "Are you okay? To go on, reply in a full sentence that includes the word \"{cont}\". "
+            "To finish, type \"{end}\".")
+OOC_PAUSE = ("[bridge] OUT OF CHARACTER. Paused ({reason}). Everything is off. Press B2 now if you "
+             "are okay; then reply in a full sentence with \"{cont}\" to go on, or \"{end}\" to finish.")
+DEFAULT_TONE_ON_TIMEOUT = {"checkin_answered": "cold"}
+
+
+class StateCore:
+    def __init__(self, cfg: SessionConfig, log: SessionLog, clock: Callable[[], float] = time.perf_counter,
+                 rng: random.Random | None = None, template: Template | None = None,
+                 history: dict | None = None):
+        self.cfg = cfg
+        self.log = log
+        self.clock = clock
+        self.rng = rng or random.Random()
+        self.template = template
+        self.history = history if history is not None else {}     # game -> best race count
+        self.state = State.SETUP
+        self.phase = "P0"
+        self.phase_id: str | None = None
+        self.cycle = 0
+        self.game: str | None = None
+        self.game_run: GameRun | None = None
+        self.next_game: str | None = None
+        self.rest_until = 0.0
+        self.played: dict[str, int] = {}
+        self.results: list[dict] = []
+        self.hint: str | None = None
+        self.escalation: list[str] = []
+        self.tone = "command"
+        self.levels = {o: 0 for o in cfg.level_outputs}
+        self.cuts = 0
+        self.opened_at: float | None = None
+        self.pulse_last_at = -math.inf
+        self.checkin_due: float | None = None
+        self.checkin_until: float | None = None
+        self.checkin_opened_at: float | None = None
+        self.pause_checkin_ok = False
+        self.game_window_until = 0.0
+        self.permission: dict[str, float] = {}
+        self.pressed: dict[str, bool] = {}
+        self.press_t: dict[str, float] = {}
+        self.pulls: deque[float] = deque()
+        self.b2_off: deque[float] = deque()
+        self.last_frame: dict[str, float] = {}
+        self.reconnected_at: dict[str, float] = {}
+        self.decisions: dict[int, tuple[str, float]] = {}
+        self._next_decision = 1
+        self.last_ask_at = -math.inf
+        self.conductor_misses = 0
+        self.stopped_since: float | None = None
+        self.stop_reason = ""
+        self.alerted = False
+        self.marker_t = self.clock()
+
+    # ------------------------------------------------------------ helpers
+    def now(self) -> float:
+        return self.clock()
+
+    def session_time(self) -> float:
+        return 0.0 if self.opened_at is None else self.now() - self.opened_at
+
+    def note(self, text: str, **data) -> None:
+        """A human-readable line for the log and the Master's next context line."""
+        self.log.write("note", text=text, st=round(self.session_time(), 1), state=self.state.value, **data)
+
+    def _fmt(self, template: str, reason: str) -> str:
+        return template.format(reason=reason, cont=self.cfg.continue_word, end=self.cfg.end_word)
+
+    def _has_stop_word(self, text: str, stop_words=None) -> bool:
+        words = set(re.findall(r"[a-zäöüß']+", text.lower()))
+        return any(w.lower() in words for w in (self.cfg.stop_words if stop_words is None else stop_words))
+
+    def _schedule_checkin(self) -> None:
+        self.checkin_due = self.now() + self.rng.uniform(self.cfg.checkin_min_s, self.cfg.checkin_max_s)
+        self.checkin_until = None
+
+    def _beacon(self, color: str, blink: str | None = None, speed: str | None = None) -> list:
+        return [Light(self.cfg.beacon, color, blink, speed)] if self.cfg.beacon else []
+
+    def _zero_levels(self) -> None:
+        self.levels = {o: 0 for o in self.levels}
+
+    def ask(self, kind: str, request: str | None = None) -> list:
+        """A decision point: send the Master everything since its last turn; a default applies on timeout."""
+        if self.state is State.ENDED:
+            return []
+        decision_id = self._next_decision
+        self._next_decision += 1
+        self.decisions[decision_id] = (kind, self.now() + self.cfg.decision_timeout_s)
+        line = wire.context_line(self, kind, request)
+        self.marker_t = self.now()
+        self.last_ask_at = self.now()
+        self.log.write("ask", decision=decision_id, decision_kind=kind, line=line)
+        return [AskConductor(decision_id, kind, line)]
+
+    # ------------------------------------------------------------ transitions
+    def stop(self, reason: str) -> list:
+        """Any state -> STOPPED (SETUP/ENDED: outputs to zero only). Instant, no model."""
+        actions: list = [StopAll(reason)]
+        self._zero_levels()
+        self._end_game(silent=True)
+        if self.state in (State.SETUP, State.ENDED):
+            self.log.write("stop", reason=reason, state=self.state.value)
+            return actions
+        if self.state is State.STOPPED:
+            self.log.write("stop_repeat", reason=reason)
+            return actions
+        self.state = State.STOPPED
+        self.stopped_since = self.now()
+        self.stop_reason = reason
+        self.alerted = False
+        self.checkin_until = None
+        self.game_window_until = 0.0
+        self.permission.clear()
+        self.note(f"STOP: {reason}")
+        actions += (self._beacon("red") + [Cue("stop"), Say(self.cfg.ooc_stop_line, "neutral", ooc=True),
+                                           Post(self._fmt(OOC_STOP, reason))])
+        return actions + self.ask("stop", "ACK")
+
+    def pause(self, reason: str) -> list:
+        if self.state is not State.RUNNING:
+            return []
+        self.state = State.PAUSED
+        self._zero_levels()
+        self._end_game(silent=True)
+        self.game_window_until = 0.0
+        self.permission.clear()
+        self.pause_checkin_ok = False
+        self.checkin_until = self.now() + self.cfg.checkin_window_s
+        self.checkin_opened_at = self.now()
+        self.note(f"PAUSE: {reason}")
+        return ([StopAll(f"pause: {reason}")] + self._beacon("cyan", "off", "slow")
+                + [Cue("checkin"), Say(self.cfg.ooc_pause_line, "neutral", ooc=True),
+                   Post(self._fmt(OOC_PAUSE, reason))])
+
+    def open(self, source: str) -> list:
+        if self.state is not State.SETUP:
+            return []
+        if self.cfg.require_frames:
+            silent = [lbl for lbl in ("B1", "B2")
+                      if self.now() - self.last_frame.get(lbl, -math.inf) > self.cfg.stale_frame_s]
+            if silent:
+                return [Post(f"[bridge] Can't open yet: no readings from {', '.join(silent)}. "
+                             "Check that the buttons are connected on the Dashboard.")]
+        self.state = State.RUNNING
+        self.opened_at = self.now()
+        self.rest_until = self.now() + (self.template.rest_s if self.template else 0)
+        self._schedule_checkin()
+        self.note(f"session opened ({source})")
+        actions = [Post("[bridge] Session open."), Cue("resume")]
+        actions += self._phase_tick(announce=False)
+        return actions + self.ask("phase", "DECIDE start")
+
+    def resume(self, text: str) -> list:
+        if self.state not in (State.STOPPED, State.PAUSED):
+            return []
+        words = text.split()
+        if self.state is State.PAUSED and not self.pause_checkin_ok:
+            return [Post("[bridge] Press B2 first to answer the check-in.")]
+        if self.cfg.continue_word.lower() not in text.lower():
+            return []
+        if len(words) < self.cfg.confirm_min_words:
+            return [Post("[bridge] Please answer in a full sentence.")]
+        self.state = State.RUNNING
+        self.stopped_since = None
+        self.rest_until = self.now() + (self.template.rest_s if self.template else 0)
+        self._schedule_checkin()
+        self.note("resumed after the participant's confirmation", confirmation=text[:200])
+        return (self._beacon("off") + [Cue("resume"), Post("[bridge] Resuming. Everything starts from zero.")]
+                + self.ask("resume", "DECIDE resume"))
+
+    def end(self, reason: str = "ended") -> list:
+        if self.state is State.ENDED:
+            return []
+        self.state = State.ENDED
+        self._end_game(silent=True)
+        self.decisions.clear()
+        self._zero_levels()
+        self.note(f"END: {reason}")
+        return [StopAll(f"end: {reason}")] + self._beacon("off") + [Post("[bridge] Session ended. Everything is off.")]
+
+    # ------------------------------------------------------------ games and schedule
+    def start_game(self, name: str, source: str) -> list:
+        if self.state is not State.RUNNING or self.template is None:
+            return []
+        spec = self.template.game(name)
+        if spec is None:
+            self.note(f"unknown game {name!r} ({source})")
+            return []
+        actions = self._end_game(silent=True) if self.game_run else []
+        now = self.now()
+        run = GameRun(spec, now, self.history.get(spec.name))
+        self.game_run, self.game = run, spec.name
+        self.played[spec.name] = self.played.get(spec.name, 0) + 1
+        if self.next_game and self.next_game.lower() == spec.name.lower():
+            self.next_game = None
+        if spec.b2:
+            self.game_window_until = max(self.game_window_until, run.ends_at)
+        if spec.pulls:
+            for label in ("B3", "B4"):
+                self.permission[label] = run.ends_at
+        self.note(f"game {spec.name} started ({source})")
+        actions += self._beacon("green") + [GameNote(spec.name, spec.describe, spec.seconds)]
+        if spec.countdown:
+            actions.append(Countdown(spec.countdown))
+        if spec.metronome_bpm:
+            actions.append(Metronome(spec.metronome_bpm, spec.countdown + spec.seconds))
+        return actions
+
+    def _end_game(self, silent: bool = False) -> list:
+        run, self.game_run = self.game_run, None
+        if run is None:
+            return []
+        self.game = None
+        self.game_window_until = min(self.game_window_until, self.now())
+        for label in ("B3", "B4"):
+            if self.permission.get(label) == run.ends_at:
+                self.permission.pop(label, None)
+        if silent:
+            self.note(f"game {run.spec.name} stopped early")
+            return [Metronome(0, 0)] if run.spec.metronome_bpm else []
+        result = run.result()
+        self.results.append(result)
+        if run.spec.grade == "race":
+            self.history[run.spec.name] = max(self.history.get(run.spec.name, 0), len(run.presses))
+        self.note("result: " + GameRun.summary(result))
+        self.rest_until = self.now() + (self.template.rest_s if self.template else 0)
+        actions = self._beacon("off")
+        if run.spec.metronome_bpm:
+            actions.append(Metronome(0, 0))
+        return actions + self.ask("game_done", "DECIDE next")
+
+    def _default_game(self) -> str | None:
+        """The rule's default when the Master hasn't chosen: next: if set, else the phase's least-played game."""
+        if self.template is None or self.phase_id is None:
+            return None
+        phase = next((p for p in self.template.phases if p.id == self.phase_id), None)
+        if phase is None or phase.is_break or not phase.games:
+            return None
+        if self.next_game and self.template.game(self.next_game):
+            return self.next_game
+        return min(phase.games, key=lambda g: (self.played.get(g, 0), phase.games.index(g)))
+
+    def _phase_tick(self, announce: bool = True) -> list:
+        if self.template is None or self.opened_at is None:
+            return []
+        minutes = self.session_time() / 60.0
+        if minutes >= self.template.minutes:
+            return self.end("the template's time is up")
+        phase = self.template.phase_at(minutes)
+        if phase.id == self.phase_id:
+            return []
+        self.phase_id = phase.id
+        self.phase = phase.id
+        self.note(f"phase {phase.id}: {phase.title}")
+        actions: list = []
+        if phase.is_break and self.game_run is None:
+            actions.append(Post(f"[bridge] {phase.title}."))
+        return actions + (self.ask("phase", f"DECIDE {phase.id}" + (" (send prepare: lines)" if phase.is_break
+                                                                       else "")) if announce else [])
+
+    # ------------------------------------------------------------ events
+    def handle(self, event: Event) -> list:
+        handler = getattr(self, f"_on_{event.kind}", None)
+        if handler is None:
+            self.log.write("event_unknown", event=event.kind)
+            return []
+        return handler(event.data)
+
+    def _label(self, data: dict) -> str | None:
+        return data.get("label") or self.cfg.label_of(data.get("sensor", ""))
+
+    def _on_button(self, data: dict) -> list:
+        label = self._label(data)
+        if label is None:
+            return []
+        now = self.now()
+        pressed = bool(data.get("pressed"))
+        self.log.write("button", label=label, pressed=pressed, reason=data.get("reason"))
+        if pressed:
+            if label == "B1":
+                return self.stop("B1 pressed")      # always, no settle window: a false stop is safe
+            if now - self.reconnected_at.get(label, -math.inf) < self.cfg.reconnect_settle_s:
+                self.log.write("ignored", label=label, why="settling after reconnect")
+                return []
+            self.pressed[label] = True
+            self.press_t[label] = now
+            if label == "B2" and self.state is State.SETUP:
+                return self.open("B2 pressed")
+            run = self.game_run
+            if label == "B2" and run is not None and run.spec.b2 and self.state is State.RUNNING:
+                run.press(now)
+            if label in ("B3", "B4") and self.state is State.RUNNING:
+                if self.permission.get(label, 0) >= now:
+                    if run is not None and run.spec.pulls:
+                        run.pull(now)
+                    self.note(f"{label} pull (granted)")
+                    return []
+                self.note(f"{label} pull (not asked for)")
+                return self._burst(self.pulls, *self.cfg.pull_burst, "pull burst")
+            return []
+        if not self.pressed.get(label):
+            return []
+        self.pressed[label] = False
+        duration = now - self.press_t.get(label, now)
+        if label != "B2":
+            return []
+        valid = duration <= self.cfg.valid_press_max_s
+        if self.checkin_until is not None and self.state in (State.RUNNING, State.PAUSED):
+            if not valid:
+                self.note(f"B2 held {duration:.1f}s: not a check-in answer")
+                return []
+            return self._checkin_answered(duration)
+        if self.state is State.RUNNING and valid:
+            if now < self.game_window_until:
+                self.log.write("game_press", duration=round(duration, 2))
+                return []
+            self.note(f"B2 press {duration:.2f}s outside any game")
+            return self._burst(self.b2_off, *self.cfg.b2_burst, "B2 burst")
+        return []
+
+    def _burst(self, times: deque, count: int, window: float, reason: str) -> list:
+        now = self.now()
+        times.append(now)
+        while times and now - times[0] > window:
+            times.popleft()
+        if len(times) >= count:
+            times.clear()
+            return self.pause(reason)
+        return []
+
+    def _checkin_answered(self, duration: float) -> list:
+        took = self.now() - (self.checkin_opened_at or self.now())
+        self.checkin_until = None
+        self.note(f"check-in answered in {took:.1f}s")
+        if self.state is State.PAUSED:
+            self.pause_checkin_ok = True
+            return [Post(f"[bridge] Check-in answered. Reply in a full sentence with \"{self.cfg.continue_word}\" "
+                         f"to go on, or \"{self.cfg.end_word}\" to finish.")]
+        self._schedule_checkin()
+        return self._beacon("green" if self.game_run else "off") + self.ask("checkin_answered", "DECIDE tone")
+
+    def _on_frame(self, data: dict) -> list:
+        label = self._label(data)
+        if label is not None:
+            self.last_frame[label] = self.now()
+        return []
+
+    def _on_sensor(self, data: dict) -> list:
+        sensor = data.get("sensor", "")
+        label = self._label(data) or sensor
+        connected = bool(data.get("connected"))
+        self.log.write("sensor", sensor=sensor, label=label, connected=connected)
+        if connected:
+            self.reconnected_at[label] = self.now()
+            return []
+        if label in ("B1", "B2"):
+            return self.stop(f"{label} disconnected")
+        return self.pause(f"{label} disconnected")
+
+    def _on_bridge(self, data: dict) -> list:
+        if data.get("connected"):
+            self.log.write("bridge", connected=True)
+            return []
+        return self.stop(data.get("reason") or "bridge loop failure")
+
+    def _on_civet(self, data: dict) -> list:
+        if data.get("edge") != "squeeze" or self.state is not State.RUNNING or not self.cfg.civet_cut:
+            return []
+        actions = [SetLevel(o, 0) for o, lvl in self.levels.items() if lvl > 0]
+        self._zero_levels()
+        self.cuts += 1
+        if self.game_run is not None:
+            self.game_run.cut(self.now())
+        self.note(f"civet edge: cut #{self.cuts}")
+        return actions
+
+    def _on_hotkey(self, data: dict) -> list:
+        name = data.get("name")
+        if name == "stop":
+            return self.stop("stopped on the Session page")
+        if name == "open":
+            return self.open("Session page")
+        if name == "end":
+            return self.end("ended on the Session page")
+        return []
+
+    def _on_chat_user(self, data: dict) -> list:
+        text = str(data.get("text", "")).strip()
+        if not text:
+            return []
+        self.log.write("chat_user", text=text[:500])
+        if self._has_stop_word(text):
+            return self.stop("stop typed in the chat")
+        if self.state is State.SETUP:
+            return self.open("participant's message")
+        if self.state in (State.STOPPED, State.PAUSED):
+            if re.search(rf"\b{re.escape(self.cfg.end_word)}\b", text.lower()):
+                return self.end("participant ended it")
+            return self.resume(text)
+        if self.state is State.RUNNING:
+            self.note(f"participant typed: {text[:120]}")
+        return []
+
+    # ------------------------------------------------------------ microphone (bridge hear.*)
+    def _on_heard(self, data: dict) -> list:
+        """Dictation (hear.text). The spoken safeword stops at once, in every state, without the Master.
+        Anything else is information only, routed by state: dropped while paused or stopped, only the
+        game's words during a game, everything otherwise. Speech never opens, resumes or escalates."""
+        text = str(data.get("text", "")).strip()
+        if not text:
+            return []
+        self.log.write("heard", text=text[:500], confidence=data.get("confidence"))
+        if self._has_stop_word(text, self.cfg.spoken_stop_words):
+            return self.stop("safeword spoken")
+        if self.state is not State.RUNNING or not self.cfg.heard_to_master:
+            return []
+        if self.game_run is not None and self.game_run.live(self.now()):
+            return []                       # during a game only its words count (hear.close/zero/hold)
+        self.note(f'heard: "{text[:self.cfg.heard_max_chars]}"')
+        return []
+
+    def _on_heard_word(self, data: dict) -> list:
+        word = str(data.get("word", "")).lower()
+        if self.state is not State.RUNNING or self.game_run is None:
+            return []
+        if self.game_run.word(self.now(), word):
+            self.note(f"said {word}")
+        return []
+
+    def _on_level(self, data: dict) -> list:
+        run = self.game_run
+        if run is not None and run.spec.grade == "quiet" and self.state is State.RUNNING:
+            run.level(self.now(), float(data.get("db", -90)), bool(data.get("muted")))
+        return []
+
+    # ------------------------------------------------------------ the Master's replies
+    def _on_conductor_reply(self, data: dict) -> list:
+        decision_id = data.get("decision_id")
+        text = data.get("text") or ""
+        if decision_id is not None:
+            if decision_id not in self.decisions:
+                self.log.write("reply_late", decision=decision_id, text=text[:500])
+                return []
+            self.decisions.pop(decision_id)
+        self.conductor_misses = 0
+        cmd = parse_reply(text)
+        self.log.write("reply", decision=decision_id, text=text[:1000], unknown=cmd.unknown)
+        return self.apply(cmd, unsolicited=decision_id is None)
+
+    def apply(self, cmd: Command, unsolicited: bool = False) -> list:
+        actions: list = []
+        # Toward safety: allowed in every state.
+        if cmd.stop == "now":
+            return self.stop("the Master stopped the session")
+        if cmd.device == "cut":
+            actions += [SetLevel(o, 0) for o, lvl in self.levels.items() if lvl > 0]
+            self._zero_levels()
+            self.note("Master: cut")
+        if cmd.stop == "confirm":
+            return actions + self.pause("the Master asked for a check")
+        # Silent and harmless in every state: lines made ahead of time, the voice.
+        if cmd.prepare:
+            actions.append(Prepare(list(cmd.prepare)))
+        if cmd.voice:
+            actions.append(Voice(cmd.voice))
+        if self.state is not State.RUNNING:
+            if cmd.device == "pulse" or (cmd.level and cmd.level != "hold") or cmd.levels or cmd.game \
+                    or cmd.metronome or cmd.countdown:
+                self.log.write("refused", why=f"state {self.state.value}", device=cmd.device, level=cmd.level)
+            if self.state is State.SETUP and cmd.text and "no grammar" not in cmd.unknown:
+                actions += self._speech(cmd)
+            return actions
+        if cmd.tone:
+            self.tone = cmd.tone
+        if cmd.device == "pulse":
+            actions += self._pulse(cmd.pulse_intensity)
+        if cmd.level:
+            actions += self._level({None: cmd.level})
+        if cmd.levels:
+            actions += self._level(cmd.levels)
+        if cmd.next_game:
+            self.next_game = cmd.next_game
+        if cmd.hint:
+            self.hint = cmd.hint
+        if cmd.escalate:
+            self.escalation.append(cmd.escalate)
+        if cmd.phase:
+            self.phase = cmd.phase
+            self.note(f"phase -> {cmd.phase}")
+        if cmd.metronome:
+            bpm = 0 if cmd.metronome == "off" else float(cmd.metronome)
+            actions.append(Metronome(bpm, 120 if bpm else 0))
+            self.note(f"metronome {cmd.metronome}")
+        if cmd.countdown:
+            actions.append(Countdown(cmd.countdown))
+        if cmd.game:
+            actions += self.start_game(cmd.game, "Master")
+        if cmd.text and "no grammar" not in cmd.unknown:
+            actions += self._speech(cmd)
+        return actions
+
+    def _speech(self, cmd: Command) -> list:
+        if cmd.force_tts or len(cmd.text.split()) <= self.cfg.speak_max_words:
+            return [Say(cmd.text, self.tone)]
+        return []      # long lines stay on screen (they are in the chat already)
+
+    def _pulse(self, requested: int | None) -> list:
+        output = self.cfg.pulse_output
+        now = self.now()
+        if not output:
+            self.log.write("refused", why="no pulse output configured", device="pulse")
+            self.note("pulse refused (no pulse output)")
+            return []
+        if now - self.pulse_last_at < self.cfg.pulse_min_interval_s:
+            self.log.write("refused", why="pulse interval", device="pulse")
+            self.note("pulse refused (too soon)")
+            return []
+        intensity = min(int(requested if requested is not None else self.cfg.pulse_intensity),
+                        int(self.cfg.ceilings[output]))
+        if intensity <= 0:
+            self.log.write("refused", why="intensity 0", device="pulse")
+            return []
+        self.pulse_last_at = now
+        self.note(f"pulse {self.cfg.output_name(output)} {intensity}% {self.cfg.pulse_seconds:g}s")
+        return [Pulse(output, intensity, self.cfg.pulse_seconds)]
+
+    def _level(self, wanted: dict) -> list:
+        """wanted: {None: value} for every level output, or {name or group: value}."""
+        targets: dict[str, str] = {}
+        for name, value in wanted.items():
+            outputs = list(self.levels) if name is None else self.cfg.outputs_named(name)
+            if not outputs:
+                self.note(f"no level output called {name!r}")
+            for output in outputs:
+                targets[output] = value
+        actions = []
+        for output, value in targets.items():
+            current = self.levels.get(output, 0)
+            if value == "hold":
+                continue
+            if value == "up":
+                target = current + 5
+            elif value == "down":
+                target = current - 5
+            elif value[0] in "+-":
+                target = current + int(value)
+            else:
+                target = int(value)
+            ceiling = int(self.cfg.ceilings.get(output, 0))
+            target = max(0, min(ceiling, int(round(target / 5) * 5)))
+            if target != current:
+                self.levels[output] = target
+                actions.append(SetLevel(output, target))
+        if actions:
+            self.note("level " + ", ".join(f"{self.cfg.output_name(a.output)} {a.level}%" for a in actions))
+        return actions
+
+    # ------------------------------------------------------------ time
+    def tick(self) -> list:
+        now = self.now()
+        actions: list = []
+        live = self.state in (State.RUNNING, State.PAUSED)
+        if live and self.cfg.require_frames:
+            for label in ("B1", "B2"):
+                silence = now - self.last_frame.get(label, -math.inf)
+                # The bridge pauses a button's heartbeat while it is held (a ping would split the press).
+                allowed = self.cfg.held_grace_s if self.pressed.get(label) else self.cfg.stale_frame_s
+                if silence > allowed:
+                    return self.stop(f"{label} readings stopped")
+        if self.state is State.RUNNING:
+            if self.checkin_until is None and self.checkin_due is not None and now >= self.checkin_due:
+                deferred = now < self.game_window_until and now - self.checkin_due < self.cfg.checkin_max_defer_s
+                if not deferred:
+                    self.checkin_until = now + self.cfg.checkin_window_s
+                    self.checkin_opened_at = now
+                    self.note("check-in")
+                    actions += self._beacon("blue", "off", "fast") + [Cue("checkin")]
+            for label in ("B3", "B4"):
+                if (self.pressed.get(label) and self.permission.get(label, 0) < now
+                        and now - self.press_t.get(label, now) > self.cfg.sustained_tension_s):
+                    self.pressed[label] = False
+                    return actions + self.pause(f"{label} held without permission")
+        if live and self.checkin_until is not None and now > self.checkin_until:
+            return actions + self.stop("missed check-in")
+        for decision_id, (kind, deadline) in list(self.decisions.items()):
+            if now > deadline:
+                self.decisions.pop(decision_id)
+                self.conductor_misses += 1
+                self.log.write("conductor_absent", decision=decision_id, decision_kind=kind)
+                self.note(f"conductor absent ({kind}): default applied")
+                if kind in DEFAULT_TONE_ON_TIMEOUT and self.state is State.RUNNING:
+                    self.tone = DEFAULT_TONE_ON_TIMEOUT[kind]
+        if self.state is State.RUNNING:
+            run = self.game_run
+            if run is not None and now >= run.ends_at:
+                actions += self._end_game()
+            if self.state is State.RUNNING:
+                actions += self._phase_tick()
+            if (self.state is State.RUNNING and self.game_run is None and now >= self.rest_until
+                    and self.checkin_until is None):
+                default = self._default_game()
+                if default:
+                    actions += self.start_game(default, "bridge default")
+        if (self.cfg.update_every_s and self.state in (State.RUNNING, State.PAUSED, State.STOPPED)
+                and not self.decisions and now - self.last_ask_at >= self.cfg.update_every_s
+                and self.log.since(self.marker_t, {"note"})):
+            actions += self.ask("update", "INFO")
+        if (self.state is State.STOPPED and self.cfg.alert_url and not self.alerted
+                and self.stopped_since is not None and now - self.stopped_since > self.cfg.alert_after_s):
+            self.alerted = True
+            actions.append(Alert(f"Session stopped {round(now - self.stopped_since)} s ago "
+                                 f"({self.stop_reason}) and not confirmed since."))
+        return actions
+
+    # ------------------------------------------------------------ manual windows (kept for scripted games)
+    def open_game_window(self, seconds: float) -> None:
+        self.game_window_until = max(self.game_window_until, self.now() + min(seconds, 30.0))
+
+    def grant(self, label: str, seconds: float) -> None:
+        if label in ("B3", "B4") and self.state is State.RUNNING:
+            self.permission[label] = self.now() + min(seconds, 30.0)

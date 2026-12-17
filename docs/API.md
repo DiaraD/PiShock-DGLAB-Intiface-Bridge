@@ -52,11 +52,14 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 | `output.release` | `output`? | Drop your level on one output, or on all |
 | `pishock.stop` | `output`? | PiShock STOP (`m=e`) to that output's shocker, or to every shocker. Needs no *Allow external control*; cuts a running pulse. The reply has `stopped` {shocker: sent} |
 | `stop.all` | – | Same as *Release all external*: every API/OSC/scene level, the scene, and a PiShock STOP to every shocker |
+| `session.status` | – | The running session: `state` (`NONE`, `SETUP`, `RUNNING`, `PAUSED`, `STOPPED`, `ENDED`), `phase`, `game`, `levels` by name, `next_checkin_s`, `results`, `chat_url`, … |
+| `session.stop` | – | Stop the session at once (always allowed). Sessions are started on the Session page |
 | `play.speak` | `text`, `tone`?, `voice`? | Speak a short line (at most 400 characters). `tone`: `scold`, `praise`, `command`, `tease`, `neutral` (also `cold`/`flat` → neutral, `playful` → tease). Lines play in order; a line made before plays at once, a new one takes a moment to make. The reply has `queued` and the line's `speech` id; progress comes as `play.speaking` / `play.spoken`. With audio off: `queued: false` |
 | `play.prepare` | `lines` [{`text`, `tone`}], `voice`?, `takes`? (1–5) | Make lines ahead of time, in the background (e.g. during a break). Live lines go first. The reply has `queued` and `ready`; each finished line comes as `play.prepared` |
-| `play.bank` | `action`? (`list` or `clear`), `voice`? | Lines ready to play at once: `lines` [{`text`, `tone`, `voice`, `takes`, `seconds`}], `pending`, `bytes` |
+| `play.bank` | `action`? (`list`, `clear` or `reject`), `voice`?, `speech`? | `list`: lines ready to play at once: `lines` [{`text`, `tone`, `voice`, `takes`, `seconds`, `best_score`}], `pending`, `bytes`. `reject`: delete the take a line was played with (`speech` id, default the last line) and record a new one |
+| `play.stop` | – | Silence now: cut the line playing, drop queued lines, stop the metronome and countdown. `stop.all` does this too. Speech still works afterwards |
 | `play.voice` | `name`? | Without a name: `voices` and `current`. With one: switch to that voice |
-| `play.sound` | `name` | Cue sound: `checkin` (two-tone beep), `tick` (click), `count` (low pip). Plays at once and cuts off a line being spoken; the next line waits until it is over |
+| `play.sound` | `name` | Cue sound: `checkin` (two-tone beep), `tick` (click), `count` (low pip), `stop` (falling two-tone cut). Plays at once and cuts off a line being spoken; the next line waits until it is over |
 | `play.metronome` | `action`? (`start`, `stop`, `state`), `bpm` (20–300), `beats`? or `seconds`?, `accent_every`? | Even ticks kept by the bridge; they play under speech. Without `beats`/`seconds`: up to an hour or until stopped |
 | `play.countdown` | `action`? (`start`, `stop`), `start` (1–10), `interval_s`? (0.5–5), `voice`? (default true) | Count down to one in the voice (prepared numbers) or with the count cue; events `play.countdown` |
 | `play.mic` | `action`: `enable`, `disable` or `state` | Microphone on or off for this run; the reply has `enabled`, `running`, `muted`, `output` |
@@ -94,6 +97,8 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 | `civet.pressure` *(only if asked)* | `sensor`, `kpa`, `level`, `baseline`, `squeezing`, every 100 ms |
 | `civet.status` | `sensor`, and `battery` (%), or `recalibrate` + `reason`, or `baseline_shift` (kPa) |
 | `civet.calibrate` / `civet.test` / `civet.leak` | `sensor`, `phase`, `prompt`, `seconds_left`, `progress`, …; finally `phase: done` with the result (`calibration`; `rows` + `recommended` + `recording`; `leak` + `recording`) or `phase: failed` with `error` |
+| `session.state` *(only if asked)* | the `session.status` snapshot, twice a second while a session exists |
+| `play.stopped` | `dropped` — lines dropped by `play.stop` |
 | `play.speaking` | `id`, `text`, `tone`, `voice`, `cached` (it was ready) — a line starts playing |
 | `play.spoken` | `id`, `interrupted` (cut off by a cue), and `error` if it could not be spoken |
 | `play.prepared` | `text`, `tone`, `voice`, `takes`, `pending` (lines still to make) |

@@ -3,7 +3,7 @@
 The bridge can:
 
 - speak short lines, in a voice that sounds angry, warm or teasing as the tone asks;
-- play three cue sounds, a metronome and countdowns;
+- play four cue sounds (check-in, tick, count, stop), a metronome and countdowns;
 - write out what you say (dictation) and report how loud it is around you.
 
 The relay drives all of it over the API (`play.*` requests, `play.*` and `hear.*` events; see [API.md](API.md)).
@@ -55,8 +55,11 @@ play at once (next section). The safety rules never wait on the voice.
   Changing a tone's volume doesn't need new recordings; changing its emotion does.
 - The relay can have lines made ahead of time with `play.prepare`, e.g. during a break: the lines it expects
   for the next game, in each tone it might use.
-- Each line gets `takes` recordings (default 2). Chatterbox says a line a little differently each time, and
-  the bridge never plays the same take twice in a row, so a repeated "Good." doesn't sound copied.
+- Each line gets `takes` recordings (default 2). Chatterbox says a line a little differently each time, and now
+  and then a take is off (rushed, drawn out, a long pause, noise at the end). Each take is scored when it is made
+  and the **best take** is played (`take_choice: "vary"` alternates instead).
+- **Bad take** on the Voice page (or `play.bank` with `action: "reject"`) deletes the take you just heard and
+  records a new one.
 - Live lines always go first. Background work waits, at most for the one line being made.
 - At start the bridge prepares the numbers One to Ten (for countdowns) and a few common lines
   (`bank_on_start`).

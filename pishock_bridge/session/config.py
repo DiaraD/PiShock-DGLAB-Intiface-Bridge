@@ -1,0 +1,180 @@
+"""Session settings: the ``session`` section of the bridge's settings.json.
+
+No separate config file and no typed addresses: the Session page fills the
+devices in from what the bridge already knows (remembered DG-LAB devices,
+paired PawPrints, the civet, PiShock shockers). Every output a session may
+drive is listed with its role and its ceiling; the session clamps every write
+to that ceiling before anything reaches a device.
+
+The Open WebUI API key is not stored here: it is kept with Windows DPAPI
+(``credentials.store_secret("openwebui", ...)``), like the PiShock key.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+BUTTON_LABELS = ("B1", "B2", "B3", "B4")
+ROLES = ("level", "pulse")
+NAME = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
+
+
+@dataclass
+class OutputRole:
+    id: str                    # bridge output id, e.g. "dglab:AA:..:A" or "pishock:12:34:shock"
+    name: str                  # what the Master calls it, e.g. "estim-a", "vibe-a", "shock"
+    role: str = "level"        # level: held at a level; pulse: short pulses only
+    ceiling: int = 0           # percent; the session never goes above it
+
+    def validate(self) -> list[str]:
+        problems = []
+        if not NAME.match(self.name):
+            problems.append(f"output name {self.name!r}: lowercase letters, digits and dashes")
+        if self.role not in ROLES:
+            problems.append(f"{self.name}: role must be level or pulse")
+        if not 0 <= int(self.ceiling) <= 100:
+            problems.append(f"{self.name}: ceiling must be 0..100")
+        return problems
+
+
+@dataclass
+class SessionConfig:
+    # Open WebUI (the Master model)
+    openwebui_url: str = "http://127.0.0.1:3000"
+    api_key: str = ""                 # filled in from DPAPI at start; never saved in settings.json
+    master_model_id: str = ""
+    chat_title: str = "Session"       # set to the start date when a session starts
+    folder: str = "sessions"          # the Open WebUI folder every session chat goes into
+    chat_poll_s: float = 1.0          # how often new chat messages are read (a typed stop word lands within this)
+    template: str = "thirty-minutes"
+
+    # Devices
+    buttons: dict[str, str] = field(default_factory=dict)      # B1..B4 -> sensor id
+    beacon: str = ""                                           # B6: the light
+    civet: str = ""
+    outputs: list[OutputRole] = field(default_factory=list)
+
+    # Pulse (the Master decides when; the session enforces how much and how often)
+    pulse_intensity: int = 10         # default intensity, percent (capped by the ceiling)
+    pulse_seconds: float = 0.3        # the stop test showed 300 ms is honoured
+    pulse_min_interval_s: float = 10.0
+
+    # Rules
+    checkin_min_s: float = 90.0
+    checkin_max_s: float = 180.0
+    checkin_window_s: float = 20.0
+    checkin_max_defer_s: float = 30.0
+    valid_press_max_s: float = 3.0
+    pull_burst: tuple[int, float] = (3, 5.0)
+    b2_burst: tuple[int, float] = (3, 10.0)
+    sustained_tension_s: float = 3.0
+    stale_frame_s: float = 3.0        # B1/B2 heartbeat (~1/s): silence this long = link lost
+    held_grace_s: float = 10.0        # the heartbeat pauses while a button is held; allow this long
+    require_frames: bool = True       # B1/B2 heartbeats must be arriving before a session can open
+    reconnect_settle_s: float = 1.5   # ignore B2-B4 game presses this long after a button reconnects
+    decision_timeout_s: float = 10.0
+    update_every_s: float = 30.0      # also send the Master what happened when it has been quiet this long (0 = off)
+    civet_cut: bool = True
+
+    # Words typed into the chat
+    stop_words: list[str] = field(default_factory=lambda: ["stop", "red", "safeword"])
+    continue_word: str = "continue"
+    end_word: str = "end"
+    confirm_min_words: int = 4
+
+    # Words spoken into the microphone (hear.text)
+    spoken_stop_words: list[str] = field(default_factory=lambda: ["red"])   # stop, like B1; never resume
+    heard_to_master: bool = True
+    heard_max_chars: int = 200
+
+    # Speech: the Master's lines and the bridge's own out-of-character lines
+    speak_max_words: int = 12
+    ooc_stop_line: str = "Stopped. Everything is off. Are you with me?"
+    ooc_pause_line: str = "Pause. Everything is off. Press two if you're okay."
+
+    # Unused inside the bridge (kept so the state machine stays the same)
+    alert_url: str = ""
+    alert_after_s: float = 120.0
+    session_dir: str = ""
+
+    # ------------------------------------------------------------ derived
+    @property
+    def level_outputs(self) -> list[str]:
+        return [o.id for o in self.outputs if o.role == "level"]
+
+    @property
+    def pulse_output(self) -> str:
+        return next((o.id for o in self.outputs if o.role == "pulse" and o.ceiling > 0), "")
+
+    @property
+    def ceilings(self) -> dict[str, int]:
+        return {o.id: int(o.ceiling) for o in self.outputs}
+
+    def output_name(self, output_id: str) -> str:
+        return next((o.name for o in self.outputs if o.id == output_id), output_id)
+
+    def outputs_named(self, name: str) -> list[str]:
+        """Level outputs matching a name the Master used: exact ("estim-a") or a group ("estim")."""
+        name = name.lower()
+        exact = [o.id for o in self.outputs if o.role == "level" and o.name == name]
+        return exact or [o.id for o in self.outputs if o.role == "level" and o.name.split("-")[0] == name]
+
+    def validate(self) -> "SessionConfig":
+        problems = []
+        for label in ("B1", "B2"):
+            if not self.buttons.get(label):
+                problems.append(f"{label} is not assigned (stop and response buttons)")
+        unknown = set(self.buttons) - set(BUTTON_LABELS)
+        if unknown:
+            problems.append(f"unknown button labels: {', '.join(sorted(unknown))}")
+        used = [s for s in self.buttons.values() if s]
+        if len(used) != len(set(used)):
+            problems.append("one button is assigned twice")
+        names = [o.name for o in self.outputs]
+        if len(names) != len(set(names)):
+            problems.append("two outputs have the same name")
+        for output in self.outputs:
+            problems += output.validate()
+        if not 0 <= self.pulse_intensity <= 100:
+            problems.append("pulse_intensity must be 0..100")
+        if not 0.1 <= self.pulse_seconds <= 15:
+            problems.append("pulse_seconds must be 0.1..15")
+        if not 0 < self.checkin_min_s <= self.checkin_max_s:
+            problems.append("check-in interval must satisfy 0 < min <= max")
+        if any(not str(w).strip() or " " in str(w).strip() for w in self.spoken_stop_words):
+            problems.append("spoken_stop_words must be single words")
+        if self.chat_poll_s <= 0 or self.chat_poll_s > 2:
+            problems.append("chat_poll_s must be in (0, 2]")
+        if problems:
+            raise ValueError("Session: " + "; ".join(problems))
+        return self
+
+    def label_of(self, sensor: str) -> str | None:
+        for label, sid in self.buttons.items():
+            if sid and sid.lower() == str(sensor).lower():
+                return label
+        return None
+
+    # ------------------------------------------------------------ settings.json
+    SAVED = ("openwebui_url", "master_model_id", "folder", "template", "buttons", "beacon", "civet",
+             "pulse_intensity", "pulse_min_interval_s", "checkin_min_s", "checkin_max_s", "update_every_s",
+             "spoken_stop_words", "heard_to_master", "civet_cut")
+
+    @classmethod
+    def from_settings(cls, data: dict | None) -> "SessionConfig":
+        data = dict(data or {})
+        cfg = cls()
+        for key in cls.SAVED:
+            if key in data:
+                setattr(cfg, key, data[key])
+        cfg.buttons = {k: v for k, v in dict(cfg.buttons or {}).items() if v}
+        cfg.outputs = [OutputRole(id=o["id"], name=o["name"], role=o.get("role", "level"),
+                                  ceiling=int(o.get("ceiling", 0)))
+                       for o in data.get("outputs", []) if o.get("use", True)]
+        return cfg
+
+    def to_settings(self) -> dict:
+        data = {key: getattr(self, key) for key in self.SAVED}
+        data["outputs"] = [{"id": o.id, "name": o.name, "role": o.role, "ceiling": o.ceiling, "use": True}
+                           for o in self.outputs]
+        return data

@@ -22,6 +22,7 @@ def _fmt(step):
 class SettingsPage(Page):
     def build(self):
         app = self.app
+        self._session_card()
         timing = Card(self.body, 'PiShock timing & limits',
                       'Applied to every command sent to PiShock. Hover a name for details. Any value may be 0.')
         timing.pack(fill='x')
@@ -98,3 +99,110 @@ class SettingsPage(Page):
     def refresh_dirty(self, dirty):
         self.dirty_label.configure(text='Unsaved changes' if dirty else '')
         self.save_button.configure(style='Accent.TButton' if dirty else 'TButton')
+
+
+    # ------------------------------------------------------------ sessions: the Master in Open WebUI
+    def _session_card(self):
+        import threading
+        app = self.app
+        saved = app.settings.session or {}
+        card = Card(self.body, 'Session: the Master (Open WebUI)',
+                    'The only access a session needs. The key is kept encrypted for your Windows account.')
+        card.pack(fill='x')
+        grid = ttk.Frame(card.body, style='Card.TFrame')
+        grid.pack(fill='x')
+        grid.columnconfigure(1, weight=1)
+        self.owui_url = tk.StringVar(value=saved.get('openwebui_url', 'http://127.0.0.1:3000'))
+        self.owui_model = tk.StringVar(value=saved.get('master_model_id', ''))
+        self.owui_key = tk.StringVar(value='')
+        ttk.Label(grid, text='Open WebUI address', style='Muted.Card.TLabel').grid(row=0, column=0, sticky='w',
+                                                                                padx=(0, S(14)), pady=S(4))
+        ttk.Entry(grid, textvariable=self.owui_url).grid(row=0, column=1, sticky='ew', pady=S(4))
+        ttk.Label(grid, text='API key', style='Muted.Card.TLabel').grid(row=1, column=0, sticky='w',
+                                                                     padx=(0, S(14)), pady=S(4))
+        ttk.Entry(grid, textvariable=self.owui_key, show='•').grid(row=1, column=1, sticky='ew', pady=S(4))
+        self.owui_key_state = ttk.Label(grid, text='', style='Faint.Card.TLabel')
+        self.owui_key_state.grid(row=1, column=2, sticky='w', padx=(S(10), 0))
+        ttk.Label(grid, text='Master model ID', style='Muted.Card.TLabel').grid(row=2, column=0, sticky='w',
+                                                                             padx=(0, S(14)), pady=S(4))
+        self.owui_models = ttk.Combobox(grid, textvariable=self.owui_model, values=[])
+        self.owui_models.grid(row=2, column=1, sticky='ew', pady=S(4))
+        bar = ttk.Frame(card.body, style='Card.TFrame')
+        bar.pack(fill='x', pady=(S(10), 0))
+        ttk.Button(bar, text='Save', command=self._session_save).pack(side='left')
+        ttk.Button(bar, text='Test and list models', style='Ghost.TButton',
+                   command=lambda: threading.Thread(target=self._session_test, daemon=True).start()
+                   ).pack(side='left', padx=(S(8), 0))
+        ttk.Button(bar, text='Forget the key', style='Ghost.TButton', command=self._session_forget
+                   ).pack(side='left', padx=(S(8), 0))
+        self.owui_status = tk.StringVar(value='')
+        wrap_label(card.body, textvariable=self.owui_status, fill='x', pady=(S(8), 0))
+        wrap_label(card.body, 'Open WebUI: Settings > Account > API keys. The model ID is the one Open WebUI '
+                              'lists for your Master model. Each session gets its own chat in a "sessions" '
+                              'folder, named with its start date.', style='Faint.Card.TLabel', fill='x',
+                   pady=(S(6), 0))
+        self._session_key_badge()
+        self.gap()
+
+    def _session_key_badge(self):
+        self.owui_key_state.configure(text='saved' if self.app.session_key() else 'not saved')
+
+    def _session_save(self):
+        app = self.app
+        url = self.owui_url.get().strip().rstrip('/')
+        if url and not url.startswith(('http://', 'https://')):
+            app.set_error('The Open WebUI address starts with http:// or https://')
+            return
+        if self.owui_key.get().strip():
+            try:
+                app.store_session_key(self.owui_key.get().strip())
+            except Exception as exc:
+                app.set_error(f'The key was not saved: {exc}')
+                return
+            self.owui_key.set('')
+        app.apply_session_settings(openwebui_url=url, master_model_id=self.owui_model.get().strip())
+        self._session_key_badge()
+        self.owui_status.set('Saved.')
+
+    def _session_forget(self):
+        self.app.forget_session_key()
+        self._session_key_badge()
+        self.owui_status.set('Key removed.')
+
+    def _session_test(self):
+        """Runs on a worker thread: lists the models and checks the chosen one is there."""
+        import json
+        import urllib.error
+        import urllib.request
+        app = self.app
+        url = self.owui_url.get().strip().rstrip('/')
+        key = self.owui_key.get().strip() or app.session_key()
+        model = self.owui_model.get().strip()
+
+        def show(text, models=None):
+            def apply():
+                self.owui_status.set(text)
+                if models is not None:
+                    self.owui_models.configure(values=models)
+            app.root.after(0, apply)
+        if not url or not key:
+            show('Enter the address and the API key first.')
+            return
+        try:
+            request = urllib.request.Request(url + '/api/models', headers={'Authorization': f'Bearer {key}'})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                data = json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            show(f'Open WebUI answered HTTP {exc.code}' + (' (check the API key)' if exc.code in (401, 403) else ''))
+            return
+        except Exception as exc:
+            show(f'Open WebUI not reachable at {url}: {getattr(exc, "reason", exc)}')
+            return
+        items = data.get('data', data) if isinstance(data, dict) else data
+        models = [m.get('id') if isinstance(m, dict) else str(m) for m in items or []]
+        if model and model in models:
+            show(f'OK: {len(models)} models; "{model}" is there.', models)
+        elif model:
+            show(f'Connected, but "{model}" is not among the models: {", ".join(models[:8])}', models)
+        else:
+            show(f'Connected. Pick the Master from the {len(models)} models in the list.', models)

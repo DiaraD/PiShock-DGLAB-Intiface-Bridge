@@ -96,6 +96,9 @@ class Settings:
     # Speech, cue sounds and microphone (see pishock_bridge/play). Off unless "enabled": true.
     # Checked when audio starts, not here: a typo must switch audio off, not reset every setting.
     play: dict = field(default_factory=dict)
+    # Sessions (Session page): Open WebUI address and model, devices, roles and ceilings. The API key is
+    # kept with Windows DPAPI (credentials.store_secret("openwebui", ...)), never here.
+    session: dict = field(default_factory=dict)
 
     def validate(self) -> None:
         # v0.3.1: every value may be 0. A duration of 0 (or max shock 0 %) means
@@ -202,6 +205,8 @@ class Settings:
             raise ValueError("Invalid Pawprint settings")
         if not isinstance(self.play, dict):
             raise ValueError("Invalid play settings")
+        if not isinstance(self.session, dict):
+            raise ValueError("Invalid session settings")
 
     def model_letter(self, key: str, default: str) -> str:
         """Lovense model letter for a virtual device ("Shows as" in the app)."""

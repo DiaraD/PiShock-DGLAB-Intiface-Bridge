@@ -2,6 +2,7 @@
 available). No PiShock, Intiface or Bluetooth output is triggered: backend
 events are injected into the same queues the real workers use."""
 import queue
+import json
 import time
 from types import SimpleNamespace
 
@@ -97,7 +98,7 @@ def window(tmp_path, monkeypatch):
 def test_pages_build_and_navigate(window):
     app = window
     assert set(app.pages) == {'dashboard', 'pishock', 'dglab', 'waveforms', 'intiface', 'control', 'scenes',
-                              'voice', 'log', 'settings'}
+                              'voice', 'session', 'log', 'settings'}
     for name in app.pages:
         app.show_page(name)
         pump(app.root)
@@ -526,3 +527,72 @@ def test_voice_page_install_settings_voices_and_audio_events(window, tmp_path):
     page.speak()                                           # never raises, even without a working voice
     page.apply(enabled=False)
     assert app.hub.audio is None
+
+
+def test_session_page_fills_itself_from_the_bridge_and_runs_a_session(window, tmp_path, monkeypatch):
+    from pishock_bridge.dglab_connection import RememberedDevice
+    from pishock_bridge.dglab_output import COYOTE3
+    from pishock_bridge.dglab_pawprint import PAWPRINT
+    from pishock_bridge.session.conductor import FakeConductor
+    app = window
+    hub = app.hub
+    paws = {n: f"C0:00:00:00:01:0{n}" for n in (1, 2, 6)}
+    devices = [RememberedDevice("C0:00:00:00:00:01", COYOTE3, "Powerbox")]
+    devices += [RememberedDevice(a, PAWPRINT, f"Paw {n}") for n, a in paws.items()]
+    for device in devices:
+        hub.ble_manager.devices[device.address] = device
+        hub.dg_status[device.address] = "Connected"
+    app.settings.pawprint = {a: {"color": n} for n, a in paws.items()}
+    monkeypatch.setattr(app, "session_key", lambda: "sk-test")
+    app.show_page('session')
+    page = app.pages['session']
+    page.rescan()
+    pump(app.root)
+    session = load_settings().session
+    assert session["buttons"] == {"B1": f"pawprint:{paws[1]}", "B2": f"pawprint:{paws[2]}"}
+    assert session["beacon"] == f"pawprint:{paws[6]}"
+    assert {o["name"] for o in session["outputs"]} >= {"estim-a", "estim-b"}
+    assert page.button_vars["B1"].get().startswith("Paw 1")
+    # the Master isn't set yet: not ready
+    assert not page.ready
+    assert app.apply_session_settings(openwebui_url="http://127.0.0.1:1", master_model_id="master")
+    page.rescan()
+    assert page.ready
+    # invalid edits are refused
+    assert not app.apply_session_settings(outputs=[{"id": "dglab:x:A", "name": "Bad Name", "role": "level",
+                                                    "ceiling": 10}])
+    page._set_output(0, ceiling="45")
+    assert load_settings().session["outputs"][0]["ceiling"] == 45
+    # start (with a scripted Master), watch, stop
+    real_start = hub.start_session
+    monkeypatch.setattr(hub, "start_session", lambda **kw: real_start(conductor=FakeConductor({"*": None})))
+    page.start()
+    pump(app.root, 600)
+    assert hub.session is not None and "Waiting to open" in page.state_text.get()
+    assert str(page.stop_button["state"]) == "normal" and str(page.start_button["state"]) == "disabled"
+    page.hotkey("stop")
+    page.hotkey("end")
+    deadline = time.monotonic() + 5
+    while hub.session.thread.is_alive() and time.monotonic() < deadline:
+        pump(app.root, 50)
+    pump(app.root, 600)
+    assert "Ended" in page.state_text.get()
+
+
+def test_settings_page_session_card(window, monkeypatch):
+    app = window
+    stored = {}
+    monkeypatch.setattr(app, "store_session_key", lambda v: stored.update(key=v))
+    monkeypatch.setattr(app, "session_key", lambda: stored.get("key", ""))
+    page = app.pages['settings']
+    page.owui_url.set("http://127.0.0.1:3000/")
+    page.owui_key.set("sk-abc")
+    page.owui_model.set("masterqwen38-27b")
+    page._session_save()
+    assert stored == {"key": "sk-abc"} and page.owui_key.get() == ""
+    session = load_settings().session
+    assert session["openwebui_url"] == "http://127.0.0.1:3000" and session["master_model_id"] == "masterqwen38-27b"
+    assert "sk-abc" not in json.dumps(load_settings().session)                  # the key is never in settings.json
+    page.owui_url.set("localhost:3000")
+    page._session_save()
+    assert load_settings().session["openwebui_url"] == "http://127.0.0.1:3000"

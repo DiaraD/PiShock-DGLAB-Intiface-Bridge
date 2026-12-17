@@ -308,9 +308,11 @@ def test_shipped_cues_exist_and_differ():
         spectrum = np.abs(np.fft.rfft(samples))
         return round(len(samples) / rate, 3), int(np.argmax(spectrum) * rate / len(samples) / 50)
     signatures = {name: signature(*cues[name]) for name in CUES}
-    assert len(set(signatures.values())) == 3
+    assert len(set(signatures.values())) == 4
     durations = {name: sig[0] for name, sig in signatures.items()}
-    assert durations["tick"] < 0.05 < durations["count"] < durations["checkin"] <= 0.5
+    assert durations["tick"] < 0.05 < durations["count"] < durations["checkin"] <= 0.5 < durations["stop"]
+    pitch = {name: sig[1] for name, sig in signatures.items()}
+    assert pitch["stop"] < pitch["count"] < pitch["checkin"] < pitch["tick"]   # stop is the lowest
 
 
 # ---------------------------------------------------------------- cache, bank, voices
@@ -368,7 +370,7 @@ def test_takes_are_varied(tmp_path):
         src = tmp_path / f"src{n}.wav"
         sf.write(src, np.zeros(10, dtype=np.float32), RATE)
         cache.add("k", src, {"text": "Good.", "tone": "praise", "voice": "default"})
-    picks = [cache.pick("k").name for _ in range(30)]
+    picks = [cache.pick("k", "vary").name for _ in range(30)]
     assert all(a != b for a, b in zip(picks, picks[1:]))
     assert VoiceCache(tmp_path).takes("k") == 3                     # survives a restart
     assert cache.clear() == 1 and cache.takes("k") == 0 and VoiceCache(tmp_path).takes("k") == 0
@@ -682,6 +684,13 @@ class FakePlayer:
     def clear_bank(self, voice=None):
         return 3
 
+    def reject(self, speech_id=None):
+        return {"rejected": speech_id}
+
+    def stop_audio(self):
+        self.calls.append(("stop_audio",))
+        return True
+
     def set_voice(self, name):
         if name != "warm":
             raise ValueError("unknown voice")
@@ -782,6 +791,10 @@ def test_play_requests_through_the_api(hub, monkeypatch):
         assert reply["ok"] and reply["lines"][0]["takes"] == 2
         reply = await request(ws, type="play.bank", action="clear")
         assert reply["ok"] and reply["removed"] == 3
+        reply = await request(ws, type="play.bank", action="reject", speech=4)
+        assert reply["ok"] and reply["rejected"] == 4
+        reply = await request(ws, type="play.stop")
+        assert reply["ok"] and reply["stopped"]
         reply = await request(ws, type="play.voice")
         assert reply["ok"] and reply["current"] == "default"
         reply = await request(ws, type="play.voice", name="warm")
@@ -825,6 +838,14 @@ def test_stop_all_never_waits_on_audio(hub, monkeypatch):
     time.sleep(0.2)
 
 
+def test_release_all_external_silences_audio(hub, monkeypatch):
+    monkeypatch.setattr("pishock_bridge.play.player.Player", FakePlayer)
+    hub.settings.play = {"enabled": True}
+    hub.save()
+    hub.release_all_external()
+    assert ("stop_audio",) in hub.audio.calls
+
+
 def test_level_stream_is_quiet_unless_asked():
     from pishock_bridge.hub.server import QUIET_TOPICS, ExternalServer
     assert "hear.level" in QUIET_TOPICS
@@ -858,15 +879,23 @@ class _Cuda:
 cuda = _Cuda()
 '''
 
+STUB_PERTH = '''
+class DummyWatermarker:
+    pass
+PerthImplicitWatermarker = None      # what perth does when pkg_resources is missing
+'''
+
 STUB_CHATTERBOX = '''
 import json, os
 import numpy as np
+import perth
 LOG = os.environ["STUB_LOG"]
 class ChatterboxTTS:
     sr = 24000
     def __init__(self, device):
         self.device = device
         self.conds = "builtin"
+        self.watermarker = perth.PerthImplicitWatermarker()   # the real one does this
     @classmethod
     def from_pretrained(cls, device):
         with open(LOG, "a") as f:
@@ -893,6 +922,7 @@ def stubs(tmp_path, monkeypatch):
     (tmp_path / "chatterbox").mkdir()
     (tmp_path / "chatterbox" / "__init__.py").write_text("")
     (tmp_path / "chatterbox" / "tts.py").write_text(STUB_CHATTERBOX)
+    (tmp_path / "perth.py").write_text(STUB_PERTH)
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     monkeypatch.setenv("STUB_LOG", str(tmp_path / "log.jsonl"))
     return tmp_path
@@ -971,3 +1001,102 @@ def test_worker_reports_a_missing_engine(tmp_path):
     first = json.loads(result.stdout.splitlines()[0])
     assert first["ready"] is False
     assert "chatterbox" in first["error"].lower() or "No module" in first["error"]
+
+
+def test_worker_download_survives_the_missing_watermarker(stubs):
+    import subprocess
+    from pishock_bridge.play.player import worker_path
+    result = subprocess.run([sys.executable, str(worker_path()), "download", "--engine", "chatterbox"],
+                            capture_output=True, text=True, timeout=60)
+    assert json.loads(result.stdout.splitlines()[-1]) == {"ok": True, "chatterbox": "ok"}, result.stderr
+    assert "no-op watermarker" in result.stderr
+
+
+def test_frozen_build_runs_the_worker_from_a_stable_copy(tmp_path, monkeypatch):
+    from pishock_bridge.play import player as player_module
+    bundle = tmp_path / "_MEI123" / "pishock_bridge" / "play"
+    bundle.mkdir(parents=True)
+    (bundle / "worker.py").write_text("# v1")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "_MEI123"), raising=False)
+    monkeypatch.setattr(player_module, "voice_home", lambda: tmp_path / "voice")
+    path = player_module.worker_path()
+    assert path == tmp_path / "voice" / "runtime" / "worker.py" and path.read_text() == "# v1"
+    (bundle / "worker.py").write_text("# v2")                  # a newer .exe brings a newer worker
+    assert player_module.worker_path().read_text() == "# v2"
+    assert "_MEI" not in str(player_module.worker_path())
+
+
+# ---------------------------------------------------------------- stop, best take, reject
+def speech_like(seconds, rate=RATE, lead=0.05, tail=0.05, gap_at=None, gap=0.0):
+    """Noise bursts shaped like speech, with silence around (and optionally a pause inside)."""
+    rng = np.random.default_rng(1)
+    voiced = rng.normal(0, 0.2, int(seconds * rate)).astype(np.float32)
+    if gap_at is not None:
+        i = int(gap_at * rate)
+        voiced = np.concatenate([voiced[:i], np.zeros(int(gap * rate), np.float32), voiced[i:]])
+    return np.concatenate([np.zeros(int(lead * rate), np.float32), voiced, np.zeros(int(tail * rate), np.float32)])
+
+
+def test_take_score_prefers_a_clean_reading():
+    from pishock_bridge.play.cache import take_score
+    text = "There's the pull. That's the one."          # 33 characters: about 2.4 s
+    good = take_score(speech_like(2.4), RATE, text)
+    rushed = take_score(speech_like(1.0), RATE, text)
+    dragged = take_score(speech_like(5.5), RATE, text)
+    silent_tail = take_score(speech_like(2.4, tail=2.0), RATE, text)
+    long_pause = take_score(speech_like(2.4, gap_at=1.0, gap=1.5), RATE, text)
+    assert good < 0.2
+    assert min(rushed, dragged, silent_tail, long_pause) > good + 0.5
+    assert take_score(np.zeros(1000, np.float32), RATE, text) == 9.0
+
+
+def test_the_best_take_is_played_and_a_bad_one_can_be_rejected(make):
+    lengths = iter([5.5, 2.4, 2.4, 2.4])                 # first take drawn out, the others clean
+    requests = []
+
+    def respond(proc, line):
+        request = json.loads(line)
+        if request.get("op") == "quit":
+            return
+        requests.append(request)
+        path = os.path.join(proc.arg("--outdir"), f"{request['id']}.wav")
+        sf.write(path, speech_like(next(lengths)), RATE)
+        proc.send({"id": request["id"], "path": path})
+    backend = NullBackend()
+    player, rec, _ = make(tts=lambda: FakeProc(respond=respond), backend=backend, takes=2)
+    text = "There's the pull. That's the one."
+    player.prepare([(text, "scold")])
+    assert rec.wait_for(lambda t, d: t == "play.prepared", timeout=4)
+    line = player.speak(text, "scold")
+    assert spoken(rec, line)
+    assert backend.played[-1][0] == len(speech_like(2.4))         # the clean take, not the first
+    assert player.bank()["lines"][0]["best_score"] < 0.2
+    rec.all.clear()
+    result = player.reject()
+    assert result["rejected"] and result["takes_left"] == 1 and result["text"] == text
+    assert rec.wait_for(lambda t, d: t == "play.prepared" and d["takes"] == 2, timeout=4)   # re-recorded
+    assert len(requests) == 3
+    assert player.reject(999)["rejected"] is False
+
+
+def test_play_stop_cuts_the_line_and_drops_the_queue_but_speech_goes_on_after(make):
+    backend = NullBackend()
+    player, rec, _ = make(tts=tts(seconds=lambda r: 2.0 if r["text"].startswith("long") else 0.05),
+                          backend=backend)
+    first = player.speak("long one", "scold")
+    queued = [player.speak(f"next {n}", "scold") for n in range(3)]
+    player.metronome("start", bpm=120, seconds=30)
+    assert rec.wait_for(lambda t, d: t == "play.speaking" and d["id"] == first)
+    started = time.monotonic()
+    assert player.stop_audio()
+    assert rec.wait_for(lambda t, d: t == "play.stopped")
+    assert spoken(rec, first) and time.monotonic() - started < 0.5
+    for speech_id in queued:
+        assert spoken(rec, speech_id)
+    results = {d["id"]: d for d in rec.data("play.spoken")}
+    assert results[first]["interrupted"]
+    assert all(results[i].get("error") == "stopped" for i in queued)
+    assert wait(lambda: not player.metronome("state")["running"], 1)
+    after = player.speak("Are you with me?", "neutral")             # the bridge still speaks after a stop
+    assert spoken(rec, after) and "error" not in rec.data("play.spoken")[-1]

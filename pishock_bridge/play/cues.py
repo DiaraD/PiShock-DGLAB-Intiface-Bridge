@@ -1,10 +1,11 @@
-"""The three cue sounds, generated (``python -m pishock_bridge.play make-cues``)
+"""The four cue sounds, generated (``python -m pishock_bridge.play make-cues``)
 and shipped as WAVs. Each differs in pitch and envelope from the others and
 from speech:
 
 * checkin: a bright two-tone rising beep (880 -> 1320 Hz), 0.4 s
 * tick:    a very short high click (2.8 kHz), 25 ms
 * count:   a low soft pip (520 Hz), 0.12 s
+* stop:    a clean falling two-tone cut (660 -> 330 Hz) with a long fade, 0.6 s
 """
 from __future__ import annotations
 
@@ -43,7 +44,14 @@ def count() -> np.ndarray:
     return _tone(520, 0.12, (0.8,), attack=0.02, release=0.06)
 
 
-GENERATORS = {"checkin": checkin, "tick": tick, "count": count}
+def stop() -> np.ndarray:
+    soft = (0.9, 0.08)
+    gap = np.zeros(int(RATE * 0.03), dtype=np.float32)
+    return np.concatenate([_tone(660, 0.18, soft, release=0.04), gap,
+                           _tone(330, 0.39, soft, attack=0.004, release=0.3)])
+
+
+GENERATORS = {"checkin": checkin, "tick": tick, "count": count, "stop": stop}
 
 
 def make_cues(directory: Path = CUE_DIR) -> list[Path]:

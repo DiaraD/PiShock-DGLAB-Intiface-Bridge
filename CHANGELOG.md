@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — sessions inside the bridge
+
+- **Session page.** Pick a template, check the list the bridge fills in by itself (no typed addresses), press Start. A session drives every output the bridge knows (Powerbox/Coyote, Opossum, PiShock), each with a name, a role (level or pulse) and a ceiling, plus the PawPrints, the civet, the voice and the microphone. See docs/SESSION.md.
+- **The Master (Open WebUI).** It is set up on the Settings page: address, API key (encrypted with DPAPI) and model ID. Each session gets its own chat, in a "sessions" folder, named with the start date.
+- **The Master is never waited on.** The bridge runs on its own clock and asks at decision points (and at least every 30 s while things happen). Each message holds everything since the last turn, including the results of the Master's previous commands.
+- **Games.** The 30-minute template has 12 games, each graded from machine events only. Without the Master, the schedule and the next default game run on.
+- **More reply grammar:**
+  - levels per output or group (`level:estim=30,vibe=+10`);
+  - `game:`, `metronome:`, `countdown:`, `prepare:`, `voice:`.
+- **Stop path:**
+  - B1 is handled by the bridge itself the moment it arrives, before any session code: levels released, PiShock STOP, audio silenced.
+  - The bridge then plays the stop cue and speaks its own out-of-character line.
+  - A bug in the session's code stops everything and the loop keeps running.
+  - A stalled loop is released by the watchdog within a second.
+- **Audio:**
+  - a fourth cue, `stop`;
+  - `play.stop` (also part of `stop.all`);
+  - the best-scored take of a line is played, and *Bad take* re-records it.
+- **Voice install fix:** Chatterbox's watermark library needs `pkg_resources`, which setuptools 81 removed (the cause of "'NoneType' object is not callable"). The install now pins `setuptools<81` and falls back to a no-op watermark. The worker runs from a stable copy, not the .exe's temporary folder.
+- The separate relay program is gone; its state machine, grammar and Open WebUI client live in `pishock_bridge/session/`.
+
 ## Unreleased — voice, metronome and microphone
 
 - **Voice page with one-click install.** Chatterbox (a voice that sounds angry, warm or teasing as the tone asks), Whisper (dictation) and Kokoro (to record the approved voice blend) go into a private folder. It uses the CUDA build on an NVIDIA card. After the install it runs offline. *Repair* and *Remove* are on the same page. See docs/PLAY.md.

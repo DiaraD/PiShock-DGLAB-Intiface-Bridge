@@ -42,6 +42,19 @@ def err(text: str) -> None:
     sys.stderr.flush()
 
 
+def patch_watermarker() -> None:
+    """Chatterbox stamps an inaudible watermark with resemble-perth, whose model needs pkg_resources.
+    setuptools 81+ no longer has it, and perth then sets its watermarker to None, which makes
+    Chatterbox fail with "'NoneType' object is not callable". Fall back to perth's no-op watermarker."""
+    try:
+        import perth
+        if getattr(perth, "PerthImplicitWatermarker", None) is None and hasattr(perth, "DummyWatermarker"):
+            perth.PerthImplicitWatermarker = perth.DummyWatermarker
+            err("perth watermarker unavailable (no pkg_resources); using its no-op watermarker")
+    except Exception:
+        pass
+
+
 # ------------------------------------------------------------------ device choice
 def pick_device(wanted: str, min_free_gb: float) -> tuple[str, str]:
     """(device, note). auto uses the GPU only when enough graphics memory is free right now."""
@@ -111,6 +124,7 @@ class KokoroEngine:
 
 class ChatterboxEngine:
     def __init__(self, reference: str, device: str):
+        patch_watermarker()
         from chatterbox.tts import ChatterboxTTS         # noqa: imported in the speech environment
         self.ChatterboxTTS = ChatterboxTTS
         self.default_reference = reference or ""
@@ -169,6 +183,8 @@ def serve_tts(args) -> int:
             engine = make_engine(args.engine, args.voice, args.reference, device)
             engine.synth("Ready.", {})
     except Exception as exc:
+        import traceback
+        traceback.print_exc()
         out({"ready": False, "error": f"{type(exc).__name__}: {exc}"[:400]})
         return 1
     os.makedirs(args.outdir, exist_ok=True)
@@ -411,6 +427,7 @@ def download(args) -> int:
     result = {}
     try:
         if args.engine == "chatterbox":
+            patch_watermarker()
             from chatterbox.tts import ChatterboxTTS     # noqa
             ChatterboxTTS.from_pretrained(device="cpu")
         elif args.engine == "kokoro":
@@ -421,6 +438,8 @@ def download(args) -> int:
             WhisperModel(args.whisper, device="cpu", compute_type="int8")
             result["whisper"] = "ok"
     except Exception as exc:
+        import traceback
+        traceback.print_exc()                          # shown in the install log
         out({"ok": False, "error": f"{type(exc).__name__}: {exc}"[:400], **result})
         return 1
     out({"ok": True, **result})

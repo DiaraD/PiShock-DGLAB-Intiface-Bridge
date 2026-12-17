@@ -36,7 +36,8 @@ UV_URL = "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-
 PYTHON_VERSION = "3.11"
 TORCH = ("torch==2.6.0", "torchaudio==2.6.0")      # the version chatterbox-tts 0.1.7 asks for
 TORCH_INDEX = "https://download.pytorch.org/whl/{}"
-PACKAGES = ("chatterbox-tts==0.1.7", "faster-whisper>=1.1", "sounddevice", "soundfile")
+# setuptools<81: Chatterbox's watermark library imports pkg_resources, which setuptools 81 removed.
+PACKAGES = ("chatterbox-tts==0.1.7", "faster-whisper>=1.1", "sounddevice", "soundfile", "setuptools<81")
 KOKORO_PACKAGES = ("kokoro>=0.9.4", "soundfile")
 BLEND = "bm_fable,bm_george"
 WHISPER_MODEL = "small"
@@ -204,7 +205,8 @@ class Installer:
     def env(self) -> dict:
         env = dict(os.environ)
         env.update({"UV_PYTHON_INSTALL_DIR": str(self.home / "python"), "UV_CACHE_DIR": str(self.home / "uv-cache"),
-                    "HF_HOME": str(self.home / "hf"), "PYTHONIOENCODING": "utf-8", "UV_NO_PROGRESS": "1"})
+                    "HF_HOME": str(self.home / "hf"), "PYTHONIOENCODING": "utf-8", "UV_NO_PROGRESS": "1",
+                    "HF_HUB_DISABLE_SYMLINKS_WARNING": "1"})
         env.pop("HF_HUB_OFFLINE", None)
         env.pop("PYTHONPATH", None)
         return env
@@ -327,6 +329,8 @@ class Installer:
 
     def _step_models(self, state, fraction) -> None:
         from .player import worker_path
+        # Also here, so an install that stopped after "packages" gets it when it continues.
+        self._cmd(self.uv, "pip", "install", "--python", self.python, "setuptools<81")
         self._cmd(self.python, worker_path(), "download", "--engine", "chatterbox", "--whisper", WHISPER_MODEL)
         self._cmd(self.kokoro_python, worker_path(), "download", "--engine", "kokoro", "--voice", BLEND)
 

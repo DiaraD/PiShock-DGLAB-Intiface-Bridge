@@ -24,7 +24,7 @@ from .ids import OutputId, norm_address, parse_sensor, sensor_id
 from .osc import OSCError, decode, encode_message
 from .scenes import SceneError, ScenePlayer, list_scene_files, load_scene_file
 
-QUIET_TOPICS = ('dglab.output-frame', 'pawprint.raw', 'pawprint.heartbeat', 'hear.level', 'civet.pressure')   # 10 Hz streams: only when asked for
+QUIET_TOPICS = ('dglab.output-frame', 'pawprint.raw', 'pawprint.heartbeat', 'hear.level', 'session.state', 'civet.pressure')   # 10 Hz streams: only when asked for
 MAX_MESSAGE = 512_000
 HELLO_TIMEOUT = 5.0
 REFRESH_SECONDS = 0.5     # keep held PiShock vibration levels fresh
@@ -354,12 +354,18 @@ class ExternalServer:
             # Same as "Release all external": every API/OSC/scene level, the scene, and a PiShock STOP.
             hub.release_all_external()
             return {}
+        if kind == 'session.status':
+            return self.hub.session_status()
+        if kind == 'session.stop':          # always allowed: stopping is never gated
+            return self.hub.session_hotkey('stop')
         if kind == 'play.speak':
             return self.hub.play_speak(message.get('text'), message.get('tone', 'neutral'), message.get('voice'))
         if kind == 'play.prepare':
             return self.hub.play_prepare(message.get('lines'), message.get('voice'), message.get('takes'))
         if kind == 'play.bank':
-            return self.hub.play_bank(message.get('action', 'list'), message.get('voice'))
+            return self.hub.play_bank(message.get('action', 'list'), message.get('voice'), message.get('speech'))
+        if kind == 'play.stop':
+            return self.hub.play_stop()
         if kind == 'play.voice':
             return self.hub.play_voice(message.get('name'))
         if kind == 'play.metronome':

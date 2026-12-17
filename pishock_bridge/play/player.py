@@ -34,7 +34,7 @@ from typing import Callable
 import numpy as np
 
 from .audio import NullBackend, make_backend, shape
-from .cache import VoiceCache, clean_text, line_key, voice_signature
+from .cache import VoiceCache, clean_text, line_key, take_score, voice_signature
 from .config import CUES, ENGINE_PARAMS, OUTPUTS, WORDS, PlayConfig
 from .cues import load_cues
 from .paths import voice_home
@@ -50,9 +50,25 @@ START_BANK = ([(word, "command") for word in NUMBER_WORDS]
 
 
 def worker_path() -> Path:
-    """worker.py on disk (frozen builds ship it as data next to the package)."""
-    base = Path(getattr(sys, "_MEIPASS", "")) / "pishock_bridge" / "play" / "worker.py"
-    return base if getattr(sys, "frozen", False) and base.exists() else Path(__file__).with_name("worker.py")
+    """worker.py at a stable path the speech environment's Python can run.
+
+    From source it is next to this file. The .exe unpacks into a temporary _MEI… folder that
+    disappears when it exits, so there the worker is copied to the voice folder first (and
+    refreshed whenever the .exe brings a different one)."""
+    if not getattr(sys, "frozen", False):
+        return Path(__file__).with_name("worker.py")
+    bundled = Path(getattr(sys, "_MEIPASS", "")) / "pishock_bridge" / "play" / "worker.py"
+    stable = voice_home() / "runtime" / "worker.py"
+    try:
+        data = bundled.read_bytes()
+        if not stable.exists() or stable.read_bytes() != data:
+            stable.parent.mkdir(parents=True, exist_ok=True)
+            temp = stable.with_suffix(".tmp")
+            temp.write_bytes(data)
+            os.replace(temp, stable)
+        return stable
+    except OSError:
+        return bundled
 
 
 async def _spawn(argv: list[str], env: dict | None = None):
@@ -71,6 +87,8 @@ def worker_env(cfg: PlayConfig) -> dict:
         env["HF_HUB_OFFLINE"] = "1"
         env["TRANSFORMERS_OFFLINE"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    env["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+    env.pop("PYTHONPATH", None) if getattr(sys, "frozen", False) else None
     return env
 
 
@@ -99,6 +117,8 @@ class Player:
         self.muted = False
         self.metronome_running = False
         self._prep: collections.deque = collections.deque()
+        self._played: collections.OrderedDict = collections.OrderedDict()   # speech id -> (key, file, line)
+        self._epoch = 0                                                       # bumped by stop_audio
         self._started = threading.Event()
         self._closing = False
 
@@ -155,6 +175,26 @@ class Player:
         if jobs:
             self._call(self._enqueue_prepare, jobs)
         return {"queued": len(jobs) - ready, "ready": ready, "voice": voice}
+
+    def stop_audio(self) -> bool:
+        """Silence now: cut the line playing, drop queued lines, stop the metronome and countdown.
+        Lines being prepared in the background carry on (nothing is heard from them)."""
+        return self._call(self._stop_audio)
+
+    def reject(self, speech_id: int | None = None) -> dict:
+        """Delete the take a line was played with (the last line when no id) and record a new one."""
+        if not self._played:
+            return {"rejected": False, "reason": "nothing played yet"}
+        speech_id = speech_id if speech_id is not None else next(reversed(self._played))
+        if speech_id not in self._played:
+            return {"rejected": False, "reason": f"line {speech_id} is not known"}
+        key, file, text, tone, voice = self._played[speech_id]
+        ok = self.cache is not None and self.cache.reject(key, file)
+        if ok:
+            self._note(f"Audio: take of {text!r} rejected; recording a new one")
+            self.prepare([(text, tone)], voice=voice)
+        return {"rejected": bool(ok), "text": text, "tone": tone, "voice": voice,
+                "takes_left": self.cache.takes(key) if self.cache is not None else 0}
 
     def bank(self, voice: str | None = None) -> dict:
         if self.cache is None:
@@ -482,6 +522,12 @@ class Player:
                 "seconds": reply.get("seconds")}
         if self.cache is None:
             return Path(reply["path"])
+        try:
+            samples, rate = self.load_wav(reply["path"])
+            speed = params.get("speed", 1.0) if self.cfg.engine == "kokoro" else 1.0
+            meta["score"] = take_score(samples, rate, text, speed)
+        except Exception:
+            pass
         return self.cache.add(key, reply["path"], meta)
 
     def _enqueue_live(self, item) -> None:
@@ -511,9 +557,10 @@ class Player:
                 await self._prepare_one(self._prep[0], f"p{next(prep_n)}")
 
     async def _live_line(self, speech_id, text, tone, voice) -> None:
+        epoch = self._epoch
         try:
             key, tone_name, params, entry = self._line(text, tone, voice)
-            path = self.cache.pick(key) if self.cache is not None else None
+            path = self.cache.pick(key, self.cfg.take_choice) if self.cache is not None else None
             cached = path is not None
             if path is None:
                 if not self.tts_ready:
@@ -528,7 +575,13 @@ class Player:
             self._note(f"Audio: line {speech_id} not spoken ({type(exc).__name__}: {exc})"[:300], "warn")
             self._spoken(speech_id, error=f"{type(exc).__name__}: {exc}"[:200])
             return
-        await self._play_q.put((speech_id, text, tone_name, voice, cached, samples, rate))
+        if epoch != self._epoch:
+            self._spoken(speech_id, error="stopped")
+            return
+        self._played[speech_id] = (key, Path(path).name, text, tone_name, voice)
+        while len(self._played) > 200:
+            self._played.popitem(last=False)
+        await self._play_q.put((speech_id, text, tone_name, voice, cached, samples, rate, epoch))
 
     async def _prepare_one(self, job, request_id) -> None:
         text, tone, voice, takes = job
@@ -553,10 +606,32 @@ class Player:
             self._note(f"Audio: could not prepare {text!r} ({type(exc).__name__}: {exc})"[:300], "warn")
 
     # ------------------------------------------------------------ output and mute
+    def _stop_audio(self) -> None:
+        self._epoch += 1
+        dropped = 0
+        while self._live:
+            speech_id = self._live.popleft()[0]
+            self._spoken(speech_id, error="stopped")
+            dropped += 1
+        while not self._play_q.empty():
+            item = self._play_q.get_nowait()
+            self._spoken(item[0], error="stopped")
+            dropped += 1
+        if self._speech_playing:
+            self._interrupt.set()
+        for name in ("_metro_task", "_count_task"):
+            task = getattr(self, name, None)
+            if task is not None and not task.done():
+                task.cancel()
+        self._safe_publish("play.stopped", {"dropped": dropped})
+
     async def _play_loop(self) -> None:
         while True:
-            speech_id, text, tone, voice, cached, samples, rate = await self._play_q.get()
+            speech_id, text, tone, voice, cached, samples, rate, epoch = await self._play_q.get()
             await self._cue_done.wait()                  # never start a line over a cue
+            if epoch != self._epoch:
+                self._spoken(speech_id, error="stopped")
+                continue
             self._interrupt.clear()
             self._speech_playing = True
             self._safe_publish("play.speaking", {"id": speech_id, "text": text, "tone": tone, "voice": voice,

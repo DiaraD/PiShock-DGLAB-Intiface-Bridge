@@ -74,3 +74,31 @@ def load_api_key() -> str:
 
 def clear_api_key() -> None:
     secret_path().unlink(missing_ok=True)
+
+
+# ------------------------------------------------------------------ other secrets (e.g. the Open WebUI key)
+def _secret_file(name: str) -> Path:
+    if not name.isidentifier():
+        raise ValueError("secret names are plain identifiers")
+    return config_directory() / f"{name}.dpapi"
+
+
+def store_secret(name: str, value: str) -> None:
+    if not value:
+        raise ValueError("Cannot save an empty secret")
+    path = _secret_file(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_bytes(_crypt(value.encode("utf-8"), decrypt=False))
+    os.replace(temp, path)
+
+
+def load_secret(name: str) -> str:
+    path = _secret_file(name)
+    if not path.exists():
+        return ""
+    return _crypt(path.read_bytes(), decrypt=True).decode("utf-8")
+
+
+def clear_secret(name: str) -> None:
+    _secret_file(name).unlink(missing_ok=True)

@@ -8,6 +8,7 @@ from .scenes import ScenesPage
 from .log import LogPage
 from .settings import SettingsPage
 from .voice import VoicePage
+from .session import SessionPage
 
 __all__ = ['DashboardPage', 'PiShockPage', 'DGLabPage', 'WaveformsPage', 'IntifacePage', 'ControlPage',
-           'ScenesPage', 'LogPage', 'SettingsPage', 'VoicePage']
+           'ScenesPage', 'LogPage', 'SettingsPage', 'VoicePage', 'SessionPage']

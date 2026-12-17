@@ -92,6 +92,8 @@ def test_full_install_runs_every_step_in_order(tmp_path):
                for c in cmds)
     packages = next(c for c in cmds if "chatterbox-tts==0.1.7" in c)
     assert "faster-whisper" in packages and str(installer.python) in packages and "torch" not in packages
+    assert "setuptools<81" in packages                           # Chatterbox's watermarker needs pkg_resources
+    assert any(c.endswith("setuptools<81") and "env" in c for c in cmds[cmds.index(packages) + 1:])
     assert cmds.index(torch_cmd) < cmds.index(packages)          # torch first, so the CUDA build is kept
     assert any("download --engine chatterbox --whisper small" in c for c in cmds)
     assert cmds[-1].endswith("cache clean")

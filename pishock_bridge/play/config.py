@@ -20,7 +20,7 @@ ENGINES = ("chatterbox", "kokoro", "none")
 TONES = ("scold", "praise", "command", "tease", "neutral")
 # Tones the relay may send, mapped onto the table.
 TONE_ALIASES = {"cold": "neutral", "flat": "neutral", "playful": "tease"}
-CUES = ("checkin", "tick", "count")
+CUES = ("checkin", "tick", "count", "stop")
 WORDS = ("close", "zero", "hold")
 OUTPUTS = ("speaker", "headphones")
 
@@ -37,7 +37,7 @@ LIMITS = {"speed": (0.5, 2.0), "volume": (0.0, 2.0), "exaggeration": (0.0, 2.0),
 ENGINE_PARAMS = {"kokoro": ("speed",), "chatterbox": ("exaggeration", "cfg_weight"), "none": ()}
 # Settings the running audio can take over without reloading the voice model; any other change restarts it.
 LIVE_KEYS = ("voice", "reference_wav", "voices", "default_voice", "output", "mic_enabled", "unmute_delay_s",
-             "takes", "bank_on_start", "tones")
+             "takes", "take_choice", "bank_on_start", "tones")
 VOICE_NAME = re.compile(r"^[A-Za-z0-9 _.-]{1,40}$")
 
 
@@ -65,6 +65,7 @@ class PlayConfig:
     unmute_delay_s: float = 0.5
     cache_dir: str = ""                                # "" = next to the settings
     takes: int = 2                                     # recordings per prepared line
+    take_choice: str = "best"                          # best: the best-scored take; vary: alternate
     bank_on_start: bool = True                         # prepare numbers and common lines in the background
     tones: dict = field(default_factory=lambda: {k: dict(v) for k, v in DEFAULT_TONES.items()})
 
@@ -98,6 +99,8 @@ class PlayConfig:
             raise ValueError("play: unmute_delay_s must be 0..5")
         if not 0 <= float(self.min_free_vram_gb) <= 80:
             raise ValueError("play: min_free_vram_gb must be 0..80")
+        if self.take_choice not in ("best", "vary"):
+            raise ValueError("play: take_choice must be best or vary")
         if not (isinstance(self.takes, int) and 1 <= self.takes <= 5):
             raise ValueError("play: takes must be 1..5")
         if not isinstance(self.voices, dict) or len(self.voices) > 20:

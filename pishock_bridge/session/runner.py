@@ -1,0 +1,373 @@
+"""A session running inside the bridge.
+
+One thread with its own asyncio loop. It never waits for the Master: the
+state machine runs on the clock (every 50 ms) and on the bridge's events, and
+the Master is asked in the background at decision points; its reply comes
+back as an event whenever it arrives.
+
+The stop path doesn't depend on any of this. B1 is also handled by the hub
+itself, on the main thread, before the event reaches the session (see
+``HubCore._session_b1``); here a stop runs first in every batch of actions,
+and each of its steps (levels released, PiShock STOP, audio silenced) runs on
+its own, so one failing can't keep the others from running. A bug in the
+session's own code stops everything and keeps the loops running. If the loop
+itself stalls, the hub's watchdog releases every session level.
+"""
+from __future__ import annotations
+
+import asyncio
+import datetime as _dt
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+from ..models import config_directory
+from .actions import (AskConductor, Countdown, Cue, Event, GameNote, Light, Metronome, Post, Prepare, Pulse,
+                      Say, SetLevel, StopAll, Voice)
+from .config import SessionConfig
+from .core import State, StateCore
+from .sessionlog import SessionLog
+from .template import Template, brief
+
+TICK_S = 0.05
+SOURCE = "session"
+CUE_NAMES = {"stop": "stop", "checkin": "checkin", "count": "count", "countdown": "count", "tick": "tick",
+             "click": "tick", "resume": None}
+WORDS = ("close", "zero", "hold")
+
+
+def sessions_dir() -> Path:
+    return config_directory() / "sessions"
+
+
+def history_path() -> Path:
+    return config_directory() / "session_history.json"
+
+
+class SessionRunner:
+    def __init__(self, hub, cfg: SessionConfig, template: Template, conductor=None,
+                 clock: Callable[[], float] = time.perf_counter, rng=None, log_path: Path | None = None,
+                 history: dict | None = None):
+        self.hub = hub
+        self.cfg = cfg
+        self.template = template
+        self.clock = clock
+        started = _dt.datetime.now()
+        self.started_wall = started
+        cfg.chat_title = started.strftime("%Y-%m-%d %H:%M")
+        if log_path is None:
+            log_path = sessions_dir() / f"{started.strftime('%Y-%m-%d_%H-%M-%S')}.jsonl"
+        self.log = SessionLog(log_path, clock)
+        self.history = history if history is not None else self._load_history()
+        self.core = StateCore(cfg, self.log, clock, rng, template, self.history)
+        if conductor is None:
+            from .chat import OpenWebUIConductor
+            conductor = OpenWebUIConductor(cfg)
+        self.conductor = conductor
+        self.b1 = (cfg.buttons.get("B1") or "").lower()
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.thread: threading.Thread | None = None
+        self.alive_at = time.monotonic()
+        self.error: str | None = None
+        self.chat_url: str | None = None
+        self.phase_note = "starting"
+        self._tasks: set = set()
+        self._stop = threading.Event()
+        self._started = threading.Event()
+        self._sink = None
+
+    # ------------------------------------------------------------ control (any thread)
+    def start(self) -> None:
+        self.thread = threading.Thread(target=self._thread_main, daemon=True, name="Session")
+        self.thread.start()
+        self._started.wait(5)
+
+    def hotkey(self, name: str) -> None:
+        """stop / open / end from the Session page."""
+        if name == "stop":
+            self.hard_stop("stopped on the Session page")   # at once, from this thread too
+        self.feed_threadsafe(Event("hotkey", {"name": name}))
+
+    def feed_threadsafe(self, event: Event) -> None:
+        loop = self.loop
+        if loop is not None:
+            try:
+                asyncio.run_coroutine_threadsafe(self.feed(event), loop)
+            except RuntimeError:
+                pass
+
+    def close(self, wait: float = 3.0) -> None:
+        self._stop.set()
+        if self.thread is not None:
+            self.thread.join(timeout=wait)
+
+    @property
+    def running(self) -> bool:
+        return self.thread is not None and self.thread.is_alive() and not self._stop.is_set()
+
+    def snapshot(self) -> dict:
+        core = self.core
+        now = core.now()
+        run = core.game_run
+        return {
+            "state": core.state.value, "phase": core.phase, "phase_id": core.phase_id,
+            "session_s": round(core.session_time()), "minutes": self.template.minutes,
+            "template": self.template.title,
+            "game": core.game, "game_left_s": round(run.ends_at - now) if run else None,
+            "levels": {self.cfg.output_name(o): lvl for o, lvl in core.levels.items()},
+            "next_checkin_s": (round(core.checkin_due - now) if core.checkin_due and core.state is State.RUNNING
+                               and core.checkin_until is None else None),
+            "checkin_open": core.checkin_until is not None,
+            "cuts": core.cuts, "stop_reason": core.stop_reason if core.state is State.STOPPED else "",
+            "results": [r for r in core.results[-5:]], "misses": core.conductor_misses,
+            "waiting_for_master": bool(core.decisions), "chat_url": self.chat_url, "error": self.error,
+            "latency_s": round(getattr(self.conductor, "last_latency", None) or 0, 1) or None,
+        }
+
+    # ------------------------------------------------------------ the stop path
+    def hard_stop(self, reason: str) -> None:
+        """Every session level to zero, PiShock STOP, audio silenced. Each step on its own; never raises."""
+        steps = (("release", lambda: self.hub.release(SOURCE)),
+                 ("pishock stop", lambda: self.hub.pishock_stop(reason=f"session: {reason}")),
+                 ("audio", lambda: self.hub.play_stop()))
+        for name, step in steps:
+            try:
+                step()
+            except Exception as exc:
+                self._safe_log("stop_step", step=name, error=f"{type(exc).__name__}: {str(exc)[:200]}")
+
+    def _safe_log(self, kind: str, **data) -> None:
+        try:
+            self.log.write(kind, **data)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ execution
+    def execute(self, actions: list) -> None:
+        for action in [a for a in actions if isinstance(a, StopAll)]:
+            self._safe_log("action", action="stop_all", reason=action.reason)
+            self.hard_stop(action.reason)
+        for action in actions:
+            if isinstance(action, StopAll):
+                continue
+            self._safe_log("action", action=type(action).__name__, detail=dict(vars(action)))
+            try:
+                self._do(action)
+            except Exception as exc:
+                self._safe_log("error", where=type(action).__name__, error=f"{type(exc).__name__}: {str(exc)[:300]}")
+
+    def _do(self, action) -> None:
+        hub = self.hub
+        if isinstance(action, SetLevel):
+            hub.session_level(action.output, action.level)
+        elif isinstance(action, Pulse):
+            hub.session_pulse(action.output, action.intensity, action.seconds)
+        elif isinstance(action, Light):
+            hub.sensor_light(action.sensor, action.color, action.blink, action.speed or "slow")
+        elif isinstance(action, Cue):
+            name = CUE_NAMES.get(action.name, action.name)
+            if name:
+                hub.play_sound(name)
+        elif isinstance(action, Say):
+            hub.play_speak(action.text, action.tone)
+        elif isinstance(action, Metronome):
+            if action.bpm:
+                hub.play_metronome("start", bpm=action.bpm, seconds=action.seconds or None)
+            else:
+                hub.play_metronome("stop")
+        elif isinstance(action, Countdown):
+            hub.play_countdown("start", start=action.start, interval_s=1.0)
+        elif isinstance(action, Prepare):
+            hub.play_prepare([{"text": text, "tone": tone} for tone, text in action.lines])
+        elif isinstance(action, Voice):
+            hub.play_voice(action.name)
+        elif isinstance(action, GameNote):
+            self._spawn(self._safe("post", self.conductor.post(
+                f"[bridge] Game: {action.name} ({action.seconds:g} s). {action.describe}")))
+        elif isinstance(action, Post):
+            self._spawn(self._safe("post", self.conductor.post(action.text)))
+        elif isinstance(action, AskConductor):
+            self._spawn(self._ask(action))
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.get_running_loop().create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _safe(self, what: str, coro) -> None:
+        try:
+            await coro
+        except Exception as exc:
+            self._safe_log("error", where=what, error=f"{type(exc).__name__}: {str(exc)[:300]}")
+
+    async def _ask(self, ask: AskConductor) -> None:
+        try:
+            reply = await asyncio.wait_for(self.conductor.decide(ask.line),
+                                           timeout=self.cfg.decision_timeout_s + 50)
+        except Exception as exc:
+            self._safe_log("conductor_error", decision=ask.decision_id, error=f"{type(exc).__name__}: {exc}"[:300])
+            return
+        if reply is not None:
+            await self.feed(Event("conductor_reply", {"decision_id": ask.decision_id, "text": reply}))
+
+    async def feed(self, event: Event) -> None:
+        try:
+            self.execute(self.core.handle(event))
+        except Exception as exc:
+            self._fail_safe(f"{event.kind}: {type(exc).__name__}: {exc}")
+
+    def _fail_safe(self, what: str) -> None:
+        """A bug must never leave outputs running: stop everything, then keep going."""
+        self._safe_log("internal_error", error=what[:500])
+        self.hard_stop("session internal error")
+        try:
+            actions = self.core.stop("session internal error")
+            self.execute([a for a in actions if not isinstance(a, StopAll)])
+        except Exception as exc:
+            self._safe_log("internal_error", error=f"fail-safe: {type(exc).__name__}: {exc}"[:500])
+
+    # ------------------------------------------------------------ bridge events -> session events
+    def translate(self, topic: str, data: dict) -> Event | None:
+        sensor = str((data or {}).get("sensor", "")).lower()
+        if topic == "pawprint.button":
+            if data.get("reason") == "disconnected":
+                return Event("sensor", {"sensor": sensor, "connected": False}) if self.cfg.label_of(sensor) else None
+            return Event("button", {"sensor": sensor, "pressed": bool(data.get("pressed"))})
+        if topic == "pawprint.heartbeat":
+            return Event("frame", {"sensor": sensor})
+        if topic == "pawprint.link":
+            return Event("sensor", {"sensor": sensor, "connected": not data.get("silent")})
+        if topic == "civet.squeeze" and (not self.cfg.civet or sensor == self.cfg.civet.lower()):
+            return Event("civet", {"edge": "squeeze"})
+        if topic == "civet.relax" and data.get("reason") == "disconnected" and sensor == self.cfg.civet.lower():
+            return Event("sensor", {"sensor": sensor, "connected": False})
+        if topic == "hear.text":
+            return Event("heard", dict(data))
+        if topic.startswith("hear.") and topic[5:] in WORDS:
+            return Event("heard_word", {"word": topic[5:]})
+        if topic == "hear.level":
+            return Event("level", dict(data))
+        return None
+
+    # ------------------------------------------------------------ loops
+    def _thread_main(self) -> None:
+        try:
+            asyncio.run(self._main())
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+            self.hard_stop("session loop failed")
+        finally:
+            self.loop = None
+            self._started.set()
+            self._save_history()
+            try:
+                self.log.close()
+            except Exception:
+                pass
+
+    async def _main(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        queue, self._sink = self.hub.bus.subscribe_async(self.loop, maxsize=5000)
+        self._started.set()
+        self.alive_at = time.monotonic()
+        loops = [asyncio.create_task(self._tick_loop())]
+        try:
+            await self._open_chat()
+            loops += [asyncio.create_task(self._bus_loop(queue)), asyncio.create_task(self._chat_loop())]
+            while not self._stop.is_set() and self.core.state is not State.ENDED:
+                await asyncio.sleep(0.1)
+        finally:
+            self.hub.bus.unsubscribe(self._sink)
+            for task in loops:
+                task.cancel()
+            await asyncio.gather(*loops, return_exceptions=True)
+            if self.core.state is not State.ENDED:
+                self.execute(self.core.end("session closed"))
+            if self._tasks:
+                await asyncio.wait(list(self._tasks), timeout=2.0)
+            for task in list(self._tasks):
+                task.cancel()
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+            await self._safe("conductor close", self.conductor.close())
+
+    async def _open_chat(self) -> None:
+        self.phase_note = "opening the session chat"
+        try:
+            await self.conductor.start()
+            self.chat_url = self.conductor.url()
+            for note in getattr(self.conductor, "notes", []):
+                self._safe_log("chat_note", text=note)
+        except Exception as exc:
+            self.error = f"Open WebUI: {exc}"[:300]
+            self._safe_log("chat_error", error=self.error)
+            self.phase_note = "no chat (the session runs on its own rules)"
+            return
+        voices = None
+        try:
+            voices = self.hub.play_voice().get("voices")
+        except Exception:
+            pass
+        self.phase_note = "waiting for the Master's opening"
+        text = brief(self.template, self.cfg, voices)
+        self._spawn(self._opening(text))
+
+    async def _opening(self, text: str) -> None:
+        try:
+            reply = await asyncio.wait_for(self.conductor.decide(text), timeout=120)
+        except Exception as exc:
+            self._safe_log("conductor_error", decision="brief", error=f"{type(exc).__name__}: {exc}"[:300])
+            reply = None
+        if reply:
+            await self.feed(Event("conductor_reply", {"decision_id": None, "text": reply}))
+        self.phase_note = "ready"
+        await self._safe("post", self.conductor.post(
+            "[bridge] Ready. Get into position; press B2 (or type here) when you are, and the session opens."))
+
+    async def _bus_loop(self, queue) -> None:
+        while True:
+            topic, data = await queue.get()
+            try:
+                event = self.translate(topic, data or {})
+            except Exception:
+                event = None
+            if event is not None:
+                await self.feed(event)
+
+    async def _tick_loop(self) -> None:
+        while True:
+            self.alive_at = time.monotonic()
+            try:
+                self.execute(self.core.tick())
+            except Exception as exc:
+                self._fail_safe(f"tick: {type(exc).__name__}: {exc}")
+            await asyncio.sleep(TICK_S)
+
+    async def _chat_loop(self) -> None:
+        while True:
+            try:
+                items = await self.conductor.poll()
+            except Exception as exc:
+                self._safe_log("chat_error", error=f"{type(exc).__name__}: {exc}"[:300])
+                items = []
+            for role, text in items:
+                if role == "user":
+                    await self.feed(Event("chat_user", {"text": text}))
+                elif role == "assistant":
+                    await self.feed(Event("conductor_reply", {"decision_id": None, "text": text}))
+            await asyncio.sleep(self.cfg.chat_poll_s)
+
+    # ------------------------------------------------------------ history (best race counts)
+    def _load_history(self) -> dict:
+        try:
+            return json.loads(history_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def _save_history(self) -> None:
+        try:
+            history_path().parent.mkdir(parents=True, exist_ok=True)
+            history_path().write_text(json.dumps(self.history, indent=1), encoding="utf-8")
+        except OSError:
+            pass

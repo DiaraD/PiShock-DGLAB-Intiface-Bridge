@@ -1,0 +1,70 @@
+{
+  "id": "thirty-minutes",
+  "title": "30-minute session",
+  "minutes": 30,
+  "rest_s": 15,
+  "summary": "Opening, a voice-open phase of B2, pull, word and edge games, a two-minute break, a muted phase where only B2 and stop are live, and a counted close. Difficulty rises from phase to phase; the level never rises because of it.",
+  "notes_for_master": [
+    "Difficulty rises (longer muted phase, more games, tighter windows, fewer hints); levels never rise because of difficulty.",
+    "You choose the games (game:Name now, next:Name after the current one) and the tone. If you say nothing, the bridge runs the next game of the phase after a short rest.",
+    "Every game ends with a grade from the machine. Decide what a miss costs (a pulse, a level step, a scold) within the ceilings; never more than once per game.",
+    "During the break, send prepare: lines for the next phase so they play at once."
+  ],
+  "phases": [
+    {"id": "OPEN", "start_min": 0, "title": "Opening: get into position, everything at zero", "games": []},
+    {"id": "P1", "start_min": 1, "title": "Phase 1: bound, seated, voice open", "games": ["Count", "Metronome", "Zero", "Pulls", "Report", "Edge"]},
+    {"id": "BREAK", "start_min": 13, "title": "Break: two minutes, levels held, lines prepared for phase 2", "games": [], "break": true},
+    {"id": "P2", "start_min": 15, "title": "Phase 2: muted and still, only B2 and stop are live", "games": ["Quiet", "OddBeats", "Race", "KeepAlive", "TightCount"]},
+    {"id": "CLOSE", "start_min": 28, "title": "Close: a counted end", "games": ["Final"]}
+  ],
+  "games": {
+    "Count": {
+      "seconds": 60, "grade": "count", "target": 12, "tolerance": 1,
+      "describe": "Press B2 exactly 12 times within the minute, at any pace. Counted, not timed."
+    },
+    "Metronome": {
+      "seconds": 60, "metronome_bpm": 60, "grade": "on_beat", "target": 0.7, "tolerance": 3,
+      "describe": "Press B2 on every tick of the metronome (60 per minute). 70 % on the beat and at most 3 presses off it to pass."
+    },
+    "Zero": {
+      "seconds": 5, "countdown": 10, "grade": "timing", "tolerance": 0.3,
+      "describe": "A count from ten; press B2 once, exactly at zero (within 0.3 s)."
+    },
+    "Pulls": {
+      "seconds": 90, "b2": false, "pulls": true, "grade": "pulls", "target": 6, "tolerance": 1,
+      "describe": "Six slow pulls against B3/B4 within 90 s, each released fully before the next. Pulls are allowed during this game only."
+    },
+    "Report": {
+      "seconds": 120, "b2": false, "words": ["close", "zero", "hold"], "grade": "words", "target": 4,
+      "describe": "Report out loud with one word: 'close' when near the edge, 'hold' while holding, 'zero' when backed off. At least four reports in two minutes."
+    },
+    "Edge": {
+      "seconds": 120, "b2": false, "grade": "cuts", "max_cuts": 0,
+      "describe": "Hold still under the level for two minutes without crossing the edge (a civet squeeze cuts everything and counts as a miss)."
+    },
+    "Quiet": {
+      "seconds": 90, "b2": false, "grade": "quiet", "quiet_db": -40, "max_loud_s": 2,
+      "describe": "Silence for 90 s. More than 2 s of sound above the room's quiet level is a miss."
+    },
+    "OddBeats": {
+      "seconds": 60, "metronome_bpm": 60, "every": 2, "grade": "on_beat", "target": 0.7, "tolerance": 1,
+      "describe": "Metronome at 60: press B2 on every second tick only. A press on the wrong tick costs (at most 1 allowed)."
+    },
+    "Race": {
+      "seconds": 10, "countdown": 5, "grade": "race",
+      "describe": "After the count from five, as many B2 presses as possible in 10 s. Must match or beat the best earlier run."
+    },
+    "KeepAlive": {
+      "seconds": 90, "grade": "gap", "max_gap_s": 8,
+      "describe": "Press B2 at least every 8 seconds for 90 s. Silence costs: a gap over 8 s is a miss."
+    },
+    "TightCount": {
+      "seconds": 45, "grade": "count", "target": 15, "tolerance": 0,
+      "describe": "Exactly 15 B2 presses in 45 s. No tolerance."
+    },
+    "Final": {
+      "seconds": 60, "countdown": 10, "grade": "count", "target": 10, "tolerance": 0,
+      "describe": "A count from ten, then ten presses of B2 within the last minute: one for each second counted."
+    }
+  }
+}
