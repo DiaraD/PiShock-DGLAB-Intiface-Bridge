@@ -801,3 +801,48 @@ def test_dry_run_with_late_answers(window, monkeypatch):
     page.dry_late.set(True)
     page.dry_run()
     assert seen == {"late_every": 4}
+
+
+def test_session_display_shows_what_to_do_the_tone_word_the_line_and_the_buttons(window):
+    from pishock_bridge.ui.session_display import SessionDisplay, screen_choices
+    app = window
+    assert [v for v, _l in screen_choices(app.root)][:3] == ['auto', 'window', 'off']
+    display = SessionDisplay(app.root, 'window')
+    try:
+        base = {'state': 'RUNNING', 'session_s': 125, 'phase': 'Phase 1', 'display': ['phase'],
+                'tone': 'scold', 'line': {'text': 'Forty percent. Slower.', 'tone': 'scold', 'spoken': True},
+                'levels': {'estim-a': 15, 'vibe-a': 30}, 'cuts': 1, 'next_checkin_s': 61,
+                'game': 'Count', 'game_left_s': 40, 'game_describe': 'Press B2 exactly 12 times.',
+                'buttons': [{'label': 'B1', 'name': 'Paw red', 'role': 'STOP. Always.', 'connected': True,
+                             'held': False},
+                            {'label': 'B2', 'name': 'Paw blue', 'role': 'press: Count', 'connected': False,
+                             'held': True}]}
+        display.show(base)
+        pump(app.root, 50)
+        assert display.clock.cget('text') == '02:05' and display.state.cget('text') == 'RUNNING'
+        assert display.badge.cget('text') == 'SCOLD'                               # the word, not only a colour
+        assert display.line.cget('text') == 'Forty percent. Slower.' and display.line_note.cget('text') == ''
+        assert 'Count' in display.todo.cget('text') and 'Press B2 exactly 12 times.' in display.todo.cget('text')
+        assert display.extra.cget('text') == 'Phase 1'
+        cells = display._button_cells
+        assert 'B1  Paw red' in cells['B1'][1].cget('text') and cells['B1'][2].cget('text') == 'STOP. Always.'
+        assert cells['B2'][3].cget('text') == 'HELD DOWN'
+        assert display.checkin.cget('text') == 'Next check-in 01:01' and display.cuts.cget('text') == 'Cuts: 1'
+        for tone, word in (('praise', 'PRAISE'), ('cold', 'COLD'), ('playful', 'PLAYFUL'), ('ooc', 'BRIDGE')):
+            display.show({**base, 'line': {'text': 'x', 'tone': tone, 'spoken': True}})
+            assert display.badge.cget('text').startswith(word)
+        display.show({**base, 'line': {'text': 'a ' * 30, 'tone': 'tease', 'spoken': False}})
+        assert 'too long to be spoken' in display.line_note.cget('text')
+        display.show({**base, 'checkin_open': True, 'next_checkin_s': None})
+        assert 'Press B2 now' in display.todo.cget('text') and display.checkin.cget('text') == 'CHECK-IN: PRESS B2'
+        display.show({**base, 'state': 'STOPPED', 'stop_reason': 'B1 pressed', 'game': None})
+        text = display.todo.cget('text')
+        assert 'STOPPED (B1 pressed)' in text and '"continue"' in text and '"end"' in text
+        display.show({**base, 'state': 'SETUP', 'game': None})
+        assert 'Press B2 when you are ready' in display.todo.cget('text')
+        display.mic(-35.0)
+        assert display.mic_text.cget('text') == 'Microphone -35 dB'
+    finally:
+        display.close()
+    assert display.closed
+    display.show({'state': 'RUNNING'})                       # after closing: ignored, no error

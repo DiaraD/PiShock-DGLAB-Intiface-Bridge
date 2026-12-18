@@ -7,6 +7,7 @@ from tkinter import ttk
 
 from ...session import setup
 from ...session.template import list_templates
+from ..session_display import SessionDisplay, screen_choices
 from ..theme import C, F, S
 from ..widgets import Card, Segmented, Stepper, Switch, section_label
 from .base import Page, wrap_label
@@ -49,6 +50,21 @@ class SessionPage(Page):
         self.stop_button = ttk.Button(run.actions, text='STOP', style='Danger.TButton',
                                       command=lambda: self.hotkey('stop'))
         self.stop_button.pack(side='left')
+        shown = ttk.Frame(run.body, style='Card.TFrame')
+        shown.pack(fill='x', pady=(S(8), 0))
+        ttk.Label(shown, text='Session display', style='Card.TLabel').pack(side='left')
+        self._screens = screen_choices(app.root)
+        current = (app.settings.session or {}).get('display', 'auto')
+        self.display_choice = tk.StringVar(value=next((l for v, l in self._screens if v == current),
+                                                      self._screens[0][1]))
+        screens = ttk.Combobox(shown, textvariable=self.display_choice, values=[l for _v, l in self._screens],
+                               state='readonly', width=40)
+        screens.pack(side='left', padx=(S(10), 0))
+        screens.bind('<<ComboboxSelected>>', lambda e: self._save(display=self._display_value()))
+        ttk.Button(shown, text='Show display', command=self.show_display).pack(side='left', padx=(S(8), 0))
+        self.display: SessionDisplay | None = None
+        self._last_state = 'NONE'
+        app.on('audio', self._on_audio_for_display)
         self.state_text = tk.StringVar(value='No session.')
         tk.Label(run.body, textvariable=self.state_text, bg=C.surface, fg=C.text, font=F.h2,
                  anchor='w').pack(fill='x', pady=(S(12), S(2)))
@@ -378,6 +394,35 @@ class SessionPage(Page):
     def on_session(self, topic, data):
         if topic == 'session.state':
             self.show(data)
+            self._feed_display(data)
+
+    # ------------------------------------------------------------ Session Display (read-only)
+    def _display_value(self) -> str:
+        label = self.display_choice.get()
+        return next((v for v, l in self._screens if l == label), 'auto')
+
+    def show_display(self):
+        if self.display is not None and not self.display.closed:
+            self.display.close()
+        placement = self._display_value()
+        self.display = SessionDisplay(self.app.root, 'window' if placement == 'off' else placement)
+        self.display.show(self.app.hub.session_status())
+
+    def _feed_display(self, snap):
+        state = snap.get('state', 'NONE')
+        started = self._last_state in ('NONE', 'ENDED') and state not in ('NONE', 'ENDED')
+        self._last_state = state
+        if started and self._display_value() != 'off' and (self.display is None or self.display.closed):
+            self.show_display()
+        if self.display is not None and not self.display.closed:
+            self.display.show(snap)
+            if state == 'ENDED':
+                display = self.display
+                self.app.root.after(8000, lambda: display.close() if self._last_state in ('ENDED', 'NONE') else None)
+
+    def _on_audio_for_display(self, topic, data):
+        if topic == 'hear.level' and self.display is not None and not self.display.closed:
+            self.display.mic(float(data.get('db', -90)), bool(data.get('muted')))
 
     def refresh_state(self):
         self.show(self.app.hub.session_status())

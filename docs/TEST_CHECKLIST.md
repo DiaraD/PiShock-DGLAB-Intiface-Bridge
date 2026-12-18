@@ -77,6 +77,12 @@ Everything below has passed the automated tests with stand-in devices. None of i
 
 ## 8. Voice and session setup
 
+- [ ] Session page: before opening, press **B1**: the stop sound and "Stopped. Everything is off." play and the session shows STOPPED. Press B2: nothing opens. Type a sentence with "continue": "Ready again". Press B2: it opens.
+- [ ] *Session display* → *A window*, then *Show display*: the big view opens. Start a dry run: it shows "Press B2 when you are ready", then the game and its instruction, the tone as a word, the line, your buttons by name with what each does, the levels. At a check-in it flashes "CHECK-IN, press B2 now"; you hear the prelude, then "Check-in. Press two." Hold B2: its box turns white ("HELD DOWN"). End: it closes a few seconds later.
+- [ ] With a second screen: *Session display* → *Auto*: the display fills the second screen.
+- [ ] Devices page: select the Opossum, untick *Connects by itself*: it shows "on Reconnect only" and stops retrying; *Reconnect* still connects it.
+- [ ] Voice page: *Accuracy* → *Medium*, microphone on: the Activity log says it downloads the model once, then "microphone on".
+
 - [ ] Voice page, speech switched on: the line under the switch says *loading the … voice model*; press *Speak* right away. Under *Speak* it says it is waiting, then plays the line once the model is ready.
 - [ ] *Listen with* (Microphone card): pick your headset's microphone, switch the microphone on and speak. The *Level* bar moves, *Heard* shows your words, and the Activity log says "listening with" your headset. Switch back to *Windows default microphone*: it changes without reloading the voice.
 - [ ] *Sound to*: pick your headset; *Speak* plays there (no model reload). Back to *Windows default device*. The Activity log names the device each time.

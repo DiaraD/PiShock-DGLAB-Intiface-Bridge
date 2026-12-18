@@ -75,6 +75,7 @@ class SessionConfig:
     reconnect_settle_s: float = 1.5   # ignore B2-B4 game presses this long after a button reconnects
     decision_timeout_s: float = 10.0
     master_max_tokens: int = 1500     # the Master's longest answer (thinking counts); the model stops there
+    display: str = "auto"             # Session Display: auto | window | off | 1, 2, ... (full screen on that screen)
     master_thinking: bool = False     # let the Master think before answering (slow; off: asks the server not to)
     update_every_s: float = 30.0      # also send the Master what happened when it has been quiet this long (0 = off)
     civet_cut: bool = True
@@ -146,6 +147,8 @@ class SessionConfig:
             problems.append("pulse_seconds must be 0.1..15")
         if not 0 < self.checkin_min_s <= self.checkin_max_s:
             problems.append("check-in interval must satisfy 0 < min <= max")
+        if not (self.display in ("auto", "window", "off") or (str(self.display).isdigit() and 1 <= int(self.display) <= 9)):
+            problems.append("display must be auto, window, off or a screen number")
         if not 10 <= float(self.truth_window_s) <= 120:
             problems.append("truth_window_s must be 10..120")
         if any(not str(w).strip() or " " in str(w).strip() for w in self.spoken_stop_words):
@@ -167,7 +170,7 @@ class SessionConfig:
     # ------------------------------------------------------------ settings.json
     SAVED = ("openwebui_url", "master_model_id", "folder", "template", "buttons", "beacon", "civet",
              "pulse_intensity", "pulse_min_interval_s", "checkin_min_s", "checkin_max_s", "update_every_s",
-             "truth_window_s", "spoken_stop_words", "heard_to_master", "civet_cut", "master_max_tokens", "master_thinking")
+             "truth_window_s", "spoken_stop_words", "heard_to_master", "civet_cut", "master_max_tokens", "master_thinking", "display")
 
     @classmethod
     def from_settings(cls, data: dict | None) -> "SessionConfig":

@@ -74,6 +74,38 @@ address.
 5. **STOP** on the page stops everything at once. **End** finishes.
    *Release all external* on the Control page stops the session too.
 
+**Games the hardware can't play are left out** of the schedule and the
+brief: pulls without B3/B4, Edge without the civet, spoken words and
+silence without the microphone. The Activity log and the brief say which.
+
+## The Session Display
+
+A large, read-only view of the session, for the participant: readable at a
+distance and in dim light. It opens when a session starts and closes a few
+seconds after it ends; *Show display* opens it any time. *Session display*
+on the Session page picks where: *Auto* (full screen on a second screen if
+there is one, otherwise a window), *A window*, a particular screen, or
+*Off*. Esc closes it.
+
+It shows:
+- the state and **what to do now**: open the session, the game and its
+  instruction with the time left, "CHECK-IN: press B2 now" (flashing), a
+  question to answer, or how to go on after a stop;
+- the **tone as a word** on its colour (praise green, scold red, command
+  amber, tease/playful yellow, cold/flat grey, neutral white, the bridge's
+  own lines blue); the colour only reinforces the word;
+- the Master's **current line**, verbatim, also when it was too long to be
+  spoken;
+- **each button and the civet**: name, connected or not, held down, and
+  what it does right now (B1 "STOP. Always.", B2 "PRESS NOW: check-in",
+  B3/B4 "PULL" during Pulls…);
+- the clock, every output's level, the cuts, the next check-in and the
+  microphone level.
+
+It mirrors the session and drives nothing: closing it, or never opening it,
+changes nothing. A template can add panels with a `display` list:
+`"display": ["phase", "grade"]` shows the phase and the last grade.
+
 Every session writes a log to `%APPDATA%\PiShockIntifaceBridge\sessions\`.
 
 ## How it runs
@@ -104,6 +136,16 @@ Every session writes a log to `%APPDATA%\PiShockIntifaceBridge\sessions\`.
 ## The stop path
 
 The stop path doesn't depend on the session's game code or on the Master.
+
+**A stop before the session opens is a real stop.** B1 (or the safeword, or a
+stop word typed) while the bridge waits for B2 switches everything off, plays
+the stop sound and the bridge's stop line, and the session goes to STOPPED.
+B2 can't open it from there: the participant types a full sentence with
+"continue", and the session goes back to waiting for B2 (or "end" finishes).
+
+**The bridge's own chat lines are never taken for the participant's.** A line
+starting with `[bridge]` is never treated as typed, even if Open WebUI shows it
+under a new id.
 
 - **B1** is handled by the bridge itself, the moment the press arrives and
   before the session's own code sees it:
@@ -149,7 +191,10 @@ The stop path doesn't depend on the session's game code or on the Master.
 ## Check-ins and the truth channel
 
 - **Check-ins are the bridge's own.** It schedules them (*Check-in,
-  earliest/latest*), plays the cue, and gives 20 s for a B2 press. A missed
+  earliest/latest*), plays the cue, then the Master's prelude, then its own
+  words "Check-in. Press two." (and shows "Check-in: press B2 within 20 s"),
+  and gives 20 s for a B2 press. The bridge's words come last on purpose: a
+  prelude can never leave the participant unsure what to do. A missed
   check-in stops everything. Nothing the Master says or doesn't say changes
   that.
 - **The Master's questions:** `ask:"question"`. The command is what marks a

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased — first real test session: fixes and the Session Display
+
+- **Safety: the bridge's own chat lines could come back as "typed".** While the bridge sent a line to Open WebUI, its check for new messages could read that line before marking it as its own ("participant typed: [bridge] t=00:00:30 …"). A stop message holds the word "continue", so this could have resumed a stop. Lines are now marked as the bridge's before they are sent, and a line starting with `[bridge]` is never taken as typed.
+- **Safety: B1 before the session opened did nothing visible, and the next B2 opened the session.** It is now a real stop (sound, the bridge's line, STOPPED). B2 can't skip it; a sentence with "continue" brings it back to "press B2 to open".
+- **Session Display:** a large, read-only view for the participant, on a second screen or in a window. It shows what to do now, the tone as a word on its colour, the Master's line (also when too long to speak), each button by name with what it does right now, the levels, the next check-in and the microphone. See docs/SESSION.md.
+- **Check-ins say what to do:** after the cue and the Master's prelude, the bridge always says "Check-in. Press two." and shows "Check-in: press B2 within 20 s". A prelude like "check in with one word" can no longer mislead.
+- **The Master is asked not to think** (`chat_template_kwargs.enable_thinking=false`, Ollama `think=false`; `session.master_thinking` to allow it), and thinking Open WebUI keeps in a reply is never taken as the answer. A thinking model answered late or not at all and loaded the graphics card.
+- **Less voice work at the start:** at most 8 `prepare:` lines per reply (the brief asks for 8), one take each during a session.
+- **Speech:** `speak` lines up to 20 words are spoken (was 12); several `speak` parts in one reply are all said. Every line, spoken or not, is on the display.
+- **Games the hardware can't play are left out** (Pulls without B3/B4, Edge without the civet, Report and Quiet without the microphone).
+- **The session clock stops at End**; the Session page shows the Master's whole replies.
+- **Bluetooth: Connects by itself** per device (Devices page). An unused, remembered device (e.g. the Opossum) kept retrying and pushed B1/B2 off a 3-device adapter; untick it and it connects only when you press *Reconnect*.
+- **Session page lists buttons by name**, colour and connection; the address only when two share a name.
+- **Microphone:** a speech-recognition model that was never downloaded (any *Accuracy* but Small) is fetched once, then the microphone starts. It failed with "LocalEntryNotFoundError … outgoing traffic has been disabled".
+
 ## Unreleased — choose the microphone
 
 - **Listen with** (Voice page, Microphone): pick the microphone, e.g. your headset's, instead of always the Windows default. Switching restarts only the microphone; the voice model stays loaded. The Activity log says which microphone is listening ("microphone on (…, listening with …)"). With a headset, also pick it under *Sound to* and set *Listening on* to *Headphones*.

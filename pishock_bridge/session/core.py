@@ -93,6 +93,8 @@ class StateCore:
         self.checkin_opened_at: float | None = None
         self.pause_checkin_ok = False
         self.prelude = ""                          # the Master's phrase that starts every check-in and question
+        self.line: dict | None = None              # the line on the display: {"text", "tone", "spoken"}
+        self.held: dict[str, bool] = {}            # buttons held down right now (display only)
         self.truth_question: str | None = None     # ask: open question
         self.truth_until: float | None = None
         self.truth_opened_at: float | None = None
@@ -203,6 +205,7 @@ class StateCore:
         self.game_window_until = 0.0
         self.permission.clear()
         self.note(f"STOP: {reason}")
+        self.line = {"text": self.cfg.ooc_stop_line, "tone": "ooc", "spoken": True}
         actions += (self._beacon("red") + [Cue("stop"), Say(self.cfg.ooc_stop_line, "neutral", ooc=True),
                                            Post(self._fmt(OOC_STOP, reason))])
         return actions + self.ask("stop", "ACK")
@@ -220,6 +223,7 @@ class StateCore:
         self.checkin_until = self.now() + self.cfg.checkin_window_s
         self.checkin_opened_at = self.now()
         self.note(f"PAUSE: {reason}")
+        self.line = {"text": self.cfg.ooc_pause_line, "tone": "ooc", "spoken": True}
         return ([StopAll(f"pause: {reason}")] + self._beacon("cyan", "off", "slow")
                 + [Cue("checkin"), Say(self.cfg.ooc_pause_line, "neutral", ooc=True),
                    Post(self._fmt(OOC_PAUSE, reason))])
@@ -375,6 +379,7 @@ class StateCore:
             return []
         now = self.now()
         pressed = bool(data.get("pressed"))
+        self.held[label] = pressed
         self.log.write("button", label=label, pressed=pressed, reason=data.get("reason"))
         if pressed:
             if label == "B1":
@@ -658,9 +663,9 @@ class StateCore:
         return self.ask("truth", "DECIDE truth")
 
     def _speech(self, cmd: Command) -> list:
-        if cmd.force_tts or len(cmd.text.split()) <= self.cfg.speak_max_words:
-            return [Say(cmd.text, self.tone)]
-        return []      # long lines stay on screen (they are in the chat already)
+        spoken = cmd.force_tts or len(cmd.text.split()) <= self.cfg.speak_max_words
+        self.line = {"text": cmd.text, "tone": self.tone, "spoken": spoken}   # shown either way
+        return [Say(cmd.text, self.tone)] if spoken else []
 
     def _pulse(self, requested: int | None) -> list:
         output = self.cfg.pulse_output

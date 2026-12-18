@@ -33,6 +33,7 @@ class Template:
     games: dict[str, GameSpec]
     rest_s: float = 15.0
     notes_for_master: list[str] = field(default_factory=list)
+    display: list[str] = field(default_factory=list)   # extra Session Display panels: phase, grade
 
     @classmethod
     def from_dict(cls, data: dict) -> "Template":
@@ -40,7 +41,8 @@ class Template:
         phases = [Phase(p["id"], float(p["start_min"]), p.get("title", p["id"]), list(p.get("games", [])),
                         bool(p.get("break", False))) for p in data["phases"]]
         template = cls(data["id"], data.get("title", data["id"]), float(data["minutes"]), data.get("summary", ""),
-                       phases, games, float(data.get("rest_s", 15)), list(data.get("notes_for_master", [])))
+                       phases, games, float(data.get("rest_s", 15)), list(data.get("notes_for_master", [])),
+                       [str(x) for x in data.get("display", [])])
         template.validate()
         return template
 
@@ -74,7 +76,7 @@ class Template:
         note = ("Left out today (the hardware isn't there): "
                 + ", ".join(f"{n} ({why})" for n, why in missing.items()) + ". Don't ask for them.")
         return Template(self.id, self.title, self.minutes, self.summary, phases, games, self.rest_s,
-                        self.notes_for_master + [note]), missing
+                        self.notes_for_master + [note], list(self.display)), missing
 
     def phase_at(self, minutes: float) -> Phase:
         current = self.phases[0]

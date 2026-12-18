@@ -130,8 +130,45 @@ class SessionRunner:
             "waiting_for_master": bool(core.decisions), "chat_url": self.chat_url, "error": self.error,
             "latency_s": round(getattr(self.conductor, "last_latency", None) or 0, 1) or None,
             "dry_run": self.dry_run,
+            "tone": core.tone, "line": core.line, "next_game": core.next_game,
+            "game_describe": run.spec.describe if run else "", "game_seconds": run.spec.seconds if run else None,
+            "buttons": self._buttons(), "display": list(getattr(self.template, "display", []) or []),
             "screen": [{"who": who, "text": text} for _t, who, text in list(self.transcript)[-12:]],
         }
+
+    def _buttons(self) -> list[dict]:
+        """B1..B4 and the civet as the participant needs them: name, connected, held, and what it does now."""
+        core, cfg = self.core, self.cfg
+        run, state = core.game_run, core.state
+        devices = getattr(getattr(self.hub, "ble_manager", None), "devices", {}) or {}
+        status = getattr(self.hub, "dg_status", {}) or {}
+        out = []
+        for label, sensor in [(b, cfg.buttons.get(b, "")) for b in ("B1", "B2", "B3", "B4")] + [("civet", cfg.civet)]:
+            if not sensor:
+                continue
+            address = sensor.split(":", 1)[1]                    # "pawprint:AA:BB:..." / "civet:AA:BB:..."
+            device = devices.get(address.upper())
+            if label == "B1":
+                role = "STOP. Always."
+            elif label == "B2":
+                if core.checkin_until is not None:
+                    role = "PRESS NOW: check-in"
+                elif state is State.SETUP:
+                    role = "press to open the session"
+                elif state is State.PAUSED:
+                    role = "press if you're okay"
+                elif run is not None and run.spec.b2:
+                    role = f"press: {run.spec.name}"
+                else:
+                    role = "answers check-ins"
+            elif label in ("B3", "B4"):
+                role = f"PULL: {run.spec.name}" if run is not None and run.spec.pulls else "don't pull now (it pauses)"
+            else:
+                role = ("don't squeeze: a squeeze is a miss" if run is not None and run.spec.grade == "cuts"
+                        else "a squeeze cuts everything")
+            out.append({"label": label, "name": device.label if device else address, "role": role,
+                        "connected": status.get(address.upper()) == "Connected", "held": bool(core.held.get(label))})
+        return out
 
     def _say(self, who: str, text: str) -> None:
         self.transcript.append((time.monotonic(), who, str(text)[:4000]))   # whole replies, not the first lines
