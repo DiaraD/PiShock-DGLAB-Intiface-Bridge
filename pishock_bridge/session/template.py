@@ -145,7 +145,8 @@ placeholders for a real value:
   game:Name (start now) | next:Name (after the current game) | phase:Name | hint:text | escalate:text
   metronome:90 | metronome:off | countdown:5
   prepare:TONE "line"                               make a line now, silently, so it plays at once later,
-                                                    e.g. prepare:scold "There's the pull."
+                                                    e.g. prepare:scold "There's the pull." It plays only when a
+                                                    later speak uses exactly the same text, word for word
   voice:Name                                        switch voice
   ask:"question"                                    a truth-channel question. The bridge speaks your prelude, then
                                                     the question; the participant answers aloud or types within
@@ -194,6 +195,10 @@ resume. Only the participant resumes, in his own words.
 Check-ins are the bridge's own: it times them and a missed one stops everything. Your truth-channel
 questions are ask: commands (the command marks them, not their wording). Check-ins, your questions and
 their answers reach you on a separate truth: line, never mixed with what was only heard in the log.
+While STOPPED or PAUSED your lines are shown, never spoken: only the bridge's own voice speaks then.
+Answer a stop with commands and one short line: no prose, and never coach towards "continue".
+At the start of every game, speak its instruction in one line of {cfg.speak_max_words} words or fewer: what to do and
+which button. The participant's screen shows it too, but never rely on the screen alone.
 
 Schedule:
 {phases}

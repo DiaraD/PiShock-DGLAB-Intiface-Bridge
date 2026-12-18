@@ -93,7 +93,8 @@ class StateCore:
         self.checkin_opened_at: float | None = None
         self.pause_checkin_ok = False
         self.prelude = ""                          # the Master's phrase that starts every check-in and question
-        self.line: dict | None = None              # the line on the display: {"text", "tone", "spoken"}
+        self.line: dict | None = None              # the line on the display: {"text", "tone", "spoken", "note"}
+        self.lines: list[dict] = []                # the last three, oldest first (the display dims the older two)
         self.held: dict[str, bool] = {}            # buttons held down right now (display only)
         self.truth_question: str | None = None     # ask: open question
         self.truth_until: float | None = None
@@ -128,6 +129,11 @@ class StateCore:
     def note(self, text: str, **data) -> None:
         """A human-readable line for the log and the Master's next context line."""
         self.log.write("note", text=text, st=round(self.session_time(), 1), state=self.state.value, **data)
+
+    def show_line(self, text: str, tone: str, spoken: bool, note: str = "") -> None:
+        """What the display shows as the current line (and keeps as one of the last three)."""
+        self.line = {"text": text, "tone": tone, "spoken": spoken, "note": note}
+        self.lines = (self.lines + [self.line])[-3:]
 
     def truth(self, text: str, **data) -> None:
         """A truth-channel entry: check-ins and the Master's questions, and their answers. Logged as their
@@ -205,7 +211,7 @@ class StateCore:
         self.game_window_until = 0.0
         self.permission.clear()
         self.note(f"STOP: {reason}")
-        self.line = {"text": self.cfg.ooc_stop_line, "tone": "ooc", "spoken": True}
+        self.show_line(self.cfg.ooc_stop_line, "ooc", True)
         actions += (self._beacon("red") + [Cue("stop"), Say(self.cfg.ooc_stop_line, "neutral", ooc=True),
                                            Post(self._fmt(OOC_STOP, reason))])
         return actions + self.ask("stop", "ACK")
@@ -223,7 +229,7 @@ class StateCore:
         self.checkin_until = self.now() + self.cfg.checkin_window_s
         self.checkin_opened_at = self.now()
         self.note(f"PAUSE: {reason}")
-        self.line = {"text": self.cfg.ooc_pause_line, "tone": "ooc", "spoken": True}
+        self.show_line(self.cfg.ooc_pause_line, "ooc", True)
         return ([StopAll(f"pause: {reason}")] + self._beacon("cyan", "off", "slow")
                 + [Cue("checkin"), Say(self.cfg.ooc_pause_line, "neutral", ooc=True),
                    Post(self._fmt(OOC_PAUSE, reason))])
@@ -602,6 +608,10 @@ class StateCore:
                 self.note(f"ask refused (state {self.state.value})")
             if self.state is State.SETUP and cmd.text and "no grammar" not in cmd.unknown:
                 actions += self._speech(cmd)
+            elif self.state in (State.STOPPED, State.PAUSED) and cmd.text and "no grammar" not in cmd.unknown:
+                # Never spoken while stopped or paused: only the bridge's own out-of-character voice speaks then.
+                self.show_line(cmd.text, cmd.tone or self.tone, False,
+                               f"shown only: the session is {self.state.value.lower()}")
             return actions
         if cmd.tone:
             self.tone = cmd.tone
@@ -664,7 +674,7 @@ class StateCore:
 
     def _speech(self, cmd: Command) -> list:
         spoken = cmd.force_tts or len(cmd.text.split()) <= self.cfg.speak_max_words
-        self.line = {"text": cmd.text, "tone": self.tone, "spoken": spoken}   # shown either way
+        self.show_line(cmd.text, self.tone, spoken, "" if spoken else "too long to be spoken: shown here only")
         return [Say(cmd.text, self.tone)] if spoken else []
 
     def _pulse(self, requested: int | None) -> list:

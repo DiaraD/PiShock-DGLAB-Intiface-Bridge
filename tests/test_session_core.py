@@ -904,3 +904,44 @@ def test_the_session_clock_stops_at_the_end():
     at_end = core.session_time()
     clock.t += 60
     assert core.session_time() == at_end
+
+
+def test_while_stopped_or_paused_the_masters_lines_are_shown_never_spoken():
+    core, clock, _ = opened()
+    press(core, clock, "B1")
+    actions = core.apply(parse_reply('tone:neutral | speak "All off. Breathe."'))
+    assert not any(isinstance(a, Say) for a in actions)
+    assert core.line == {"text": "All off. Breathe.", "tone": "neutral", "spoken": False,
+                         "note": "shown only: the session is stopped"}
+    assert [l["text"] for l in core.lines] == ["Stopped. Everything is off. Are you with me?", "All off. Breathe."]
+    core, clock, _ = opened()
+    core.pause("test")
+    assert not any(isinstance(a, Say) for a in core.apply(parse_reply('speak "Still here?"')))
+    assert core.line["note"] == "shown only: the session is paused"
+
+
+def test_the_display_keeps_the_last_three_lines():
+    core, clock, _ = opened()
+    for text in ("One.", "Two.", "Three.", "Four."):
+        core.apply(parse_reply(f'tone:praise | speak "{text}"'))
+    assert [l["text"] for l in core.lines] == ["Two.", "Three.", "Four."] and core.line["text"] == "Four."
+
+
+def test_games_show_a_live_counter():
+    from pishock_bridge.session.games import GameRun, GameSpec
+    count = GameRun(GameSpec("Count", 60, grade="count", target=12), 0.0)
+    for t in (1, 2, 3):
+        count.press(t)
+    assert count.progress(5) == "presses 3/12"
+    beat = GameRun(GameSpec("Metronome", 60, grade="on_beat", metronome_bpm=60, target=0.7, tolerance=3), 0.0)
+    beat.press(1.05)
+    beat.press(1.5)
+    assert beat.progress(2.1) == "on the beat 1/3 · off 1"
+    zero = GameRun(GameSpec("Zero", 5, grade="timing", countdown=10), 0.0)
+    assert zero.progress(3) == "press once, exactly at zero"
+    race = GameRun(GameSpec("Race", 10, grade="race", countdown=5), 0.0, best=14)
+    assert race.progress(2) == "starts in 3" and race.progress(6) == "presses 0 · best 14"
+    gap = GameRun(GameSpec("KeepAlive", 90, grade="gap", max_gap_s=8), 0.0)
+    gap.press(4)
+    assert gap.progress(10) == "6 s since the last press (at most 8)"
+    assert GameRun(GameSpec("Edge", 120, grade="cuts"), 0.0).progress(1) == "cuts 0 (allowed 0)"

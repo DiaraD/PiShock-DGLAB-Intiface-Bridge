@@ -94,8 +94,12 @@ It shows:
 - the **tone as a word** on its colour (praise green, scold red, command
   amber, tease/playful yellow, cold/flat grey, neutral white, the bridge's
   own lines blue); the colour only reinforces the word;
+- the game's **live counter** ("presses 7/12", "on the beat 9/14 · off 2",
+  "6 s since the last press") from the same events the grade uses;
 - the Master's **current line**, verbatim, also when it was too long to be
-  spoken;
+  spoken, with the two lines before it dimmed above it. While STOPPED or
+  PAUSED the Master's lines are shown but never spoken (marked "shown only");
+  only the bridge's own voice speaks then;
 - **each button and the civet**: name, connected or not, held down, and
   what it does right now (B1 "STOP. Always.", B2 "PRESS NOW: check-in",
   B3/B4 "PULL" during Pulls…);

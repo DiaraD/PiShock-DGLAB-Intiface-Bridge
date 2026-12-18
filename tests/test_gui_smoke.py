@@ -831,8 +831,13 @@ def test_session_display_shows_what_to_do_the_tone_word_the_line_and_the_buttons
         for tone, word in (('praise', 'PRAISE'), ('cold', 'COLD'), ('playful', 'PLAYFUL'), ('ooc', 'BRIDGE')):
             display.show({**base, 'line': {'text': 'x', 'tone': tone, 'spoken': True}})
             assert display.badge.cget('text').startswith(word)
-        display.show({**base, 'line': {'text': 'a ' * 30, 'tone': 'tease', 'spoken': False}})
+        display.show({**base, 'line': {'text': 'a ' * 30, 'tone': 'tease', 'spoken': False,
+                                       'note': 'too long to be spoken: shown here only'}})
         assert 'too long to be spoken' in display.line_note.cget('text')
+        lines = [{'text': 'One.', 'tone': 'praise'}, {'text': 'Two.', 'tone': 'scold'}, {'text': 'Three.', 'tone': 'tease'}]
+        display.show({**base, 'lines': lines, 'line': lines[-1], 'game_progress': 'presses 7/12'})
+        assert [l.cget('text') for l in display.older] == ['PRAISE:  One.', 'SCOLD:  Two.']   # older two, dimmed
+        assert display.line.cget('text') == 'Three.' and 'PRESSES 7/12' in display.todo.cget('text')
         display.show({**base, 'checkin_open': True, 'next_checkin_s': None})
         assert 'Press B2 now' in display.todo.cget('text') and display.checkin.cget('text') == 'CHECK-IN: PRESS B2'
         display.show({**base, 'state': 'STOPPED', 'stop_reason': 'B1 pressed', 'game': None})

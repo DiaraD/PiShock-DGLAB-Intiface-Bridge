@@ -113,6 +113,34 @@ class GameRun:
         self._last_level_t = now
         self._loud = db > self.spec.quiet_db and not muted
 
+    def progress(self, now: float) -> str:
+        """A live counter for the display ("presses 7/12"), from the same events the grade uses."""
+        spec, kind = self.spec, self.spec.grade
+        if now < self.starts_at and kind != "timing":
+            return f"starts in {max(1, round(self.starts_at - now))}"
+        if kind == "count":
+            return f"presses {len(self.presses)}/{int(spec.target)}"
+        if kind == "pulls":
+            return f"pulls {self.pulls}/{int(spec.target)}"
+        if kind == "words":
+            return f"reports {len(self.words)}/{int(spec.target)}"
+        if kind == "on_beat":
+            beats = [b for b in self.beat_times() if b <= now + spec.window_s]
+            hits = sum(1 for p in self.presses if beats and min(abs(p - b) for b in beats) <= spec.window_s)
+            return f"on the beat {hits}/{len(beats)} · off {len(self.presses) - hits}"
+        if kind == "timing":
+            return "pressed" if self.presses else "press once, exactly at zero"
+        if kind == "race":
+            return f"presses {len(self.presses)}" + (f" · best {self.best:g}" if self.best is not None else "")
+        if kind == "gap":
+            last = max([self.starts_at] + self.presses)
+            return f"{max(0.0, now - last):.0f} s since the last press (at most {spec.max_gap_s:g})"
+        if kind == "quiet":
+            return f"loud {self.loud_s:.1f} s of {spec.max_loud_s:g} allowed"
+        if kind == "cuts":
+            return f"cuts {self.cuts} (allowed {spec.max_cuts})"
+        return ""
+
     # ------------------------------------------------------------ grading
     def beat_times(self) -> list[float]:
         if not self.spec.metronome_bpm:

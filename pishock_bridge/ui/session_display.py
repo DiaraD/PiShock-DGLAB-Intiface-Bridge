@@ -117,9 +117,14 @@ class SessionDisplay:
         self.todo = tk.Label(w, text="", font=self.fonts["huge"], fg=TEXT, bg=PANEL, justify="center",
                              wraplength=1200, padx=20, pady=18)
         self.todo.pack(fill="x", padx=24, pady=(10, 10))
+        # the two lines before the current one, dimmed
+        self.older = [self._label(w, "small", fg="#6a6a6a", anchor="w", justify="left", wraplength=1100)
+                      for _ in range(2)]
+        for label in self.older:
+            label.pack(fill="x", padx=(24 + 140, 24))
         # tone badge and the Master's line
         say = tk.Frame(w, bg=BG)
-        say.pack(fill="x", padx=24, pady=(4, 10))
+        say.pack(fill="x", padx=24, pady=(4, 4))
         self.badge = tk.Label(say, text="", font=self.fonts["mid"], width=10, padx=12, pady=10)
         self.badge.pack(side="left", anchor="n")
         self.line = tk.Label(say, text="", font=self.fonts["line"], fg=TEXT, bg=BG, justify="left",
@@ -129,26 +134,28 @@ class SessionDisplay:
         self.line_note.pack(fill="x", padx=24)
         # buttons
         self.buttons = tk.Frame(w, bg=BG)
-        self.buttons.pack(fill="x", padx=24, pady=(14, 8))
+        self.buttons.pack(fill="x", padx=24, pady=(8, 6))
         self._button_cells: dict[str, tuple[tk.Frame, tk.Label, tk.Label, tk.Label]] = {}
         tk.Label(w, text="Read-only view: closing it changes nothing. Esc closes it.", font=self.fonts["tiny"],
                  fg="#555555", bg=BG).pack(side="bottom", pady=(0, 6))
         # levels, cuts, check-in, microphone
         bottom = tk.Frame(w, bg=BG)
         bottom.pack(fill="both", expand=True, padx=24, pady=(6, 4))
-        self.levels = tk.Canvas(bottom, bg=BG, highlightthickness=0, height=150)
+        self.levels = tk.Canvas(bottom, bg=BG, highlightthickness=0, height=56)
         self.levels.pack(side="left", fill="both", expand=True)
         side = tk.Frame(bottom, bg=BG)
         side.pack(side="right", fill="y", padx=(20, 0))
         self.checkin = self._label(side, "mid", anchor="e")
         self.checkin.pack(anchor="e")
-        self.cuts = self._label(side, "small", fg=MUTED, anchor="e")
-        self.cuts.pack(anchor="e", pady=(6, 0))
-        self.mic_text = self._label(side, "tiny", fg=MUTED, anchor="e")
+        row = tk.Frame(side, bg=BG)
+        row.pack(anchor="e", pady=(4, 0))
+        self.cuts = self._label(row, "tiny", fg=MUTED, anchor="w")
+        self.cuts.pack(side="left", padx=(0, 12))
+        self.mic_text = self._label(row, "tiny", fg=MUTED, anchor="e")
         self.mic_text.configure(text="Microphone")
-        self.mic_text.pack(anchor="e", pady=(8, 0))
-        self.mic_bar = tk.Canvas(side, bg=PANEL, highlightthickness=0, width=260, height=18)
-        self.mic_bar.pack(anchor="e")
+        self.mic_text.pack(side="left", padx=(0, 6))
+        self.mic_bar = tk.Canvas(row, bg=PANEL, highlightthickness=0, width=120, height=14)
+        self.mic_bar.pack(side="left")
 
     def place(self, placement: str) -> None:
         """auto: full screen on a second screen if there is one, else a window; N: full screen on screen N."""
@@ -175,6 +182,8 @@ class SessionDisplay:
             self.fonts[name].configure(size=max(9, int(size * k)))
         self.todo.configure(wraplength=width - 100)
         self.line.configure(wraplength=width - 360)
+        for label in self.older:
+            label.configure(wraplength=width - 220)
 
     # ------------------------------------------------------------ updates
     def show(self, snap: dict) -> None:
@@ -193,14 +202,22 @@ class SessionDisplay:
         if "grade" in (snap.get("display") or []) and snap.get("results"):
             extras.append(f"last: {snap['results'][-1]}")
         self.extra.configure(text="   ·   ".join(extras))
-        self.todo.configure(text=self._what_to_do(snap), **self._todo_colours(snap))
+        todo = self._what_to_do(snap)
+        # three or more lines (game, instruction, counter) in the smaller size, so the rest still fits
+        self.todo.configure(text=todo, font=self.fonts["huge" if todo.count("\n") < 2 else "big"],
+                            **self._todo_colours(snap))
         line = snap.get("line") or {}
         tone = (line.get("tone") or snap.get("tone") or "neutral") if line else (snap.get("tone") or "neutral")
         bg, fg = TONE_COLOURS.get(tone, TONE_COLOURS["neutral"])
         self.badge.configure(text=TONE_WORDS.get(tone, tone.upper()), bg=bg, fg=fg)
         self.line.configure(text=line.get("text", "") if line else "")
-        self.line_note.configure(text="" if not line or line.get("spoken", True)
-                                 else "(too long to be spoken: shown here only)")
+        self.line_note.configure(text=f"({line['note']})" if line and line.get("note") else
+                                 ("" if not line or line.get("spoken", True) else "(shown here only)"))
+        earlier = [l for l in (snap.get("lines") or [])][:-1][-2:]
+        earlier = [None] * (2 - len(earlier)) + earlier
+        for label, old in zip(self.older, earlier):
+            label.configure(text="" if old is None else f"{TONE_WORDS.get(old.get('tone'), str(old.get('tone', '')).upper())}:"
+                                                         f"  {old.get('text', '')}")
         self._show_buttons(snap.get("buttons") or [])
         self._show_levels(snap.get("levels") or {})
         cuts = snap.get("cuts") or 0
@@ -231,7 +248,8 @@ class SessionDisplay:
         if snap.get("game"):
             left = snap.get("game_left_s")
             head = f"{snap['game']}" + (f"   {_clock(left)} left" if left is not None and left >= 0 else "")
-            return f"{head}\n{snap.get('game_describe') or ''}".strip()
+            progress = snap.get("game_progress") or ""
+            return "\n".join(x for x in (head, snap.get("game_describe") or "", progress.upper()) if x)
         if state == "RUNNING":
             nxt = snap.get("next_game")
             return "Wait for the next game." + (f"\nNext: {nxt}" if nxt else "")
@@ -281,19 +299,21 @@ class SessionDisplay:
                              fg="#000000" if hot else (MUTED if b.get("connected") else OFF))
 
     def _show_levels(self, levels: dict) -> None:
+        """Every output side by side: name and percent above a bar. One row, whatever their number."""
         c = self.levels
         c.delete("all")
         width = max(200, c.winfo_width())
-        row = 30
-        c.configure(height=max(60, row * max(1, len(levels)) + 8))
+        c.configure(height=56)
+        if not levels:
+            return
+        cell = width / len(levels)
         for i, (name, level) in enumerate(levels.items()):
-            y = 6 + i * row
-            c.create_text(0, y + 12, text=name, fill=TEXT, anchor="w", font=self.fonts["small"])
-            x0, x1 = 170, width - 90
-            c.create_rectangle(x0, y + 3, x1, y + 22, fill=PANEL, outline="")
-            c.create_rectangle(x0, y + 3, x0 + (x1 - x0) * max(0, min(100, level)) / 100, y + 22,
-                               fill="#f2d27e", outline="")
-            c.create_text(width - 4, y + 12, text=f"{level} %", fill=TEXT, anchor="e", font=self.fonts["small"])
+            x0, x1 = i * cell, (i + 1) * cell - 16
+            c.create_text(x0, 12, text=name, fill=TEXT, anchor="w", font=self.fonts["small"])
+            c.create_text(x1, 12, text=f"{level} %", fill=TEXT, anchor="e", font=self.fonts["small"])
+            c.create_rectangle(x0, 30, x1, 48, fill=PANEL, outline="")
+            c.create_rectangle(x0, 30, x0 + (x1 - x0) * max(0, min(100, level)) / 100, 48, fill="#f2d27e",
+                               outline="")
 
     def mic(self, db: float, muted: bool = False) -> None:
         if self.closed:
@@ -302,7 +322,7 @@ class SessionDisplay:
         c.delete("all")
         width = int(c.cget("width"))
         share = max(0.0, min(1.0, (float(db) + 70) / 70))
-        c.create_rectangle(0, 0, width * share, 18, fill="#555555" if muted else OK, outline="")
+        c.create_rectangle(0, 0, width * share, 14, fill="#555555" if muted else OK, outline="")
         self.mic_text.configure(text=f"Microphone {db:.0f} dB" + (" (muted while the bridge speaks)" if muted else ""))
 
     def _tick(self):
