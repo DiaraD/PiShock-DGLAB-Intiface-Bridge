@@ -907,6 +907,7 @@ class MainWindow:
         self.settings.dglab_remembered_devices = [
             d for d in self.settings.dglab_remembered_devices if norm(d.get('address', '')) != address]
         self.settings.dglab_remembered = {}
+        self.settings.dglab_manual = [a for a in self.settings.dglab_manual if a.upper() != address.upper()]
         for store in (self.dg_status, self.dg_output_note, self.dg_frame, self.dg_frame_time):
             store.pop(address, None)
         for key in [k for k in self.dg_intiface if k[0] == address]:
@@ -942,6 +943,20 @@ class MainWindow:
         self.log('Reconnecting ' + (self.ble_manager.devices[address].label
                                     if address in self.ble_manager.devices else 'all remembered devices'),
                  source='dglab')
+
+    def set_device_auto(self, address: str, value: bool):
+        """One remembered device: reconnect by itself, or only when Reconnect is pressed."""
+        key = address.upper().replace('-', ':')
+        manual = [a for a in self.settings.dglab_manual if a.upper() != key]
+        if not value:
+            manual.append(key)
+        self.settings.dglab_manual = manual
+        self.ble_manager.set_device_auto(key, value)
+        self.persist(push=False)
+        label = self.ble_manager.devices[key].label if key in self.ble_manager.devices else key
+        self.log(f'{label}: ' + ('connects by itself' if value else 'connects only when you press Reconnect'),
+                 source='dglab')
+        self.emit('dg-devices')
 
     def set_auto_connect(self, value: bool):
         self.settings.dglab_auto_connect = bool(value)

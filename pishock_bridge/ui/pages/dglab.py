@@ -46,6 +46,10 @@ class DGLabPage(Page):
         self.rename_btn.pack(side='left', padx=(S(8), 0))
         self.forget_btn = ttk.Button(bar, text='Forget', style='Ghost.TButton', command=self._forget)
         self.forget_btn.pack(side='right')
+        self.device_auto = tk.BooleanVar(value=True)
+        self.device_auto_box = ttk.Checkbutton(bar, text='Connects by itself', variable=self.device_auto,
+                                               command=self._toggle_device_auto)
+        self.device_auto_box.pack(side='right', padx=(0, S(10)))
         self.rename_row = ttk.Frame(saved.body, style='Card.TFrame')
         self.rename_var = tk.StringVar()
         ttk.Label(self.rename_row, text='New name', style='Small.Card.TLabel').pack(side='left')
@@ -135,6 +139,8 @@ class DGLabPage(Page):
         for address, device in rows.items():
             label = device.label if device else '(pairing…)'
             kind = SHORT_KIND.get(device.kind, device.kind) if device else ''
+            if address in getattr(app.ble_manager, 'manual', ()):
+                kind += ' · on Reconnect only'
             self.tree.insert('', 'end', iid=address, values=(label, kind, app.dg_status.get(address, 'Disconnected'),
                                                              address))
         ids = self.tree.get_children()
@@ -158,10 +164,16 @@ class DGLabPage(Page):
 
     def _selected_changed(self):
         has = bool(self.selected() and self.selected() in self.app.ble_manager.devices)
-        for button in (self.reconnect_btn, self.rename_btn, self.forget_btn):
+        for button in (self.reconnect_btn, self.rename_btn, self.forget_btn, self.device_auto_box):
             button.state(['!disabled' if has else 'disabled'])
+        if has:
+            self.device_auto.set(self.selected() not in getattr(self.app.ble_manager, 'manual', ()))
         if not has:
             self.rename_row.pack_forget()
+
+    def _toggle_device_auto(self):
+        if self.selected():
+            self.app.set_device_auto(self.selected(), self.device_auto.get())
 
     def _reconnect(self):
         if self.selected():

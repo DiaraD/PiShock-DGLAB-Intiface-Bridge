@@ -1202,3 +1202,58 @@ async def test_enable_api_moves_on_when_its_port_was_taken(hub):
         await ws.close()
     finally:
         blocker.close()
+
+
+def test_a_device_set_not_to_connect_by_itself_connects_only_on_reconnect():
+    # Found on a 3-place Bluetooth adapter: an unused, remembered Opossum kept retrying and pushed out B1/B2.
+    import queue
+    from pishock_bridge.dglab_connection import DGConnectionManager
+    client = PawBLE()
+    tries = []
+
+    async def connector(address, **kw):
+        tries.append(address)
+        return client, 'BLE'
+    manager = DGConnectionManager(queue.Queue(), RememberedDevice(PAW_ADDR, PAWPRINT, 'Paw'), False,
+                                  connector=connector, retry_seconds=0.05)
+    manager.configure_outputs({'A': False, 'B': False}, 'ws://127.0.0.1:9', None)
+    manager.start()
+    try:
+        time.sleep(0.4)
+        assert tries == []                                  # not by itself
+        manager.reconnect()
+        assert wait_until(lambda: len(tries) == 1)          # but when asked
+        time.sleep(0.3)
+        assert len(tries) == 1
+    finally:
+        manager.shutdown()
+        manager.thread.join(timeout=3)
+
+
+def test_the_choice_of_devices_that_connect_by_themselves_reaches_each_manager():
+    import queue
+    from pishock_bridge.dglab_connection import DGMultiConnectionManager
+    opossum = RememberedDevice('AA:BB:CC:DD:EE:01', 'Opossum vibration controller (V1)', 'Opossum')
+    box = RememberedDevice('AA:BB:CC:DD:EE:02', 'DG-LAB Coyote e-stim 3.0', 'Powerbox')
+
+    class FakeManager:
+        def __init__(self, events, remembered, auto_connect):
+            self.auto_connect, self.calls = auto_connect, []
+        def start(self): pass
+        def set_auto_connect(self, value): self.calls.append(value)
+        def shutdown(self): pass
+    multi = DGMultiConnectionManager(queue.Queue(), [opossum, box], manager_factory=FakeManager)
+    multi.set_manual(['aa:bb:cc:dd:ee:01'])                        # before start: applied directly
+    assert multi.managers[opossum.address].auto_connect is False and multi.managers[box.address].auto_connect
+    multi.start()
+    multi.set_auto_connect(True)                                    # the global switch keeps the choice
+    assert multi.managers[opossum.address].calls[-1] is False and multi.managers[box.address].calls[-1] is True
+    multi.set_device_auto(opossum.address, True)
+    assert multi.managers[opossum.address].calls[-1] is True and multi.manual == set()
+
+
+def test_the_list_of_devices_that_dont_connect_by_themselves_is_checked():
+    from pishock_bridge.models import Settings
+    Settings(dglab_manual=['AA:BB:CC:DD:EE:01']).validate()
+    with pytest.raises(ValueError):
+        Settings(dglab_manual=['not an address']).validate()

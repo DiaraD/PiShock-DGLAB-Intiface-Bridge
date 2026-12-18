@@ -247,6 +247,7 @@ class DGConnectionManager:
         self.actions: queue.Queue[tuple] = queue.Queue()
         self.remembered = remembered
         self.auto_connect = auto_connect
+        self.once = False          # Reconnect pressed: connect this time even if it doesn't connect by itself
         self.connector = connector or reconnect_remembered
         self.pairer = pairer or pair_initial
         self.retry_seconds = retry_seconds
@@ -457,6 +458,7 @@ class DGConnectionManager:
                             self.events.put(("device-status", (arg.address, "Connection failed")))
                             self.events.put(("status", f"{arg.label}: Initial connection failed: {type(exc).__name__}: {str(exc)[:165]}"))
                     elif cmd == "reconnect" and self.remembered:
+                        self.once = True
                         failed_output_client = None
                         failed_sensor_client = None
                         await stop_output('all')
@@ -477,8 +479,9 @@ class DGConnectionManager:
                     label = self.remembered.label if self.remembered else "DG-LAB controller"
                     if self.remembered:
                         self.events.put(("device-status", (self.remembered.address, "Disconnected")))
-                    self.events.put(("status", f"{label}: Bluetooth disconnected; reconnect pending"))
-                if (current is None and self.remembered is not None and self.auto_connect and
+                    self.events.put(("status", f"{label}: Bluetooth disconnected; " + (
+                        "reconnect pending" if self.auto_connect else "press Reconnect to connect it again")))
+                if (current is None and self.remembered is not None and (self.auto_connect or self.once) and
                         time.monotonic() - attempted >= self.retry_seconds):
                     attempted = time.monotonic()
                     self.events.put(("status", f"Reconnecting {self.remembered.label} without pairing mode…"))
@@ -494,6 +497,7 @@ class DGConnectionManager:
                         if not current.is_connected:
                             raise ConnectionError("Bluetooth GATT not connected")
                         active = self.remembered
+                        self.once = False
                         self.events.put(("device-status", (active.address, "Connected")))
                         self.events.put(("status", f"Connected: {active.label} using {method}"))
                     except Exception as exc:
@@ -633,6 +637,7 @@ class DGMultiConnectionManager:
         self.output_options = None
         self.output_external: dict = {}
         self.pawprint_config: dict = {}
+        self.manual: set[str] = set()      # remembered, but connected only when Reconnect is pressed
         for item in remembered or []:
             self._ensure(item)
 
@@ -650,7 +655,7 @@ class DGMultiConnectionManager:
                 self.devices[key] = device
             return self.managers[key]
         manager = self.manager_factory(self.events, remembered=device if remembered else None,
-                                       auto_connect=self.auto_connect)
+                                       auto_connect=self.auto_connect and key not in self.manual)
         if remembered:
             self.devices[key] = device
         self.managers[key] = manager
@@ -695,8 +700,25 @@ class DGMultiConnectionManager:
 
     def set_auto_connect(self, value: bool):
         self.auto_connect = bool(value)
-        for manager in self.managers.values():
-            manager.set_auto_connect(value)
+        for key, manager in self.managers.items():
+            manager.set_auto_connect(bool(value) and key not in self.manual)
+
+    def set_manual(self, addresses) -> None:
+        """Devices that stay remembered but don't reconnect by themselves: each one takes a place on the
+        Bluetooth adapter, and an unused one can push out a device the session needs."""
+        self.manual = {str(a).upper().replace('-', ':') for a in addresses or ()}
+        for key, manager in self.managers.items():
+            want = self.auto_connect and key not in self.manual
+            if self._started:
+                manager.set_auto_connect(want)
+            else:
+                manager.auto_connect = want
+
+    def set_device_auto(self, address: str, value: bool) -> None:
+        key = address.upper().replace('-', ':')
+        manual = set(self.manual)
+        manual.discard(key) if value else manual.add(key)
+        self.set_manual(manual)
 
     def configure_outputs(self, enabled: dict, url: str, options, external: dict | None = None,
                           pawprint: dict | None = None):

@@ -73,6 +73,8 @@ class Hub:
             except (ValueError, KeyError, TypeError):
                 pass
         self.ble_manager = dg_factory(self.dg_events, remembered, settings.dglab_auto_connect)
+        if hasattr(self.ble_manager, 'set_manual'):
+            self.ble_manager.set_manual(settings.dglab_manual)
         self.service: BridgeService | None = None
         self.stopping_thread: threading.Thread | None = None
         self.api_key = ''

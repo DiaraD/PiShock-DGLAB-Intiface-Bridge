@@ -69,6 +69,7 @@ class Settings:
     dglab_remembered: dict = field(default_factory=dict)  # v0.1.6 legacy migration
     dglab_remembered_devices: list[dict] = field(default_factory=list)
     dglab_auto_connect: bool = True
+    dglab_manual: list[str] = field(default_factory=list)   # remembered devices that don't reconnect by themselves
     dglab_enabled: dict = field(default_factory=dict)  # BLE address -> A/B expose flags
     dglab_coyote_strength: int = 20  # strength at Intiface 100%, device-native 0..200
     dglab_coyote_frequency: int = 80  # V3 frequency encoding 10..240
@@ -146,6 +147,10 @@ class Settings:
                for item in self.dglab_remembered_devices]
         if len(set(ids)) != len(ids):
             raise ValueError("Duplicate DG-LAB device address")
+        from .dglab_connection import ADDRESS_RE
+        if not isinstance(self.dglab_manual, list) or not all(
+                isinstance(a, str) and ADDRESS_RE.fullmatch(a) for a in self.dglab_manual):
+            raise ValueError("Invalid list of devices that don't reconnect by themselves")
         if not isinstance(self.dglab_enabled, dict):
             raise ValueError("Invalid DG-LAB exposure settings")
         for address, channels in self.dglab_enabled.items():

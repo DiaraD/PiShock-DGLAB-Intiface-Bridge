@@ -207,12 +207,28 @@ class SessionPage(Page):
         self.refresh_state()
 
     def _choices(self, label):
+        """Device names first: the address only (its last 5 characters) when two devices share a name."""
         items = self.found['civets'] if label == 'civet' else self.found['buttons']
-        return [NONE] + [f"{b['name']} ({b['id'].split(':', 1)[1]})" for b in items]
+        self._choice_ids = getattr(self, '_choice_ids', {})
+        counts: dict[str, int] = {}
+        for b in items:
+            counts[b['name']] = counts.get(b['name'], 0) + 1
+        out = [NONE]
+        for b in items:
+            parts = [b['name']]
+            if counts[b['name']] > 1:
+                parts.append('…' + b['id'].rsplit(':', 2)[-2][-2:] + ':' + b['id'].rsplit(':', 1)[-1]
+                             if b['id'].count(':') > 2 else b['id'])
+            if b.get('color') is not None:
+                parts.append(f"colour {b['color']}")
+            parts.append('connected' if b.get('connected') else 'not connected')
+            choice = ' · '.join(parts)
+            self._choice_ids[(label, choice)] = b['id']
+            out.append(choice)
+        return out
 
     def _id_from_choice(self, label, choice):
-        items = self.found['civets'] if label == 'civet' else self.found['buttons']
-        return next((b['id'] for b in items if choice.startswith(b['name'] + ' (')), '')
+        return getattr(self, '_choice_ids', {}).get((label, choice), '')
 
     def _fill_buttons(self):
         session = self.app.settings.session or {}
