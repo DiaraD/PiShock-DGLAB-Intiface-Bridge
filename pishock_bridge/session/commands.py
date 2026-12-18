@@ -89,8 +89,8 @@ def parse_line(line: str, cmd: Command) -> bool:
             rest, lowered = lowered + ":", lowered + ":"
         if lowered in SPEECH_VERBS:
             grammar = True
-            if text is not None:
-                cmd.text = text
+            if text is not None:          # several speak parts in one reply are said one after the other
+                cmd.text = f"{cmd.text} {text}" if cmd.text else text
                 cmd.force_tts = cmd.force_tts or lowered == "tts"
             continue
         match = _KEYVAL.match(rest) if rest else None

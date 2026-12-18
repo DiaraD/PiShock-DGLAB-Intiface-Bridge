@@ -206,6 +206,13 @@ class Hub:
             raise RuntimeError('A session is already running')
         cfg = self.session_config()
         template = template or load_template(cfg.template)
+        play = self.settings.play or {}
+        template, left_out = template.playable(
+            pulls=bool(cfg.buttons.get('B3') or cfg.buttons.get('B4')), civet=bool(cfg.civet),
+            mic=bool(play.get('enabled') and play.get('mic_enabled')))
+        if left_out:
+            self.log('Session: left out (hardware missing): '
+                     + ', '.join(f'{name} ({why})' for name, why in left_out.items()), source='session')
         if conductor is None and not (cfg.openwebui_url and cfg.master_model_id and cfg.api_key):
             raise ValueError('Set the Open WebUI address, API key and model on the Settings page')
         for output in cfg.outputs:

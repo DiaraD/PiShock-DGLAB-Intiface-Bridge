@@ -262,8 +262,11 @@ def test_civet_edge_cuts_levels():
 def test_speech_rules():
     core, clock, _ = opened()
     assert core.apply(parse_reply('tone:praise | speak "Good."')) == [Say("Good.", "praise")]
-    long = "word " * 20
-    assert core.apply(parse_reply(f'tone:tease | speak "{long.strip()}"')) == []
+    assert core.apply(parse_reply('speak "' + "word " * 19 + 'word"'))[0].text.count("word") == 20   # 20: spoken
+    long = "word " * 21
+    assert core.apply(parse_reply(f'tone:tease | speak "{long.strip()}"')) == []                      # 21: shown
+    both = core.apply(parse_reply('tone:praise | speak "Twelve out of twelve." | speak "Next: sixty beats."'))
+    assert both == [Say("Twelve out of twelve. Next: sixty beats.", "praise")]       # several parts: all said
     assert core.apply(parse_reply(f'tts "{long.strip()}"'))[0].text.startswith("word")
     assert core.apply(parse_reply("just chatting without any grammar")) == []
 
@@ -638,7 +641,7 @@ def test_brief_documents_every_tone_tts_hold_and_the_answer_deadline():
     from pishock_bridge.session.commands import TONES
     assert TONES == {"praise", "scold", "tease", "cold", "flat", "command", "playful", "neutral"}
     assert 'tts "line"' in text and "always spoken, whatever its length" in text
-    assert "spoken if 12 words or fewer" in text
+    assert "spoken if 20 words or fewer" in text
     assert "level:hold" in text and "explicitly no change" in text
     assert "Answer within 10 s" in text and "came too late" in text
 
@@ -741,7 +744,7 @@ def test_an_unanswered_question_becomes_a_checkin_and_a_missed_one_stops():
     assert core.checkin_until is None and core.truth_until is not None
     actions = advance(core, clock, 1.2)
     assert core.truth_until is None and core.checkin_until is not None
-    assert kinds(actions).count("Cue") == 1 and says(actions) == ["Truth now."]     # cue, then the prelude
+    assert kinds(actions).count("Cue") == 1 and says(actions) == ["Truth now.", "Check-in. Press two."]
     assert truths(core)[-2:] == ["no answer in 30 s: check-in instead", "check-in"]
     advance(core, clock, 20.5)
     assert core.state is State.STOPPED and core.stop_reason == "missed check-in"
@@ -760,12 +763,14 @@ def test_the_unanswered_questions_checkin_is_answered_with_b2_as_usual():
 def test_scheduled_checkins_play_the_prelude_and_report_on_the_truth_line():
     core, clock, _ = opened()
     actions = advance(core, clock, core.checkin_due - clock.t + 0.1)
-    assert says(actions) == []                                  # no prelude set: the cue alone
+    assert says(actions) == ["Check-in. Press two."]            # no prelude set: the cue and the instruction
     press(core, clock, "B2", 0.2)
     reply(core, 'prelude:"Truth now."')
     actions = advance(core, clock, core.checkin_due - clock.t + 0.1)
     cue = next(i for i, a in enumerate(actions) if isinstance(a, Cue) and a.name == "checkin")
     assert isinstance(actions[cue + 1], Say) and actions[cue + 1].text == "Truth now."
+    assert actions[cue + 2].text == "Check-in. Press two." and actions[cue + 2].ooc     # the bridge's own words
+    assert any(isinstance(a, Post) and "press B2" in a.text for a in actions)
     answered = press(core, clock, "B2", 0.2)
     line = next(a for a in answered if isinstance(a, AskConductor)).line
     assert "truth: " in line and "check-in answered in" in line
@@ -868,3 +873,34 @@ def test_the_end_word_after_a_stop_before_the_start_ends_it():
     press(core, clock, "B1")
     core.handle(Event("chat_user", {"text": "end"}))
     assert core.state is State.ENDED
+
+
+def test_prepare_is_capped_per_reply_and_says_so():
+    core, clock, _ = opened()
+    lines = "\n".join(f'prepare:command "Line {i}."' for i in range(20))
+    actions = core.apply(parse_reply(lines))
+    assert [len(a.lines) for a in actions if type(a).__name__ == "Prepare"] == [8]
+    assert "prepare: only the first 8 of 20 lines are made" in notes(core)
+
+
+def test_games_the_hardware_cannot_play_are_left_out():
+    template = load_template("thirty-minutes")
+    same, none = template.playable(pulls=True, civet=True, mic=True)
+    assert same is template and none == {}
+    today, left_out = template.playable(pulls=False, civet=False, mic=False)
+    assert left_out == {"Pulls": "no B3/B4", "Report": "no microphone", "Edge": "no civet", "Quiet": "no microphone"}
+    assert all(g not in left_out for p in today.phases for g in p.games) and "Pulls" not in today.games
+    assert "Left out today" in today.notes_for_master[-1] and "Pulls (no B3/B4)" in today.notes_for_master[-1]
+    assert "Pulls" in template.games                              # the saved template is untouched
+    core = StateCore(SessionConfig(buttons=dict(B), outputs=[OutputRole(DG, "estim-a", "level", 40)]).validate(),
+                     SessionLog(None, Clock()), Clock(), random.Random(1), today, {})
+    assert core.template.game("Pulls") is None
+
+
+def test_the_session_clock_stops_at_the_end():
+    core, clock, _ = opened()
+    advance(core, clock, 5)
+    core.end("test")
+    at_end = core.session_time()
+    clock.t += 60
+    assert core.session_time() == at_end

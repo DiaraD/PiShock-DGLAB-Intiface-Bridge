@@ -75,6 +75,7 @@ class SessionConfig:
     reconnect_settle_s: float = 1.5   # ignore B2-B4 game presses this long after a button reconnects
     decision_timeout_s: float = 10.0
     master_max_tokens: int = 1500     # the Master's longest answer (thinking counts); the model stops there
+    master_thinking: bool = False     # let the Master think before answering (slow; off: asks the server not to)
     update_every_s: float = 30.0      # also send the Master what happened when it has been quiet this long (0 = off)
     civet_cut: bool = True
 
@@ -90,7 +91,9 @@ class SessionConfig:
     heard_max_chars: int = 200
 
     # Speech: the Master's lines and the bridge's own out-of-character lines
-    speak_max_words: int = 12
+    speak_max_words: int = 20          # longer speak lines are only shown (tts is always spoken)
+    prepare_max: int = 8               # prepare: lines made per reply (each costs the voice model time)
+    checkin_line: str = "Check-in. Press two."   # the bridge's own words at every check-in, after the prelude
     ooc_stop_line: str = "Stopped. Everything is off. Are you with me?"
     ooc_pause_line: str = "Pause. Everything is off. Press two if you're okay."
 
@@ -164,7 +167,7 @@ class SessionConfig:
     # ------------------------------------------------------------ settings.json
     SAVED = ("openwebui_url", "master_model_id", "folder", "template", "buttons", "beacon", "civet",
              "pulse_intensity", "pulse_min_interval_s", "checkin_min_s", "checkin_max_s", "update_every_s",
-             "truth_window_s", "spoken_stop_words", "heard_to_master", "civet_cut", "master_max_tokens")
+             "truth_window_s", "spoken_stop_words", "heard_to_master", "civet_cut", "master_max_tokens", "master_thinking")
 
     @classmethod
     def from_settings(cls, data: dict | None) -> "SessionConfig":

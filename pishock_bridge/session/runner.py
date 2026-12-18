@@ -134,7 +134,7 @@ class SessionRunner:
         }
 
     def _say(self, who: str, text: str) -> None:
-        self.transcript.append((time.monotonic(), who, str(text)[:600]))
+        self.transcript.append((time.monotonic(), who, str(text)[:4000]))   # whole replies, not the first lines
 
     def typed(self, text: str) -> None:
         """The participant typed on the Session page (dry runs, or as well as the chat)."""
@@ -197,7 +197,8 @@ class SessionRunner:
         elif isinstance(action, Countdown):
             hub.play_countdown("start", start=action.start, interval_s=1.0)
         elif isinstance(action, Prepare):
-            hub.play_prepare([{"text": text, "tone": tone} for tone, text in action.lines])
+            # one take each in a session: the voice model shares the graphics card with the Master
+            hub.play_prepare([{"text": text, "tone": tone} for tone, text in action.lines], takes=1)
         elif isinstance(action, Voice):
             hub.play_voice(action.name)
         elif isinstance(action, GameNote):

@@ -86,6 +86,7 @@ class StateCore:
         self.levels = {o: 0 for o in cfg.level_outputs}
         self.cuts = 0
         self.opened_at: float | None = None
+        self.ended_at: float | None = None          # the session clock stops here
         self.pulse_last_at = -math.inf
         self.checkin_due: float | None = None
         self.checkin_until: float | None = None
@@ -118,7 +119,9 @@ class StateCore:
         return self.clock()
 
     def session_time(self) -> float:
-        return 0.0 if self.opened_at is None else self.now() - self.opened_at
+        if self.opened_at is None:
+            return 0.0
+        return (self.ended_at if self.ended_at is not None else self.now()) - self.opened_at
 
     def note(self, text: str, **data) -> None:
         """A human-readable line for the log and the Master's next context line."""
@@ -130,8 +133,12 @@ class StateCore:
         self.log.write("truth", text=text, st=round(self.session_time(), 1), state=self.state.value, **data)
 
     def _checkin_cue(self) -> list:
-        """Every check-in the bridge opens itself: the cue, then the prelude (a voice line, not a trigger)."""
-        return [Cue("checkin")] + ([Say(self.prelude, "neutral")] if self.prelude else [])
+        """Every check-in the bridge opens itself: the cue, the prelude (a voice line, not a trigger), then the
+        bridge's own plain instruction, so a prelude can never leave the participant unsure what to do."""
+        window = f"{self.cfg.checkin_window_s:g}"
+        return ([Cue("checkin")] + ([Say(self.prelude, "neutral")] if self.prelude else [])
+                + [Say(self.cfg.checkin_line, "neutral", ooc=True),
+                   Post(f"[bridge] Check-in: press B2 within {window} s.")])
 
     def _open_checkin(self) -> list:
         self.checkin_until = self.now() + self.cfg.checkin_window_s
@@ -264,6 +271,7 @@ class StateCore:
             return []
         self._withdraw_truth("ended")
         self.state = State.ENDED
+        self.ended_at = self.now()
         self._end_game(silent=True)
         self.decisions.clear()
         self._zero_levels()
@@ -569,7 +577,11 @@ class StateCore:
             return actions + self.pause("the Master asked for a check")
         # Silent and harmless in every state: lines made ahead of time, the voice.
         if cmd.prepare:
-            actions.append(Prepare(list(cmd.prepare)))
+            keep = list(cmd.prepare)[:max(0, int(self.cfg.prepare_max))]
+            if len(cmd.prepare) > len(keep):
+                self.note(f"prepare: only the first {len(keep)} of {len(cmd.prepare)} lines are made")
+            if keep:
+                actions.append(Prepare(keep))
         if cmd.voice:
             actions.append(Voice(cmd.voice))
         if cmd.prelude is not None:

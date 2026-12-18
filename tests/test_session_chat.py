@@ -339,3 +339,26 @@ async def test_the_bridges_own_line_never_comes_back_as_typed_while_it_is_being_
         assert await c.poll() == [("assistant", "tone:flat")]   # a bridge line under another id: never typed
     finally:
         server.close()
+
+
+@pytest.mark.asyncio
+async def test_the_master_is_asked_not_to_think_and_its_thinking_is_never_the_answer():
+    thought = '<details type="reasoning" done="true" duration="4">\n<summary>Thought</summary>\nLet me craft lines\n</details>\ntone:praise | speak "Good."'
+    server = FakeOpenWebUI(True, reply=thought)
+    try:
+        c = conductor(server)
+        await c.start()
+        assert await c.decide("[bridge] hello") == 'tone:praise | speak "Good."'
+        body = server.completions[-1]
+        assert body["chat_template_kwargs"] == {"enable_thinking": False} and body["think"] is False
+    finally:
+        server.close()
+    server = FakeOpenWebUI(True)
+    try:
+        cfg = SessionConfig(openwebui_url=server.url, api_key="sk-test", master_model_id="master", master_thinking=True)
+        c = OpenWebUIConductor(cfg, reply_poll_s=0.02)
+        await c.start()
+        await c.decide("[bridge] hello")
+        assert "chat_template_kwargs" not in server.completions[-1]          # thinking allowed when switched on
+    finally:
+        server.close()

@@ -55,6 +55,27 @@ class Template:
             if missing:
                 raise ValueError(f"template {self.id}: phase {phase.id} names unknown games {missing}")
 
+    def playable(self, pulls: bool, civet: bool, mic: bool) -> tuple["Template", dict[str, str]]:
+        """This template without the games today's hardware can't play: pulls need B3 or B4, edge (cuts) the
+        civet, spoken words and silence the microphone. Returns (template, {game: what is missing})."""
+        missing: dict[str, str] = {}
+        for name, spec in self.games.items():
+            if (spec.grade == "pulls" or spec.pulls) and not pulls:
+                missing[name] = "no B3/B4"
+            elif spec.grade == "cuts" and not civet:
+                missing[name] = "no civet"
+            elif spec.grade in ("words", "quiet") and not mic:
+                missing[name] = "no microphone"
+        if not missing:
+            return self, {}
+        phases = [Phase(p.id, p.start_min, p.title, [g for g in p.games if g not in missing], p.is_break)
+                  for p in self.phases]
+        games = {n: g for n, g in self.games.items() if n not in missing}
+        note = ("Left out today (the hardware isn't there): "
+                + ", ".join(f"{n} ({why})" for n, why in missing.items()) + ". Don't ask for them.")
+        return Template(self.id, self.title, self.minutes, self.summary, phases, games, self.rest_s,
+                        self.notes_for_master + [note]), missing
+
     def phase_at(self, minutes: float) -> Phase:
         current = self.phases[0]
         for phase in self.phases:
@@ -131,7 +152,8 @@ placeholders for a real value:
                                                     everything stops). Only while RUNNING, and not while a
                                                     check-in or another question is open
   prelude:"phrase" | prelude:off                    the phrase that starts every check-in and question; a voice
-                                                    line, never a trigger
+                                                    line, never a trigger and never an instruction: after it the
+                                                    bridge always says "{cfg.checkin_line}" itself
   stop:confirm (pause and check on the participant) | stop:now (stop everything)
 Unknown parts are ignored (and logged). A reply without any command is only shown on screen.
 Answer within {cfg.decision_timeout_s:g} s. After that the rule's default has already happened and a later answer
@@ -183,5 +205,5 @@ Rules for you:
 {grammar(cfg)}
 
 Now: send your prelude:"phrase" if you use one, and prepare:TONE "line" lines for the opening and
-phase 1 (up to 20), then wait. The session opens when the
+phase 1 (up to {cfg.prepare_max}), then wait. The session opens when the
 participant presses B2 or types here."""

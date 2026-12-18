@@ -32,6 +32,7 @@ in the session chat, which is what is wanted: a late one is no use any more.
 from __future__ import annotations
 
 import asyncio
+import re
 import json
 import time
 import urllib.error
@@ -43,6 +44,15 @@ from .config import SessionConfig
 
 class ChatError(RuntimeError):
     pass
+
+
+REASONING = re.compile(r"<details\b[^>]*type=[\"']reasoning[\"'][^>]*>.*?</details>\s*", re.S | re.I)
+
+
+def strip_reasoning(text: str) -> str:
+    """Open WebUI keeps a model's thinking inside the reply as <details type="reasoning">; it is not an answer."""
+    from ..model_call import strip_thinking
+    return strip_thinking(REASONING.sub("", text or "")).strip()
 
 
 class OpenWebUIConductor:
@@ -67,6 +77,11 @@ class OpenWebUIConductor:
         self._lock = asyncio.Lock()       # one writer at a time (tree mode rewrites the chat)
         self.last_latency: float | None = None
         self.max_tokens = int(getattr(cfg, "master_max_tokens", 1500) or 1500)
+        # The Master answers within seconds or not at all: a thinking model spends its time and tokens thinking
+        # (seen: "Thought..." and no answer, the PC stalled). Ask the server to answer straight away.
+        self.no_thinking = {} if getattr(cfg, "master_thinking", False) else {
+            "chat_template_kwargs": {"enable_thinking": False},   # llama.cpp / vLLM (Qwen, DeepSeek templates)
+            "think": False}                                       # Ollama
         self.task_ids: list[str] = []     # older Open WebUI: ids of running replies, to stop them
         self.stopped: list[str] = []      # what was stopped, and how (for the session log / tests)
 
@@ -240,7 +255,7 @@ class OpenWebUIConductor:
                     finished = True
                     self.seen.add(assistant_id)
                     self.last_latency = time.perf_counter() - started
-                    return message.get("content") or None
+                    return strip_reasoning(message.get("content") or "") or None
             return None
         finally:
             if not finished and self.chat_id:
@@ -263,7 +278,7 @@ class OpenWebUIConductor:
             body = {"model": self.model, "chat_id": self.chat_id, "parent_id": leaf, "id": assistant_id,
                     "user_message": {k: user[k] for k in ("id", "role", "content", "parentId", "timestamp")},
                     "messages": [{"role": "user", "content": line}], "session_id": self.session_id,
-                    "stream": False, "max_tokens": self.max_tokens}
+                    "stream": False, "max_tokens": self.max_tokens, **self.no_thinking}
             self._remember_task(await self._call("POST", "/api/chat/completions", body))
             if user["id"] in (await self._chat())["history"]["messages"]:
                 self.mode = "server"
@@ -287,7 +302,7 @@ class OpenWebUIConductor:
         history = [{"role": m["role"], "content": m.get("content", "")}
                    for m in self._path(chat, user["id"]) if m.get("content")]
         body = {"model": self.model, "chat_id": self.chat_id, "id": assistant_id, "messages": history,
-                "session_id": self.session_id, "stream": False, "max_tokens": self.max_tokens,
+                "session_id": self.session_id, "stream": False, "max_tokens": self.max_tokens, **self.no_thinking,
                 "background_tasks": {"title_generation": False, "tags_generation": False,
                                      "follow_up_generation": False}}
         self._remember_task(await self._call("POST", "/api/chat/completions", body))
@@ -312,8 +327,8 @@ class OpenWebUIConductor:
                 out.append(("user", message.get("content", "")))
             elif message.get("role") == "assistant" and message.get("done"):
                 self.seen.add(mid)
-                if message.get("content"):
-                    out.append(("assistant", message["content"]))
+                if strip_reasoning(message.get("content") or ""):
+                    out.append(("assistant", strip_reasoning(message["content"])))
         return out
 
     async def close(self) -> None:
