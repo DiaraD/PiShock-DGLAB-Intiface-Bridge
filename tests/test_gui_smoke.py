@@ -527,10 +527,20 @@ def test_voice_page_install_settings_voices_and_audio_events(window, tmp_path):
     assert page.level_text.cget('text') == '-35 dB' and 'still here' in page.heard.get()
     page.speak()                                           # never raises, even without a working voice
     assert page.speak_status.get()                         # says what is happening to the line
-    speech = page._speak_id
+    # The fake install's speech program can't run, so the real line soon reports its own error. Check the
+    # page with a line id of the test's own, so that report (another id) can't overwrite the result.
+    page._speak_id = speech = 'test-line'
     app.hub.bus.publish('play.spoken', {'id': speech, 'interrupted': False, 'error': 'speech unavailable: x'})
     pump(app.root, 300)
     assert page.speak_status.get() == 'Not spoken: speech unavailable: x'
+    # Listen with: the Windows default microphone first; a saved one that isn't plugged in stays visible
+    assert page.mic_box.cget('values')[0] == 'Windows default microphone'
+    page.apply(mic_device='Headset Microphone, MME')
+    page.on_show()
+    assert page.mic_choice.get() == 'Headset Microphone, MME (not found now)'
+    page.mic_choice.set('Windows default microphone')
+    page.choose_mic()
+    assert load_settings().play['mic_device'] == ''
     # Sound to: the Windows default first; a saved device that isn't plugged in stays visible
     assert page.device_box.cget('values')[0] == 'Windows default device'
     page.apply(speaker='Headset, MME')
