@@ -1283,3 +1283,33 @@ def test_input_devices_lists_each_microphone_once(monkeypatch):
     monkeypatch.setitem(sys.modules, "sounddevice", fake)
     assert input_devices() == [("Microphone (Realtek(R) Audio), MME", "Microphone (Realtek(R) Audio)"),
                                ("Headset Microphone (Index), MME", "Headset Microphone (Index)")]
+
+
+def test_a_speech_recognition_model_that_was_never_downloaded_is_fetched_once(make):
+    # Found on a real PC: Accuracy was not "small" (the one the install fetches) and offline mode forbade the download.
+    answers = iter([{"ready": False, "error": "LocalEntryNotFoundError: Cannot find an appropriate cached snapshot "
+                                              "folder ... outgoing traffic has been disabled."},
+                    {"ok": True, "whisper": "ok"},
+                    {"ready": True, "input": "Headset Microphone"}])
+
+    def worker():
+        return FakeProc(ready=next(answers))
+    player, rec, procs = make(tts=tts(), mic=worker, mic_enabled=True, whisper_model="medium", offline=True)
+    assert wait(lambda: player.mic_running, 3)
+    assert procs["download"].arg("--whisper") == "medium"
+    texts = [text for _level, text in rec.logs]
+    assert any("downloading the speech-recognition model 'medium'" in t for t in texts)
+    assert any("microphone on" in t for t in texts) and not any("microphone unavailable" in t for t in texts)
+
+
+def test_a_failed_model_download_is_reported_and_not_retried_forever(make):
+    answers = iter([{"ready": False, "error": "LocalEntryNotFoundError: cached snapshot"},
+                    {"ok": False, "error": "ConnectionError: no internet"}])
+
+    def worker():
+        return FakeProc(ready=next(answers, {"ready": False, "error": "should not be asked again"}))
+    player, rec, procs = make(tts=tts(), mic=worker, mic_enabled=True, offline=True)
+    assert wait(lambda: any("microphone unavailable" in text for _l, text in rec.logs), 3)
+    texts = [text for _level, text in rec.logs]
+    assert any("could not be downloaded (ConnectionError: no internet)" in t for t in texts)
+    assert not any("should not be asked again" in t for t in texts)

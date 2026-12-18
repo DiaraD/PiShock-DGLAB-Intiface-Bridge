@@ -109,6 +109,11 @@ def worker_env(cfg: PlayConfig) -> dict:
     return env
 
 
+def _model_not_downloaded(error: str) -> bool:
+    """faster-whisper/huggingface_hub's answer when a model isn't on this PC and downloads are off."""
+    return any(s in error for s in ("LocalEntryNotFoundError", "cached snapshot", "outgoing traffic has been disabled"))
+
+
 class Player:
     def __init__(self, cfg: PlayConfig, publish: Callable[[str, dict], None], log: Callable[[str, str], None],
                  *, backend=None, spawn=None, cues=None, load_wav=None, cache=None):
@@ -843,7 +848,7 @@ class Player:
         return [cfg.python, str(worker_path()), "mic", "--model", cfg.whisper_model, "--device", cfg.mic_device,
                 "--compute", cfg.whisper_device, "--language", cfg.language, "--words", ",".join(WORDS)]
 
-    async def _mic_start(self) -> None:
+    async def _mic_start(self, downloaded: bool = False) -> None:
         if self._mic_proc is not None:
             return
         try:
@@ -851,6 +856,13 @@ class Player:
             first = await asyncio.wait_for(_first_message(self._mic_proc.stdout), timeout=READY_TIMEOUT_S)
         except Exception as exc:
             first = {"ready": False, "error": f"{type(exc).__name__}: {exc}"}
+        if not first.get("ready") and not downloaded and _model_not_downloaded(first.get("error", "")):
+            # The install fetches the "small" model; another Accuracy choice was never downloaded, and offline
+            # mode forbids it. Fetch it once (online for this one step), then start again.
+            await self._end_proc(self._mic_proc)
+            self._mic_proc = None
+            if await self._download_whisper():
+                return await self._mic_start(downloaded=True)
         if not first.get("ready"):
             self._note(f"Audio: microphone unavailable ({first.get('error', 'no answer')})"[:300], "warn")
             await self._end_proc(self._mic_proc)
@@ -890,6 +902,26 @@ class Player:
             if not self._closing:
                 self._note("Audio: the microphone stopped", "warn")
                 self._safe_publish("play.state", {"tts": self.tts_ready, "mic": False, "detail": self.tts_detail})
+
+    async def _download_whisper(self) -> bool:
+        model = self.cfg.whisper_model
+        self._note(f"Audio: downloading the speech-recognition model '{model}' (once; it can take a few minutes)…")
+        env = worker_env(self.cfg)
+        env.pop("HF_HUB_OFFLINE", None)
+        env.pop("TRANSFORMERS_OFFLINE", None)
+        try:
+            proc = await self.spawn([self.cfg.python, str(worker_path()), "download", "--engine", "none",
+                                     "--whisper", model], env)
+            answer = await asyncio.wait_for(_first_message(proc.stdout), timeout=READY_TIMEOUT_S)
+            await self._end_proc(proc)
+        except Exception as exc:
+            answer = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        if answer.get("ok"):
+            self._note(f"Audio: speech-recognition model '{model}' downloaded")
+            return True
+        self._note(f"Audio: the speech-recognition model '{model}' could not be downloaded "
+                   f"({answer.get('error', 'no answer')})"[:300], "warn")
+        return False
 
     async def _mic_stop(self) -> None:
         proc, self._mic_proc = self._mic_proc, None
