@@ -9,6 +9,17 @@ import pytest
 from pishock_bridge.model_call import ModelCallError, ModelStopped, strip_thinking, stream_chat
 
 
+class QuietServer(ThreadingHTTPServer):
+    """The bridge hangs up on purpose (time limits, Stop): that is not an error worth printing."""
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        import sys
+        if isinstance(sys.exc_info()[1], (ConnectionError, OSError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class FakeStream:
     """``script`` decides the answer: a list of (delay_s, chunk-dict or raw bytes); ``forever`` keeps
     sending a piece every 0.1 s, like a model that never stops thinking."""
@@ -68,7 +79,7 @@ class FakeStream:
                 self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
                 self.wfile.flush()
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd = QuietServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 

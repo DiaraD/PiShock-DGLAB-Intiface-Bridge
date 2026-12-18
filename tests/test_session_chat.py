@@ -12,6 +12,17 @@ from pishock_bridge.session.chat import ChatError, OpenWebUIConductor
 from pishock_bridge.session.commands import parse_reply
 from pishock_bridge.session.config import SessionConfig
 
+
+class QuietServer(ThreadingHTTPServer):
+    """The bridge hangs up on purpose (time limits, Stop): that is not an error worth printing."""
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        import sys
+        if isinstance(sys.exc_info()[1], (ConnectionError, OSError)):
+            return
+        super().handle_error(request, client_address)
+
 REPLY = 'tone:praise | device:none | speak "Good."'
 
 
@@ -115,7 +126,7 @@ class FakeOpenWebUI:
                     return self._send(200, {"status": True, "run_ids": ["r1"], "chat_id": body.get("chat_id")})
                 self._send(404, {"detail": "no route"})
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd = QuietServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
