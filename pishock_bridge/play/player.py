@@ -284,6 +284,13 @@ class Player:
         return {"enabled": self.mic_wanted, "running": self.mic_running, "muted": self.muted,
                 "output": self.output_mode}
 
+    def _mic_restart(self) -> None:
+        """A different microphone: restart only the microphone worker (the voice model stays loaded)."""
+        if self.loop is not None:
+            self._run(self._mic_stop(), timeout=READY_TIMEOUT_S)
+            if self.mic_wanted:
+                self._run(self._mic_start(), timeout=READY_TIMEOUT_S)
+
     def set_output(self, mode: str) -> dict:
         if mode not in OUTPUTS:
             raise ValueError("output must be speaker or headphones")
@@ -305,6 +312,8 @@ class Player:
         if cfg.mic_enabled != old.mic_enabled:
             threading.Thread(target=self.mic, args=("enable" if cfg.mic_enabled else "disable",),
                              daemon=True, name="PlayMic").start()
+        elif cfg.mic_device != old.mic_device and self.mic_wanted:
+            threading.Thread(target=self._mic_restart, daemon=True, name="PlayMic").start()
 
     def status(self) -> dict:
         return {"tts": self.tts_ready, "loading": self.tts_loading, "detail": self.tts_detail,
@@ -850,7 +859,8 @@ class Player:
         self.mic_running = True
         if self.muted:
             self._mic_proc.stdin.write(b"mute\n")
-        self._note(f"Audio: microphone on ({first.get('transcriber', 'whisper')} {self.cfg.whisper_model})")
+        heard_on = f", listening with {first['input']}" if first.get("input") else ""
+        self._note(f"Audio: microphone on ({first.get('transcriber', 'whisper')} {self.cfg.whisper_model}{heard_on})")
         self._safe_publish("play.state", {"tts": self.tts_ready, "mic": True, "detail": self.tts_detail})
         self._mic_task = self._task(self._mic_reader(self._mic_proc))
 

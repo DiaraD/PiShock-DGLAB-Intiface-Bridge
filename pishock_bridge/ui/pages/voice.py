@@ -6,7 +6,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from ...play.audio import output_devices
+from ...play.audio import input_devices, output_devices
 from ...play.config import TONES, VOICE_NAME, PlayConfig
 from ..theme import C, F, S
 from ..widgets import Card, LevelBar, Segmented, Switch
@@ -14,6 +14,7 @@ from .base import Page, wrap_label
 
 WHISPER_MODELS = (("small", "Small (fast)"), ("medium", "Medium"), ("large-v3-turbo", "Large (best, slower)"))
 DEFAULT_DEVICE = 'Windows default device'
+DEFAULT_MIC = 'Windows default microphone'
 
 
 class VoicePage(Page):
@@ -101,6 +102,16 @@ class VoicePage(Page):
         grid.pack(fill='x')
         self._row(grid, 0, 'Accuracy', Segmented(grid, WHISPER_MODELS, play.whisper_model,
                                                   lambda v: self.apply(whisper_model=v), bg=C.surface))
+        self.mic_choice = tk.StringVar(value='')
+        self.mic_box = ttk.Combobox(grid, textvariable=self.mic_choice, state='readonly', width=44)
+        self.mic_box.bind('<<ComboboxSelected>>', lambda _e: self.choose_mic())
+        self._row(grid, 1, 'Listen with', self.mic_box)
+        self._mics: list[tuple[str, str]] = []
+        self._fill_mics(play.mic_device)
+        wrap_label(mic.body, 'Listen with: the microphone to use, e.g. your headset’s. With a headset, also pick '
+                             'it under Sound to and set Listening on to Headphones. Speak: the Level bar should '
+                             'move and “Heard” should show your words.',
+                   style='Faint.Card.TLabel', fill='x', pady=(S(6), 0))
         level_row = ttk.Frame(mic.body, style='Card.TFrame')
         level_row.pack(fill='x', pady=(S(8), 0))
         ttk.Label(level_row, text='Level', style='Card.TLabel', width=14).pack(side='left')
@@ -157,6 +168,29 @@ class VoicePage(Page):
         self.device_box.configure(values=labels)
         self.device_choice.set(shown)
 
+    def _fill_mics(self, current: str):
+        """The microphones Windows has now; the saved one is kept even if it is unplugged."""
+        self._mics = input_devices()
+        labels = [DEFAULT_MIC] + [name for _value, name in self._mics]
+        shown = DEFAULT_MIC
+        if current:
+            shown = next((name for value, name in self._mics if value == current), None)
+            if shown is None:
+                shown = f'{current} (not found now)'
+                labels.append(shown)
+        self.mic_box.configure(values=labels)
+        self.mic_choice.set(shown)
+
+    def choose_mic(self):
+        label = self.mic_choice.get()
+        if label.endswith(' (not found now)'):
+            return
+        value = '' if label == DEFAULT_MIC else next((v for v, name in self._mics if name == label), None)
+        if value is None:
+            return
+        if value != (self.app.settings.play or {}).get('mic_device', ''):
+            self.apply(mic_device=value)
+
     def choose_device(self):
         label = self.device_choice.get()
         if label.endswith(' (not found now)'):
@@ -178,6 +212,7 @@ class VoicePage(Page):
 
     def on_show(self):
         self._fill_devices((self.app.settings.play or {}).get('speaker', ''))
+        self._fill_mics((self.app.settings.play or {}).get('mic_device', ''))
         self.refresh()
 
     def refresh(self):

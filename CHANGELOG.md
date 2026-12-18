@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — choose the microphone
+
+- **Listen with** (Voice page, Microphone): pick the microphone, e.g. your headset's, instead of always the Windows default. Switching restarts only the microphone; the voice model stays loaded. The Activity log says which microphone is listening ("microphone on (…, listening with …)"). With a headset, also pick it under *Sound to* and set *Listening on* to *Headphones*.
+
 ## Unreleased — the truth channel
 
 - **The Master's questions:** `ask:"question"`. The command marks a truth-channel question, not its wording. The bridge speaks the Master's prelude and the question; the participant answers aloud or types within 30 s (*Answer window for the Master's questions* on the Session page). The answer goes to the Master on its own `truth:` line and is never graded by a game. With no answer in time, an ordinary check-in follows: B2 within 20 s, or everything stops.

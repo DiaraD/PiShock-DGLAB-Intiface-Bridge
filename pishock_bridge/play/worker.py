@@ -425,7 +425,11 @@ def serve_mic(args) -> int:
     except Exception as exc:
         out({"ready": False, "error": f"microphone: {type(exc).__name__}: {exc}"[:400]})
         return 1
-    out({"ready": True, "transcriber": transcriber.kind, "device": transcriber.device})
+    try:
+        input_name = str(sd.query_devices(stream.device)["name"])
+    except Exception:
+        input_name = ""
+    out({"ready": True, "transcriber": transcriber.kind, "device": transcriber.device, "input": input_name})
     endpoint = Endpointer(rate, frame)
     level_every = max(1, int(0.1 * rate / frame))
     count, peak = 0, -120.0

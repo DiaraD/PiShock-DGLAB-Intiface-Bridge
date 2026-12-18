@@ -1248,3 +1248,38 @@ def test_output_devices_lists_each_device_once(monkeypatch):
     monkeypatch.setitem(sys.modules, "sounddevice", fake)
     assert output_devices() == [("Speakers (Realtek(R) Audio), MME", "Speakers (Realtek(R) Audio)"),
                                 ("Headset Earphone (Index), MME", "Headset Earphone (Index)")]
+
+
+def test_switching_the_microphone_restarts_only_the_microphone(make):
+    def mic():
+        return FakeProc(ready={"ready": True, "input": "Headset Microphone (Index)"})
+    player, rec, procs = make(tts=tts(), mic=mic, mic_enabled=True)
+    assert wait(lambda: player.mic_running, 2)
+    speech, first = procs["tts"], procs["mic"]
+    assert first.arg("--device") == ""                                  # the Windows default microphone
+    new = PlayConfig.from_dict({**player.cfg.as_dict(), "mic_device": "Headset Microphone (Index), MME"})
+    assert not player.cfg.needs_restart(new)                            # no voice model reload
+    player.update(new)
+    assert wait(lambda: procs["mic"] is not first and player.mic_running, 2)
+    assert procs["mic"].arg("--device") == "Headset Microphone (Index), MME" and procs["tts"] is speech
+    assert any("listening with Headset Microphone (Index)" in text for _level, text in rec.logs)
+
+
+def test_input_devices_lists_each_microphone_once(monkeypatch):
+    import types
+    from pishock_bridge.play.audio import input_devices
+    devices = [
+        {"name": "Microsoft Sound Mapper - Input", "hostapi": 0, "max_input_channels": 2},
+        {"name": "Microphone (Realtek(R) Audio)", "hostapi": 0, "max_input_channels": 2},
+        {"name": "Headset Microphone (Index)", "hostapi": 0, "max_input_channels": 1},
+        {"name": "Speakers (Realtek(R) Audio)", "hostapi": 0, "max_input_channels": 0},
+        {"name": "Headset Microphone (Index)", "hostapi": 1, "max_input_channels": 1},
+    ]
+
+    def query_devices(index=None, kind=None):
+        return devices[1] if kind == "input" else devices
+    fake = types.SimpleNamespace(query_devices=query_devices,
+                                 query_hostapis=lambda i: {"name": ["MME", "Windows WASAPI"][i]})
+    monkeypatch.setitem(sys.modules, "sounddevice", fake)
+    assert input_devices() == [("Microphone (Realtek(R) Audio), MME", "Microphone (Realtek(R) Audio)"),
+                               ("Headset Microphone (Index), MME", "Headset Microphone (Index)")]

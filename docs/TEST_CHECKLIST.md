@@ -78,6 +78,7 @@ Everything below has passed the automated tests with stand-in devices. None of i
 ## 8. Voice and session setup
 
 - [ ] Voice page, speech switched on: the line under the switch says *loading the … voice model*; press *Speak* right away. Under *Speak* it says it is waiting, then plays the line once the model is ready.
+- [ ] *Listen with* (Microphone card): pick your headset's microphone, switch the microphone on and speak. The *Level* bar moves, *Heard* shows your words, and the Activity log says "listening with" your headset. Switch back to *Windows default microphone*: it changes without reloading the voice.
 - [ ] *Sound to*: pick your headset; *Speak* plays there (no model reload). Back to *Windows default device*. The Activity log names the device each time.
 - [ ] Session page: four buttons (B1 stop, B2 response, B3/B4 pull), no light. The checklist's *Bluetooth* row counts 7 devices with everything in use. Set *Bluetooth adapter holds* to 6: the row turns red and says to leave 1 out; set B4 to — and it turns green. Put both back.
 

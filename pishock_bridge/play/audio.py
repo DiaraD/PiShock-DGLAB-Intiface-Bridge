@@ -173,9 +173,18 @@ def output_devices() -> list[tuple[str, str]]:
     """[(value for play.speaker, name to show)] for every output device. Only the default device's
     host API is listed (on Windows MME), so each device appears once and takes any sample rate; the
     value names the host API too, so sounddevice finds exactly that device."""
+    return _devices("output")
+
+
+def input_devices() -> list[tuple[str, str]]:
+    """[(value for play.mic_device, name to show)] for every microphone, listed like output_devices."""
+    return _devices("input")
+
+
+def _devices(kind: str) -> list[tuple[str, str]]:
     try:
         import sounddevice as sd
-        hostapi = sd.query_devices(kind="output")["hostapi"]
+        hostapi = sd.query_devices(kind=kind)["hostapi"]
         api_name = sd.query_hostapis(hostapi)["name"]
         devices = sd.query_devices()
     except Exception:
@@ -183,7 +192,7 @@ def output_devices() -> list[tuple[str, str]]:
     found = []
     for info in devices:
         name = str(info.get("name", "")).strip()
-        if info.get("hostapi") == hostapi and info.get("max_output_channels", 0) > 0 and name \
+        if info.get("hostapi") == hostapi and info.get(f"max_{kind}_channels", 0) > 0 and name \
                 and "sound mapper" not in name.lower():
             found.append((f"{name}, {api_name}", name))
     return found

@@ -131,7 +131,7 @@ other settings are kept.
 | `torch_device`, `min_free_vram_gb` | `auto`, `4` | Chatterbox on `cuda`, `cpu`, or `auto` (the card when enough is free) |
 | `speaker` | system default | Output device: *Sound to* on the Voice page (`"name, host API"`, e.g. `"Headset Earphone (Index), MME"`), or a number; changes without a model reload |
 | `output` | `speaker` | `speaker` or `headphones` |
-| `mic_enabled`, `mic_device` | `false`, system default | |
+| `mic_enabled`, `mic_device` | `false`, system default | Microphone: *Listen with* on the Voice page (`"name, host API"`, e.g. `"Headset Microphone (Index), MME"`), or a number; changing it restarts only the microphone |
 | `whisper_model`, `whisper_device`, `language` | `small`, `cpu`, `en` | `language: ""` detects it |
 | `unmute_delay_s` | `0.5` | |
 | `takes`, `bank_on_start`, `cache_dir` | `2`, `true`, next to the install | |
