@@ -81,7 +81,8 @@ def test_cannot_open_without_b1_b2_frames():
 # ---------------------------------------------------------------- stop
 def test_b1_stops_everything_in_every_state_and_repeats():
     core, clock = make()
-    assert kinds(core.handle(Event("button", {"label": "B1", "pressed": True}))) == ["StopAll"]   # SETUP
+    before = core.handle(Event("button", {"label": "B1", "pressed": True}))               # before it opens
+    assert core.state is State.STOPPED and kinds(before)[0] == "StopAll" and "Cue" in kinds(before)
     core, clock, _ = opened()
     actions = core.handle(Event("button", {"label": "B1", "pressed": True}))
     assert core.state is State.STOPPED and isinstance(actions[0], StopAll)
@@ -310,9 +311,9 @@ def test_spoken_safeword_stops_from_pause_and_setup_too():
     core.pause("test")
     core.handle(Event("heard", {"text": "red"}))
     assert core.state is State.STOPPED
-    core, clock = make()                                       # before the session: outputs to zero
+    core, clock = make()                                       # before the session: a real stop too
     actions = core.handle(Event("heard", {"text": "red"}))
-    assert core.state is State.SETUP and isinstance(actions[0], StopAll)
+    assert core.state is State.STOPPED and isinstance(actions[0], StopAll)
 
 
 def notes(core):
@@ -831,3 +832,39 @@ def test_a_question_pauses_the_games_speech_grading():
     assert core.game == "Report" and truths(core)[-1].startswith("answer (spoken")
     core.handle(Event("heard_word", {"word": "close"}))
     assert "said close" in notes(core)
+
+
+def test_a_bridge_line_coming_back_from_the_chat_never_counts_as_typed():
+    core, clock, _ = opened()
+    core.handle(Event("chat_user", {"text": "[bridge] t=00:00:30 state=RUNNING log: 00:20 STOP: B1 pressed"}))
+    assert core.state is State.RUNNING                          # "STOP" in a bridge line stops nothing
+    press(core, clock, "B1")
+    echo = '[bridge] OUT OF CHARACTER. To go on, reply in a full sentence that includes the word "continue".'
+    core.handle(Event("chat_user", {"text": echo}))
+    assert core.state is State.STOPPED                          # and its "continue" resumes nothing
+    assert not any("participant typed" in n for n in notes(core))
+
+
+def test_b1_before_the_session_opens_is_a_real_stop_that_b2_cannot_skip():
+    # Found in a real run: B1 pressed while waiting to open did nothing visible, and the next B2 opened the session.
+    core, clock = make()
+    frames(core, clock)
+    actions = press(core, clock, "B1")
+    assert core.state is State.STOPPED and core.stop_reason == "B1 pressed"
+    assert any(isinstance(a, Cue) and a.name == "stop" for a in actions)
+    assert any(isinstance(a, Say) and a.ooc for a in actions)
+    press(core, clock, "B2")
+    core.handle(Event("hotkey", {"name": "open"}))
+    assert core.state is State.STOPPED                          # neither B2 nor "Open now" skips the stop
+    core.handle(Event("chat_user", {"text": "I am fine, I want to continue now"}))
+    assert core.state is State.SETUP                            # back to waiting, not into the session
+    press(core, clock, "B2")
+    assert core.state is State.RUNNING and core.session_time() < 1
+
+
+def test_the_end_word_after_a_stop_before_the_start_ends_it():
+    core, clock = make()
+    frames(core, clock)
+    press(core, clock, "B1")
+    core.handle(Event("chat_user", {"text": "end"}))
+    assert core.state is State.ENDED

@@ -176,11 +176,12 @@ class StateCore:
 
     # ------------------------------------------------------------ transitions
     def stop(self, reason: str) -> list:
-        """Any state -> STOPPED (SETUP/ENDED: outputs to zero only). Instant, no model."""
+        """Any state -> STOPPED (ENDED: outputs to zero only). Instant, no model. A stop before the session
+        opened is a real stop too: B2 can't open it until the participant confirms in his own words."""
         actions: list = [StopAll(reason)]
         self._zero_levels()
         self._end_game(silent=True)
-        if self.state in (State.SETUP, State.ENDED):
+        if self.state is State.ENDED:
             self.log.write("stop", reason=reason, state=self.state.value)
             return actions
         if self.state is State.STOPPED:
@@ -244,6 +245,12 @@ class StateCore:
             return []
         if len(words) < self.cfg.confirm_min_words:
             return [Post("[bridge] Please answer in a full sentence.")]
+        if self.opened_at is None:          # stopped before it opened: back to waiting, not into the session
+            self.state = State.SETUP
+            self.stopped_since = None
+            self.note("ready again after a stop before the start", confirmation=text[:200])
+            return self._beacon("off") + [Post("[bridge] Ready again. Press B2 (or type here) when you are, "
+                                               "and the session opens.")]
         self.state = State.RUNNING
         self.stopped_since = None
         self.rest_until = self.now() + (self.template.rest_s if self.template else 0)
@@ -472,6 +479,11 @@ class StateCore:
     def _on_chat_user(self, data: dict) -> list:
         text = str(data.get("text", "")).strip()
         if not text:
+            return []
+        if text.startswith("[bridge]"):
+            # The bridge's own line coming back from the chat. The participant never writes this, and it must
+            # never count as typed: it can hold "STOP" or the word "continue".
+            self.log.write("chat_echo", text=text[:200])
             return []
         self.log.write("chat_user", text=text[:500])
         if self._has_stop_word(text):

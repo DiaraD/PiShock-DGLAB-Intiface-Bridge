@@ -215,6 +215,8 @@ class OpenWebUIConductor:
         async with self._lock:
             chat = await self._chat()
             message = self._user_message(text, chat["history"].get("currentId"))
+            self.own.add(message["id"])
+            self.seen.add(message["id"])
             self._add(chat, message)
             chat["history"]["currentId"] = message["id"]
             await self._save(chat)
@@ -254,6 +256,10 @@ class OpenWebUIConductor:
         assistant_id = str(uuid.uuid4())
         if self.mode in ("auto", "server"):
             user = self._user_message(line, leaf, assistant_id)
+            # Mark both messages as ours BEFORE the server stores them: poll() may read the chat while this
+            # request is under way, and must never take the bridge's own line for the participant's.
+            self.own.update((user["id"], assistant_id))
+            self.seen.add(user["id"])
             body = {"model": self.model, "chat_id": self.chat_id, "parent_id": leaf, "id": assistant_id,
                     "user_message": {k: user[k] for k in ("id", "role", "content", "parentId", "timestamp")},
                     "messages": [{"role": "user", "content": line}], "session_id": self.session_id,
@@ -270,6 +276,8 @@ class OpenWebUIConductor:
             chat = await self._chat()
             leaf = chat["history"].get("currentId")
         user = self._user_message(line, leaf, assistant_id)
+        self.own.update((user["id"], assistant_id))
+        self.seen.add(user["id"])
         self._add(chat, user)
         self._add(chat, self._placeholder(assistant_id, user["id"]))
         chat["history"]["currentId"] = assistant_id
@@ -290,7 +298,8 @@ class OpenWebUIConductor:
         replies the web UI triggered for them."""
         if not self.chat_id:
             return []
-        messages = (await self._chat())["history"]["messages"].values()
+        async with self._lock:              # never while the bridge is writing its own message
+            messages = (await self._chat())["history"]["messages"].values()
         out = []
         for message in sorted(messages, key=lambda m: m.get("timestamp", 0)):
             mid = message.get("id")
@@ -298,6 +307,8 @@ class OpenWebUIConductor:
                 continue
             if message.get("role") == "user":
                 self.seen.add(mid)
+                if str(message.get("content", "")).lstrip().startswith("[bridge]"):
+                    continue                # the bridge's own line under an id the server chose: not typed
                 out.append(("user", message.get("content", "")))
             elif message.get("role") == "assistant" and message.get("done"):
                 self.seen.add(mid)

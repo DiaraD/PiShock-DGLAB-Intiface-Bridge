@@ -29,8 +29,9 @@ REPLY = 'tone:praise | device:none | speak "Good."'
 class FakeOpenWebUI:
     """In-memory chats. ``server_mode`` = the server inserts ``user_message`` itself."""
     def __init__(self, server_mode: bool, reply=REPLY, reply_delay=0.05, key="sk-test", folders=True,
-                 folder_id_on_create=True, runs_api=True, task_ids=False):
+                 folder_id_on_create=True, runs_api=True, task_ids=False, respond_delay=0.0):
         self.server_mode, self.reply, self.reply_delay, self.key = server_mode, reply, reply_delay, key
+        self.respond_delay = respond_delay  # the completion request answers this long after storing the message
         # runs_api: current Open WebUI (POST /api/v1/chats/{id}/runs/cancel); task_ids: older versions
         # (completions answer {"task_id"}, POST /api/tasks/stop/{id})
         self.runs_api, self.task_ids = runs_api, task_ids
@@ -121,6 +122,7 @@ class FakeOpenWebUI:
                 if self.path == "/api/chat/completions":
                     owner.completions.append(body)
                     owner._complete(body)
+                    time.sleep(owner.respond_delay)
                     if owner.task_ids:
                         return self._send(200, {"status": True, "task_id": f"t{len(owner.completions)}"})
                     return self._send(200, {"status": True, "run_ids": ["r1"], "chat_id": body.get("chat_id")})
@@ -315,5 +317,25 @@ async def test_a_reply_in_time_is_not_stopped():
         await c.start()
         assert await c.decide("[bridge] hello") == REPLY
         assert server.stops == [] and c.stopped == []
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_the_bridges_own_line_never_comes_back_as_typed_while_it_is_being_sent():
+    # Found in a real session: "participant typed: [bridge] t=00:00:30 ..." - the server stored the line and the
+    # bridge read the chat before its request returned. A line holding "continue" could then resume a stop.
+    server = FakeOpenWebUI(True, reply_delay=0.01, respond_delay=0.4)
+    try:
+        c = conductor(server)
+        await c.start()
+        decision = asyncio.create_task(c.decide("context line, sent by the bridge; continue"))
+        await asyncio.sleep(0.15)                       # the server has stored it; the request is still open
+        seen = await c.poll()
+        assert await decision == REPLY
+        seen += await c.poll()
+        assert seen == []                               # neither the line nor its reply came back as new
+        server.ui_types(c.chat_id, "[bridge] Session open.", reply="tone:flat")
+        assert await c.poll() == [("assistant", "tone:flat")]   # a bridge line under another id: never typed
     finally:
         server.close()
