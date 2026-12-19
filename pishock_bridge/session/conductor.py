@@ -61,17 +61,20 @@ class FakeConductor:
 DRY_RUN_SCRIPT = {
     "brief": ['prelude:"Truth now."\nprepare:command "Begin."\nprepare:praise "Good. That\'s the one."\nprepare:scold "That\'s a miss."\n'
               'prepare:tease "Almost."\nprepare:neutral "Check-in. Press two."'],
-    "phase": ['tone:command | level:estim=10 | speak "New phase. Stay with me."',
+    # The newest parts come first, so a dry run reaches them within a few minutes: a yes/no question at the
+    # opening, a "still" card after the first game, a "hold" card after the third.
+    "phase": ['tone:command | level:estim=10 | speak "Welcome. First a question." | ask:yesno "Are you ready to begin?"',
               'tone:neutral | level:hold | speak "Next part."'],
-    "game_done": ['tone:praise | level:vibe=+5 | speak "Good. That\'s the one."',
+    "game_done": ['tone:command | card:"Hands flat on your thighs. Stay still." | check:still=B2,20',
+                  'tone:praise | level:vibe=+5 | speak "Good. That\'s the one."',
+                  'tone:command | card:"Hold the button down for me." | check:hold=B2,10',
                   'tone:scold | device:pulse | speak "That\'s a miss."',
+                  'tone:neutral | ask:yesno "Did that card feel fair?"',
                   'tone:tease | countdown:3 | speak "Again. Almost."',
                   'tone:cold | level:down | next:Zero | speak "Next."',
-                  'tone:playful | metronome:off | tts "You are doing well, and I can tell you are thinking about it."',
-                  'tone:neutral | ask:yesno "Are you doing okay?"',
-                  'tone:command | card:"Hands flat on your thighs. Stay still." | check:still=B2,20'],
+                  'tone:playful | metronome:off | tts "You are doing well, and I can tell you are thinking about it."'],
     "truth": ['judge:pass "You said so." | tone:praise | speak "Thank you for telling me."'],
-    "card_done": ['tone:praise | speak "Good. That is the card."', 'tone:scold | speak "That card is lost."'],
+    "card_done": ['tone:neutral | level:hold | speak "That card is over."'],
     "checkin_answered": ['tone:neutral | speak "Thank you. Carry on."'],
     "stop": ['tone:neutral | speak "I am here. Take your time."'],
     "resume": ['tone:command | level:hold | speak "From zero. Slowly."'],

@@ -369,7 +369,7 @@ stop:confirm | stop:now
 
 ## Dry run
 
-*Dry run* on the Session page runs everything for real except the Master. Buttons, outputs, voice, timers, games, check-ins and stops all behave as in a session. The Master's answers come from a script (`session/conductor.py`, `DRY_RUN_SCRIPT`) after 3 s of pretend thinking, and Open WebUI isn't needed. The script exercises named levels, a pulse, a countdown, the metronome, every tone, `speak`, `tts`, `prepare`, `prelude` and one `ask:` question.
+*Dry run* on the Session page runs everything for real except the Master. Buttons, outputs, voice, timers, games, check-ins and stops all behave as in a session. The Master's answers come from a script (`session/conductor.py`, `DRY_RUN_SCRIPT`) after 3 s of pretend thinking, and Open WebUI isn't needed. The script exercises named levels, a pulse, a countdown, the metronome, every tone, `speak`, `tts`, `prepare` and `prelude`; the newest parts come first: a yes/no question at the opening, a "still" card after the first game, a "hold" card after the third, another yes/no question after the fifth.
 
 With *some answers late* ticked, every 4th scripted answer comes after the 10 s deadline, so the default and the "too late" note can be seen.
 

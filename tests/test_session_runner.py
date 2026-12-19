@@ -287,7 +287,7 @@ def test_scripted_conductor_answers_by_kind_and_can_be_late():
         assert c.kind_of("[bridge] t=00:01:00 state=RUNNING request=DECIDE next game_done") == "game_done"
         first = await c.decide("[bridge] t=0 request=DECIDE next game_done")
         second = await c.decide("[bridge] t=0 request=DECIDE next game_done")
-        assert first != second and "speak" in first
+        assert first != second and "card:" in first and "speak" in second
         await c.decide("[bridge] t=0 request=INFO update")
         assert c.last_latency == 0.02                       # the third answer was the late one
         c.typed.append("hello")
