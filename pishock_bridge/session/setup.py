@@ -135,6 +135,33 @@ def bluetooth_devices(session: dict, found: dict) -> list[str]:
     return names
 
 
+def bluetooth_order(session: dict) -> list[tuple[str, str]]:
+    """(address, role) of every Bluetooth device the session uses, in the order to connect them: B1 first, so
+    the stop is there before anything else, then B2, then the DG-LAB outputs, then the other sensors."""
+    def address_of(sid: str, parts: int = 6) -> str:
+        bits = sid.split(":")[1:1 + parts]
+        return ":".join(bits).upper() if len(bits) == parts else ""
+    order: list[tuple[str, str]] = []
+    seen = set()
+
+    def add(address: str, role: str):
+        if address and address not in seen:
+            seen.add(address)
+            order.append((address, role))
+    buttons = session.get("buttons") or {}
+    for label in ("B1", "B2"):
+        add(address_of(buttons.get(label, "")), label)
+    for output in session.get("outputs", []):
+        if output.get("use") and str(output.get("id", "")).startswith("dglab:"):
+            add(address_of(output["id"]), output.get("name") or "output")
+    for label in LABELS:
+        if label not in ("B1", "B2"):
+            add(address_of(buttons.get(label, "")), label)
+    if session.get("civet"):
+        add(address_of(session["civet"]), "civet")
+    return order
+
+
 def bluetooth_limit(session: dict) -> int:
     try:
         return max(1, int(session.get("bluetooth_limit", DEFAULT_BLUETOOTH_LIMIT)))

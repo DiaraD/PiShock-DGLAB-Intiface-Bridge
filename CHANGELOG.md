@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — Bluetooth (from Diara's bridge.log, 2026-12-19)
+
+- **A failed connection attempt is cleaned up.** On Windows a half-open attempt can keep a device taken: it stops advertising and is "not found" until pairing mode (B1 and B2: about 180 failed tries each). Every failed attempt now disconnects.
+- **No connect can hang.** One BLE connect, service discovery included, gets 12 s at most (a Coyote reconnect once hung 3.5 minutes, and Reconnect presses queued up behind it). Every disconnect gets 3 s.
+- **Retries space out, one at a time.** After two failures a device waits 24, 48, 96, then 120 s between tries (the Opossum, switched off, was tried 366 times, every 20 s, all session), and only one device connects at a time across the bridge: parallel attempts are what a Windows adapter handles worst.
+- **Closing lets go properly:** up to 6 s to close every link, each one reported in bridge.log ("link closed" or "NOT closed cleanly"), and a device still busy at the end is named.
+- **Bluetooth now** (Session page): what the bridge holds, each device's role and status, "Holding N of M places".
+- **Reset Bluetooth:** lets go of every device, then connects the session's devices one by one (B1, B2, the outputs, the rest) and says which didn't come back. Devices the session doesn't use stay off. Not during a session.
+
 ## Unreleased — the display froze after the first answer
 
 - **Fix: a busy voice engine could hold the whole session.** Sound and voice calls (and the voice list at the start) ran on the session's own loop; while the voice engine was busy, Stop and End from the Session page waited behind it. They now run on their own thread. B1 was never affected: the bridge handles it directly.

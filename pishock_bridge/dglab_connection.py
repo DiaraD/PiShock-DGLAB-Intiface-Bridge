@@ -181,6 +181,20 @@ async def connect_paired_windows(address: str):
         raise
 
 
+# One connection attempt at a time, across every device: parallel attempts from several workers are the
+# hardest thing for a Windows Bluetooth adapter, and a busy adapter drops links it already holds.
+CONNECT_GATE = threading.Lock()
+CONNECT_LIMIT_S = 12.0      # the most one BLE connect may take, service discovery included
+
+
+def retry_delay(base: float, failures: int, longest: float = 120.0) -> float:
+    """Seconds before the next reconnect: the normal interval first, then doubling up to two minutes, so a
+    device that is off or out of range doesn't keep the adapter busy all session (once: 366 tries)."""
+    if failures <= 2:
+        return base
+    return min(longest, base * 2 ** (failures - 2))
+
+
 async def pair_initial(address: str, scanner=None, client_factory=None, *, bond: bool = True):
     """Discover and bond a *named and explicitly selected* peripheral.
 
@@ -229,9 +243,20 @@ async def reconnect_remembered(address: str, *, client_factory=None, winrt_conne
                     raise ConnectionError("Windows GATT session was not connected")
                 return client, "Windows paired-device cache"
             client = client_factory(address, pair=False, timeout=8.0)
-            await client.connect()
-            if not client.is_connected:
-                raise ConnectionError("BLE device did not connect")
+            try:
+                # An overall limit: on Windows a connect (or its service discovery) can hang far past the
+                # client's own timeout, and the device's worker then hangs with it (a test: 3.5 minutes).
+                await asyncio.wait_for(client.connect(), timeout=CONNECT_LIMIT_S)
+                if not client.is_connected:
+                    raise ConnectionError("BLE device did not connect")
+            except BaseException:
+                # A failed attempt must let go: Windows can keep a half-open attempt, and the device then
+                # stops advertising ("not found" until pairing mode).
+                try:
+                    await asyncio.wait_for(client.disconnect(), timeout=3.0)
+                except BaseException:
+                    pass
+                raise
             return client, "BLE"
         except Exception as exc:
             failure_details.append(f"{method}: {type(exc).__name__} ({str(exc)[:85]})")
@@ -251,6 +276,7 @@ class DGConnectionManager:
         self.connector = connector or reconnect_remembered
         self.pairer = pairer or pair_initial
         self.retry_seconds = retry_seconds
+        self.failures = 0          # reconnects that failed in a row: they space out (retry_delay)
         self.output_config = {'enabled': {'A': False, 'B': False},
                               'url': 'ws://127.0.0.1:54817', 'options': None,
                               'external': set(), 'pawprint': {}}
@@ -313,6 +339,11 @@ class DGConnectionManager:
 
     def forget(self):
         self.actions.put(("forget", None))
+
+    def release(self):
+        """Let go of the Bluetooth link and stay off (still remembered) until reconnect(): frees the device's
+        place on the adapter, and lets a PawPrint advertise again."""
+        self.actions.put(("release", None))
 
     def set_auto_connect(self, value: bool):
         self.actions.put(("auto", bool(value)))
@@ -429,9 +460,21 @@ class DGConnectionManager:
                         self.remembered = None
                         self.auto_connect = False
                         if current is not None:
-                            await current.disconnect()
+                            await self._release_link(current)
                         current = active = None
                         self.events.put(("status", "Forgotten (no DG-LAB device selected)"))
+                    elif cmd == "release":
+                        failed_output_client = None
+                        await stop_output('all')
+                        await stop_sensor()
+                        self.auto_connect = False
+                        self.once = False
+                        if current is not None:
+                            await self._release_link(current)
+                        current = active = None
+                        if self.remembered is not None:
+                            self.events.put(("device-status", (self.remembered.address, "Released")))
+                            self.events.put(("status", f"{self.remembered.label}: Bluetooth released"))
                     elif cmd == "auto":
                         self.auto_connect = bool(arg)
                     elif cmd == "pair":
@@ -439,7 +482,7 @@ class DGConnectionManager:
                         await stop_output('all')
                         await stop_sensor()
                         if current is not None:
-                            await current.disconnect()
+                            await self._release_link(current)
                         current = active = None
                         self.events.put(("status", "Pairing selected DG-LAB device with this PC…"))
                         try:
@@ -463,22 +506,20 @@ class DGConnectionManager:
                             self.events.put(("status", f"{arg.label}: Initial connection failed: {type(exc).__name__}: {str(exc)[:165]}"))
                     elif cmd == "reconnect" and self.remembered:
                         self.once = True
+                        self.failures = 0
                         failed_output_client = None
                         failed_sensor_client = None
                         await stop_output('all')
                         await stop_sensor()
                         attempted = 0.0
                         if current is not None:
-                            await current.disconnect()
+                            await self._release_link(current)
                         current = active = None
                 if current is not None and not current.is_connected:
                     failed_output_client = None
                     await stop_output()
                     await stop_sensor()
-                    try:
-                        await current.disconnect()
-                    except Exception:
-                        pass
+                    await self._release_link(current, quiet=True)
                     current = active = None
                     label = self.remembered.label if self.remembered else "DG-LAB controller"
                     if self.remembered:
@@ -486,7 +527,9 @@ class DGConnectionManager:
                     self.events.put(("status", f"{label}: Bluetooth disconnected; " + (
                         "reconnect pending" if self.auto_connect else "press Reconnect to connect it again")))
                 if (current is None and self.remembered is not None and (self.auto_connect or self.once) and
-                        time.monotonic() - attempted >= self.retry_seconds):
+                        time.monotonic() - attempted >= (0.0 if self.once else
+                                                        retry_delay(self.retry_seconds, self.failures))
+                        and CONNECT_GATE.acquire(blocking=False)):
                     attempted = time.monotonic()
                     self.events.put(("status", f"Reconnecting {self.remembered.label} without pairing mode…"))
                     try:
@@ -502,12 +545,21 @@ class DGConnectionManager:
                             raise ConnectionError("Bluetooth GATT not connected")
                         active = self.remembered
                         self.once = False
+                        self.failures = 0
                         self.events.put(("device-status", (active.address, "Connected")))
                         self.events.put(("status", f"Connected: {active.label} using {method}"))
                     except Exception as exc:
+                        current = None
+                        self.once = False
+                        self.failures += 1
+                        wait = retry_delay(self.retry_seconds, self.failures)
                         self.events.put(("device-status", (self.remembered.address, "Retry pending")))
                         self.events.put(("status", f"{self.remembered.label}: Reconnection unsuccessful "
-                                         f"({type(exc).__name__}: {str(exc)[:140]}); will retry"))
+                                         f"({type(exc).__name__}: {str(exc)[:140]}); "
+                                         + (f"next try in {wait:.0f} s" if self.auto_connect else
+                                            "press Reconnect to try again")))
+                    finally:
+                        CONNECT_GATE.release()
                 cfg = self.output_config
                 enabled = cfg['enabled']
                 supported = active is not None and active.kind in OUTPUT_KINDS
@@ -592,10 +644,7 @@ class DGConnectionManager:
                             # let the normal reconnect build a fresh link. Before, the device stayed "Connected"
                             # and every level went nowhere.
                             await stop_sensor()
-                            try:
-                                await current.disconnect()
-                            except Exception:
-                                pass
+                            await self._release_link(current, quiet=True)
                             address, label = active.address, active.label
                             current = active = None
                             failed_output_client = None
@@ -637,10 +686,21 @@ class DGConnectionManager:
             await stop_output('all')
             await stop_sensor()
             if current is not None:
-                try:
-                    await current.disconnect()
-                except Exception:
-                    pass
+                await self._release_link(current)
+
+    async def _release_link(self, client, quiet: bool = False) -> bool:
+        """Disconnect and say whether it worked. A link Windows still holds after the bridge is gone keeps the
+        device's place on the adapter, and a PawPrint then needs pairing mode to be found again."""
+        label = self.remembered.label if self.remembered else "DG-LAB device"
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=3.0)
+            if not quiet:
+                self.events.put(("status", f"{label}: Bluetooth link closed"))
+            return True
+        except Exception as exc:
+            self.events.put(("status", f"{label}: Bluetooth link NOT closed cleanly "
+                                       f"({type(exc).__name__}: {str(exc)[:80]})"))
+            return False
 
 
 class DGMultiConnectionManager:
@@ -788,9 +848,10 @@ class DGMultiConnectionManager:
         manager = self.managers.get(address.upper().replace('-', ':'))
         return bool(manager is not None and hasattr(manager, 'sensor_command') and manager.sensor_command(packet))
 
-    def shutdown(self, wait: float = 0.0):
+    def shutdown(self, wait: float = 0.0) -> list[str]:
         """Stop every worker; with ``wait`` > 0, give each a chance to close its
-        Bluetooth link cleanly (so the controller can advertise again at once)."""
+        Bluetooth link cleanly (so the controller can advertise again at once).
+        Returns the names of devices whose worker was still busy when time ran out."""
         import time as _time
         for manager in self.managers.values():
             manager.shutdown()
@@ -800,3 +861,12 @@ class DGMultiConnectionManager:
             remaining = deadline - _time.monotonic()
             if thread is not None and remaining > 0:
                 thread.join(timeout=remaining)
+        return [self.devices[k].label if k in self.devices else k for k, m in self.managers.items()
+                if getattr(m, 'thread', None) is not None and m.thread.is_alive()]
+
+    def release(self, address: str | None = None) -> None:
+        targets = (self.managers.values() if address is None else
+                   [m for k, m in self.managers.items() if k == address.upper().replace('-', ':')])
+        for manager in targets:
+            if hasattr(manager, 'release'):
+                manager.release()

@@ -542,3 +542,89 @@ def test_a_writer_that_fails_on_a_closed_link_drops_it_and_reconnects():
     finally:
         manager.shutdown()
         manager.thread.join(timeout=3)
+
+
+def test_a_failed_or_hung_ble_connect_is_cleaned_up_and_time_limited(monkeypatch):
+    # From Diara's bridge.log: a Coyote reconnect hung for 3.5 minutes, and buttons were "not found" hundreds of
+    # times after a failed attempt, until pairing mode. Every failed attempt must let go, and none may hang.
+    import pishock_bridge.dglab_connection as dc
+    monkeypatch.setattr(dc, "CONNECT_LIMIT_S", 0.2)
+    made = []
+
+    class Hanging:
+        def __init__(self, address, **kw):
+            self.is_connected = False
+            self.disconnected = False
+            made.append(self)
+
+        async def connect(self):
+            await asyncio.sleep(30)
+
+        async def disconnect(self):
+            self.disconnected = True
+
+    started = time.monotonic()
+    with pytest.raises(ConnectionError) as err:
+        asyncio.run(dc.reconnect_remembered("AA:BB:CC:DD:EE:01", client_factory=Hanging))
+    assert time.monotonic() - started < 2 and "TimeoutError" in str(err.value)
+    assert made and made[0].disconnected
+
+    class Refused(Hanging):
+        async def connect(self):
+            raise OSError("refused")
+    made.clear()
+    with pytest.raises(ConnectionError):
+        asyncio.run(dc.reconnect_remembered("AA:BB:CC:DD:EE:01", client_factory=Refused))
+    assert made[0].disconnected
+
+
+def test_reconnects_space_out_for_a_device_that_is_not_there():
+    from pishock_bridge.dglab_connection import retry_delay
+    assert [retry_delay(12, n) for n in (0, 1, 2, 3, 4, 5, 6, 9)] == [12, 12, 12, 24, 48, 96, 120, 120]
+
+
+def test_release_lets_go_and_stays_off_until_reconnect():
+    links = []
+
+    class Link(BLE):
+        def __init__(self):
+            super().__init__(limit=10_000)
+            self.closed = False
+
+        async def disconnect(self):
+            self.closed = True
+            self.is_connected = False
+
+    async def connector(address, **kw):
+        links.append(Link())
+        return links[-1], 'BLE'
+
+    device = RememberedDevice('AA:BB:CC:DD:EE:0D', COYOTE3, 'Coyote')
+    events = queue.Queue()
+    manager = DGConnectionManager(events, device, True, connector=connector)
+    manager.start()
+    seen = []
+
+    def wait_for(pred, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                seen.append(events.get(timeout=0.05))
+            except queue.Empty:
+                pass
+            if pred():
+                return True
+        return False
+    try:
+        assert wait_for(lambda: (device.address, "Connected") in [d for k, d in seen if k == "device-status"])
+        manager.release()
+        assert wait_for(lambda: (device.address, "Released") in [d for k, d in seen if k == "device-status"])
+        assert wait_for(lambda: any(k == "status" and "Bluetooth released" in d for k, d in seen))
+        assert links[0].closed
+        time.sleep(0.5)
+        assert len(links) == 1                                   # stays off by itself
+        manager.reconnect()
+        assert wait_for(lambda: len(links) == 2)
+    finally:
+        manager.shutdown()
+        manager.thread.join(timeout=3)

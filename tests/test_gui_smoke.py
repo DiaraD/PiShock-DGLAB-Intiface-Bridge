@@ -942,3 +942,10 @@ def test_card_and_answer_results_never_stop_the_session_page_or_the_display(wind
     except ZeroDivisionError:
         pass
     assert len(shown) == 2
+
+
+
+def test_the_session_page_shows_what_bluetooth_holds(window):
+    page = window.pages['session']
+    page._show_bluetooth()
+    assert page.bt_text.get().startswith('Holding ')

@@ -185,10 +185,83 @@ class Hub:
         if self.server is not None:
             self.server.stop()
             self.server = None
-        self.ble_manager.shutdown(wait=wait)
+        busy = self.ble_manager.shutdown(wait=wait) or []
+        for name in busy:
+            self.log(f"Bluetooth: {name} was still busy when the bridge closed. If it isn't found next time, "
+                     "switch it off and on", source="dglab", level="warn")
         if self.service:
             self.service.stop()
             self.service = None
+
+    # ------------------------------------------------------------------ Bluetooth
+    def bluetooth_overview(self) -> list[dict]:
+        """Every remembered DG-LAB/PawPrint device: its name, its role in the session (if any), its status."""
+        from ..session.setup import bluetooth_order
+        roles = dict(bluetooth_order(self.settings.session or {}))
+        devices = getattr(self.ble_manager, "devices", {}) or {}
+        rows = []
+        for address, device in devices.items():
+            rows.append({"address": address, "name": device.label, "role": roles.get(address, ""),
+                         "status": self.dg_status.get(norm_address(address), "Disconnected")})
+        rows.sort(key=lambda r: (not r["role"], list(roles).index(r["address"]) if r["address"] in roles else 0))
+        return rows
+
+    def bluetooth_reset(self) -> bool:
+        """Let go of every Bluetooth device, then connect the session's devices one by one: B1, B2, the
+        DG-LAB outputs, the rest. Devices the session doesn't use stay off until the bridge restarts or they
+        are reconnected by hand. Not while a session runs (losing B1 would stop it)."""
+        if self.session is not None and self.session.running:
+            self.log("Bluetooth reset: end the session first (it would lose its buttons)", source="dglab",
+                     level="warn")
+            return False
+        if getattr(self, "_bt_reset_running", False):
+            return False
+        from ..session.setup import bluetooth_order
+        order = bluetooth_order(self.settings.session or {})
+        self._bt_reset_running = True
+        threading.Thread(target=self._bluetooth_reset, args=(order,), daemon=True, name="BluetoothReset").start()
+        return True
+
+    def _bluetooth_reset(self, order, settle_s: float = 1.5, per_device_s: float = 20.0):
+        manager = self.ble_manager
+        try:
+            devices = getattr(manager, "devices", {}) or {}
+            self.log("Bluetooth reset: letting go of every device", source="dglab")
+            manager.release()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and any(
+                    self.dg_status.get(norm_address(a)) == "Connected" for a in devices):
+                time.sleep(0.2)
+            time.sleep(settle_s)
+            manual = getattr(manager, "manual", set())
+            for address, role in order:
+                if address not in devices:
+                    self.log(f"Bluetooth reset: {role} ({address}) isn't remembered; pair it on the DG-LAB page",
+                             source="dglab", level="warn")
+                    continue
+                name = f"{role} ({devices[address].label})"
+                inner = manager.managers.get(address)
+                if inner is not None and address not in manual:
+                    inner.set_auto_connect(True)
+                manager.reconnect(address)
+                started = time.monotonic()
+                while (time.monotonic() - started < per_device_s
+                       and self.dg_status.get(norm_address(address)) != "Connected"):
+                    time.sleep(0.25)
+                if self.dg_status.get(norm_address(address)) == "Connected":
+                    self.log(f"Bluetooth reset: {name} connected ({time.monotonic() - started:.0f} s)",
+                             source="dglab")
+                else:
+                    self.log(f"Bluetooth reset: {name} did not connect within {per_device_s:.0f} s. Switch it "
+                             "off and on (a PawPrint: hold it until it blinks), then press Reset again",
+                             source="dglab", level="warn")
+            left = [d.label for a, d in devices.items() if a not in dict(order)]
+            if left:
+                self.log("Bluetooth reset: left off (not used by this session): " + ", ".join(left), source="dglab")
+        except Exception as exc:
+            self.log(f"Bluetooth reset failed: {type(exc).__name__}: {exc}", source="dglab", level="warn")
+        finally:
+            self._bt_reset_running = False
 
     # ------------------------------------------------------------------ sessions
     def session_config(self):

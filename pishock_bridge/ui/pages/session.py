@@ -118,6 +118,19 @@ class SessionPage(Page):
         self.check_rows.pack(fill='x')
         self.gap()
 
+        # ------------------------------------------------------------ Bluetooth now
+        bt = Card(self.body, 'Bluetooth now', 'What the bridge holds on the adapter right now. Reset lets go of '
+                                              'everything, then connects the session\'s devices one by one: '
+                                              'B1, B2, the outputs, the rest. Not during a session.')
+        bt.pack(fill='x')
+        self.bt_reset_button = ttk.Button(bt.actions, text='Reset Bluetooth', style='Ghost.TButton',
+                                          command=self.reset_bluetooth)
+        self.bt_reset_button.pack()
+        self.bt_text = tk.StringVar(value='')
+        ttk.Label(bt.body, textvariable=self.bt_text, style='Card.TLabel', justify='left').pack(fill='x')
+        self._show_bluetooth()
+        self.gap()
+
         # ------------------------------------------------------------ buttons
         buttons = Card(self.body, 'Buttons', 'Which PawPrint does what: four buttons, B3 and B4 being the pull '
                                              'ones with the D-rings. The first guess comes from the button '
@@ -458,6 +471,26 @@ class SessionPage(Page):
     def _on_audio_for_display(self, topic, data):
         if topic == 'hear.level' and self.display is not None and not self.display.closed:
             self.display.mic(float(data.get('db', -90)), bool(data.get('muted')))
+
+    def reset_bluetooth(self):
+        if self.app.hub.bluetooth_reset():
+            self.app.log('Bluetooth reset started: watch "Bluetooth now" on the Session page', source='dglab')
+
+    def _show_bluetooth(self):
+        """Refreshed every second: each remembered device, its role in the session and its status."""
+        try:
+            rows = self.app.hub.bluetooth_overview()
+            limit = setup.bluetooth_limit(self.app.settings.session or {})
+            held = sum(1 for r in rows if r['status'] == 'Connected')
+            lines = [f"Holding {held} of {limit} places on the adapter"
+                     + ("   (resetting…)" if getattr(self.app.hub, '_bt_reset_running', False) else '')]
+            for r in rows:
+                role = r['role'] or 'not in this session'
+                lines.append(f"{role}: {r['name']}  -  {r['status']}")
+            self.bt_text.set('\n'.join(lines))
+            self.app.root.after(1000, self._show_bluetooth)
+        except (tk.TclError, RuntimeError):
+            pass
 
     def _show_vram(self):
         try:

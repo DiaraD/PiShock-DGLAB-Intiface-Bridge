@@ -1257,8 +1257,23 @@ class MainWindow:
             self.root.update_idletasks()
         except tk.TclError:
             pass
-        # Close Bluetooth links cleanly so controllers can advertise again at once.
-        self.hub.shutdown(wait=2.5)
+        # Close Bluetooth links cleanly so controllers can advertise again at once. Up to 6 s: a link still
+        # held by Windows after the bridge is gone keeps its place on the adapter, and a PawPrint then needs
+        # pairing mode. What happened is written to bridge.log before the window goes.
+        self.hub.shutdown(wait=6.0)
+        try:
+            while True:
+                kind, data = self.ble_connection_events.get_nowait()
+                if kind == 'status':
+                    self.log(data, source='dglab', level=self._classify(data))
+        except queue.Empty:
+            pass
+        except Exception:
+            pass
+        try:
+            self._drain()
+        except Exception:
+            pass
         self.root.destroy()
 
 
