@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — the display froze after the first answer
+
+- **Fix: the Session page and the display stopped updating a few seconds into a session.** The page's "last results" line expected every result to be a game; the first judged answer (or card) made it fail on every update, and the display, which was updated after it, froze. Results of every kind are now listed, and the display is updated even if the page fails. A window test now runs the dry run through the opening question.
+
 ## Unreleased — flow after the third test (Diara's decisions)
 
 - **Title card before every game:** the rules on the display and read out, "Press two when ready.", and the game's clock starts only on that press. Nobody is thrown into a game whose rules they haven't seen.

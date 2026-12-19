@@ -16,6 +16,15 @@ LABELS = (("B1", "B1 — stop"), ("B2", "B2 — response"), ("B3", "B3 — pull"
 NONE = "—"
 
 
+def result_label(r: dict) -> str:
+    """One result for a line of text: a game's grade, a card's or an answer's pass/miss."""
+    if r.get('game'):
+        return f"{r['game']} {r.get('grade', '')}".strip()
+    what = 'card' if r.get('what') == 'card' else 'answer'
+    name = r.get('card') or r.get('question') or ''
+    return f"{what} {name} {r.get('result', '')}".replace('  ', ' ').strip()
+
+
 class SessionPage(Page):
     def build(self):
         app = self.app
@@ -410,8 +419,10 @@ class SessionPage(Page):
 
     def on_session(self, topic, data):
         if topic == 'session.state':
-            self.show(data)
-            self._feed_display(data)
+            try:
+                self.show(data)
+            finally:
+                self._feed_display(data)       # the display never waits on this page (a bug here froze it)
 
     # ------------------------------------------------------------ Session Display (read-only)
     def _display_value(self) -> str:
@@ -507,8 +518,7 @@ class SessionPage(Page):
             parts.append(snap['error'])
         self.detail_text.set(' · '.join(parts))
         results = snap.get('results') or []
-        self.result_text.set('Last games: ' + ', '.join(f"{r['game']} {r['grade']}" for r in results)
-                             if results else '')
+        self.result_text.set('Last results: ' + ', '.join(result_label(r) for r in results) if results else '')
 
     def _show_screen(self, lines):
         key = tuple((line['who'], line['text']) for line in lines)

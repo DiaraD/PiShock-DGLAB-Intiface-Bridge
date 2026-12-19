@@ -206,7 +206,9 @@ class SessionDisplay:
         if "phase" in (snap.get("display") or []) and phase:
             extras.append(phase)
         if "grade" in (snap.get("display") or []) and snap.get("results"):
-            extras.append(f"last: {snap['results'][-1]}")
+            last = snap["results"][-1]
+            extras.append("last: " + (f"{last.get('game')} {last.get('grade', '')}" if last.get("game")
+                                      else f"{last.get('what', '')} {last.get('result', '')}"))
         self.extra.configure(text="   ·   ".join(extras))
         todo = self._what_to_do(snap)
         # three or more lines (game, instruction, counter) in the smaller size, so the rest still fits

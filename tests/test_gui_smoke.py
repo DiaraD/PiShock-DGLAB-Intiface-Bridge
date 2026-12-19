@@ -777,10 +777,27 @@ def test_session_page_dry_run_and_typing_as_the_participant(window, monkeypatch)
     assert hub.session is not None and hub.session.dry_run
     assert page.state_text.get().startswith("DRY RUN")
     assert "SESSION BRIEF" in page.screen.get("1.0", "end")
+    hub.session.core.cfg.require_frames = False     # no real buttons here
     page.typed.set("hello there")
     page.send_typed()
     pump(app.root, 800)
     assert "participant: hello there" in page.screen.get("1.0", "end")
+    # Diara's fourth test: answering the opening question froze the display. Answer it, and the page and the
+    # display must keep up with the session afterwards.
+    from pishock_bridge.session.actions import Event
+    deadline = time.monotonic() + 5
+    while not (hub.session_status() or {}).get("question_open") and time.monotonic() < deadline:
+        pump(app.root, 50)
+    assert hub.session_status()["question_open"] == "Are you ready to begin?"
+    hub.session.feed_threadsafe(Event("button", {"label": "B2", "pressed": True}))
+    pump(app.root, 150)
+    hub.session.feed_threadsafe(Event("button", {"label": "B2", "pressed": False}))
+    deadline = time.monotonic() + 6
+    while "answer" not in page.result_text.get() and time.monotonic() < deadline:
+        pump(app.root, 100)
+    assert page.result_text.get().startswith("Last results: answer Are you ready to begin? pass")
+    if page.display is not None and not page.display.closed:
+        assert "Are you ready" not in page.display.todo.cget("text")     # the display moved on too
     page.hotkey("end")
     deadline = time.monotonic() + 5
     while hub.session.thread.is_alive() and time.monotonic() < deadline:
@@ -901,3 +918,27 @@ def test_a_page_error_never_stops_other_updates(window):
     app.emit('probe')
     assert seen == [1, 1]
     assert sum('ZeroDivisionError' in e[1] for e in app.log_entries) == 1     # logged once, not every time
+
+
+def test_card_and_answer_results_never_stop_the_session_page_or_the_display(window):
+    # Found in Diara's fourth test: the dry run judged her first answer, the Session page's result line expected
+    # every result to be a game (KeyError: 'game'), and the display stopped updating right after the start.
+    from pishock_bridge.ui.pages.session import result_label
+    app = window
+    page = app.pages['session']
+    shown = []
+    page._feed_display = lambda snap: shown.append(snap)
+    results = [{'game': 'Count', 'grade': 'pass'},
+               {'what': 'card', 'card': 'Hands flat…', 'result': 'pass', 'by': 'measured'},
+               {'what': 'answer', 'question': 'Ready?', 'answer': 'yes', 'result': 'pass', 'by': 'Master'}]
+    snap = {'state': 'RUNNING', 'session_s': 5, 'minutes': 30, 'levels': {}, 'results': results}
+    page.on_session('session.state', snap)
+    assert shown == [snap]
+    assert page.result_text.get() == 'Last results: Count pass, card Hands flat… pass, answer Ready? pass'
+    assert result_label({'what': 'answer', 'result': 'miss'}) == 'answer miss'
+    page.show = lambda s: 1 / 0                      # even a broken page never holds up the display
+    try:
+        page.on_session('session.state', snap)
+    except ZeroDivisionError:
+        pass
+    assert len(shown) == 2
