@@ -170,13 +170,19 @@ under a new id.
   - audio is silenced.
 
   B1 is never ignored, even right after a reconnect.
+- **B1 twice** (within 1 s, `b1_double_s`): the first press stops as always;
+  the second turns the stop into a pause, so B2 and a "continue" sentence
+  resume it. Everything is off either way.
 - **These also stop at once, without the Master:**
   - the spoken safeword (`red`, microphone on);
   - a stop word typed in the chat (`stop`, `red`, `safeword`);
-  - a missed check-in;
-  - B1 or B2 going silent or disconnecting. A button that is held down
-    sends nothing; that counts as silence only after 120 s
-    (`held_grace_s`), so a long B2 hold doesn't stop the session.
+  - B1 going silent or disconnecting (without B1 there is no stop button).
+- **B2 going silent or disconnecting pauses** (B1 still stops). A button that
+  is held down sends nothing; that counts as silence only after 120 s
+  (`held_grace_s`), so a long B2 hold doesn't pause the session.
+- **No check-ins** (Diara's decision, 2026-12-19): the bridge schedules none,
+  and nothing stops or pauses for silence. The Master checks in with
+  `ask:yesno` questions. (`scheduled_checkins` brings the old check-ins back.)
 
   After a stop:
   - the stop cue plays;
@@ -185,10 +191,10 @@ under a new id.
   - the chat gets an out-of-character message.
 
   The Master's lines are only shown on screen while stopped or paused.
-- **Pauses:** pull bursts, B2 bursts, B3/B4 held over 3 s without
-  permission, another sensor dropping, or the Master's `stop:confirm`.
-  B2 presses in the 4 s after a game ends (`after_game_grace_s`) don't count
-  towards a burst: they are the game's last presses, not a request.
+- **Pauses:** B1 twice, B2 or another sensor dropping, pull bursts, B3/B4
+  held over 3 s without permission, or the Master's `stop:confirm`. B2 is
+  play: however fast it is pressed, it never pauses (`b2_burst` is off).
+  A pause has no deadline: B2 ("I'm okay"), then a "continue" sentence.
 - **Only the participant resumes:** a typed sentence of 4 or more words
   with "continue" (after a pause, B2 first). The Master can stop or pause,
   never resume. Speech never opens, resumes or escalates anything.
@@ -214,19 +220,18 @@ under a new id.
 
 ## Check-ins and the truth channel
 
-- **Check-ins are the bridge's own.** It schedules them (*Check-in,
-  earliest/latest*), plays the cue, then the prelude, then its own
-  words "Check-in. Press two." (and shows "Check-in: press B2 within 20 s"),
-  and gives 20 s for a B2 press. The bridge's words come last on purpose: a
-  prelude can never leave the participant unsure what to do. A missed
-  check-in stops everything. Nothing the Master says or doesn't say changes
-  that.
+- **No scheduled check-ins by default.** The Master's `ask:yesno` questions
+  ("Are you having fun?") are the check-ins. With `scheduled_checkins` on,
+  the old ones return: cue, prelude, "Check-in. Press two.", 20 s for B2, and
+  a missed one stops.
+- **After any answer, the next game waits for the Master's reply** (or its
+  10 s timeout), so a "no" is never followed by business as usual.
 - **The Master's questions:** `ask:"question"`. The command is what marks a
   truth-channel question, not its wording. The bridge speaks the prelude,
   then the question, and shows it on screen. The participant answers aloud
   or types it within *Answer window for the Master's questions* (30 s by
-  default). With no answer in time, an ordinary check-in follows: B2 within
-  20 s, or the session stops.
+  default). With no answer in time the Master is told (`no answer to "…" in
+  30 s`); nothing stops.
   - Only while RUNNING, and not while a check-in or another question is open
     (the Master's log then says "ask refused (…)").
   - A scheduled check-in waits until an open question is answered or has run
@@ -315,6 +320,18 @@ by a check or scored by the Master.
   judge: on a measured card is refused. The note says what it rests on:
   `judged miss: card "…" "reason" (from Diara's answer)` when an answer came
   after the card. A "no" is never turned into a miss by the bridge.
+
+## Title cards
+
+Every game first shows its rules: the display says `NEXT: Count (01:00)`, the
+rules and PRESS B2 WHEN READY, and the bridge reads them out ("Next: Count.
+Press B2 exactly 12 times…", "Press two when ready."). The game's clock, count-in
+and metronome start only on that B2 press, and the ready press never counts in
+the game. While a game waits, questions are refused and a card waits for the
+game. The Master's log: `game Count shown (Master): waiting for B2 ready`,
+then `game Count started (Master, ready on B2)`; its context line has
+`waiting_for_ready=Count`. During the game the rules stay on the display with
+the live count. (`title_cards` off: games start at once, as before.)
 
 ## The 30-minute template
 

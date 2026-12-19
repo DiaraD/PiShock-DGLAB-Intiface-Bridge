@@ -22,6 +22,9 @@ def context_line(core, kind: str, request: str | None) -> str:
     parts = [f"t={_clock(core.session_time())}", f"state={core.state.value}", f"phase={core.phase}",
              f"game={core.game or '-'}", f"levels={levels}", f"cuts={core.cuts}",
              f"mic={'confirmed' if getattr(core, 'mic_confirmed', False) else 'unconfirmed'}"]
+    title = getattr(core, "title", None)
+    if title is not None:
+        parts.append(f"waiting_for_ready={title['name']}")
     card = getattr(core, "card", None)
     if card is not None and not card.ended:
         if card.ready_until is not None:

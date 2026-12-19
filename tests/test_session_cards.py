@@ -172,7 +172,7 @@ def test_stop_withdraws_a_card():
 
 # ------------------------------------------------------------ ask:yesno
 def test_yes_no_on_b2_once_yes_twice_no_and_it_counts_as_a_checkin():
-    core, clock, _ = opened()
+    core, clock, _ = opened(scheduled_checkins=True)
     actions = reply(core, 'ask:yesno "Did you keep your hands flat the whole time?"')
     assert says(actions)[-1] == "One press yes, two presses no."
     due = core.checkin_due
@@ -221,7 +221,7 @@ def test_a_spoken_or_typed_yes_no_answers_too_and_b1_still_stops():
 
 
 def test_no_answer_to_a_yes_no_question_becomes_a_checkin():
-    core, clock, _ = opened()
+    core, clock, _ = opened(scheduled_checkins=True)
     reply(core, 'ask:yesno "Ready?"')
     advance(core, clock, core.cfg.truth_window_s + 1)
     assert truths(core)[-2:] == ['no answer to "Ready?" in 30 s: check-in instead', "check-in"]

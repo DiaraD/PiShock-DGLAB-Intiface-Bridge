@@ -605,7 +605,9 @@ def test_session_page_fills_itself_from_the_bridge_and_runs_a_session(window, tm
     deadline = time.monotonic() + 5
     while hub.session.thread.is_alive() and time.monotonic() < deadline:
         pump(app.root, 50)
-    pump(app.root, 600)
+    deadline = time.monotonic() + 4                 # the page hears the end on the next published state
+    while "Ended" not in page.state_text.get() and time.monotonic() < deadline:
+        pump(app.root, 100)
     assert "Ended" in page.state_text.get()
 
 
@@ -871,6 +873,9 @@ def test_session_display_shows_what_to_do_the_tone_word_the_line_and_the_buttons
         assert display.heard.cget('text') == 'Heard: "yes"  →  answer: yes'
         display.show({**base, 'mic_confirmed': False})
         assert display.heard.cget('text') == 'Microphone not confirmed: answer on B2'
+        display.show({**base, 'game': None, 'title': {'name': 'Count', 'describe': 'Press B2 exactly 12 times.',
+                                                       'seconds': 60}})
+        assert display.todo.cget('text') == 'NEXT: Count   (01:00)\nPress B2 exactly 12 times.\nPRESS B2 WHEN READY'
         # the shocker, and quick taps
         display.show({**base, 'pulse': {'name': 'shock', 'connected': False, 'last': None}})
         assert display.pulse.cget('text') == 'SHOCK: NOT CONNECTED'

@@ -26,8 +26,8 @@ class Clock:
 def make(**overrides):
     cfg = SessionConfig(buttons=dict(B), beacon="pawprint:AA:00:00:00:00:06",
                         outputs=[OutputRole(DG, "estim-a", "level", 40), OutputRole(SHOCK, "shock", "pulse", 15)],
-                        pulse_intensity=10, update_every_s=0,
-                      alert_url="", **overrides).validate()
+                        **{"pulse_intensity": 10, "update_every_s": 0, "alert_url": "", "title_cards": False,
+                           **overrides}).validate()
     clock = Clock()
     core = StateCore(cfg, SessionLog(None, clock), clock, random.Random(1))
     return core, clock
@@ -94,8 +94,24 @@ def test_b1_stops_everything_in_every_state_and_repeats():
     assert core.state is State.STOPPED and isinstance(actions[0], StopAll)
     assert any(isinstance(a, Light) and a.color == "red" for a in actions)
     assert any(isinstance(a, Post) and "OUT OF CHARACTER" in a.text for a in actions)
+    clock.t += 1.5                                              # not "twice": another plain stop
     again = core.handle(Event("button", {"label": "B1", "pressed": True}))
     assert kinds(again) == ["StopAll"]
+
+
+def test_b1_twice_turns_the_stop_into_a_pause_with_the_lighter_resume():
+    core, clock, _ = opened()
+    first = core.handle(Event("button", {"label": "B1", "pressed": True}))
+    assert core.state is State.STOPPED and isinstance(first[0], StopAll)       # everything off at once
+    clock.t += 0.4
+    second = core.handle(Event("button", {"label": "B1", "pressed": True}))
+    assert core.state is State.PAUSED and isinstance(second[0], StopAll)
+    assert "PAUSE: B1 pressed twice (instead of the stop)" in notes(core)
+    advance(core, clock, 60)                                    # no deadline on the pause
+    assert core.state is State.PAUSED
+    press(core, clock, "B2")
+    core.handle(Event("chat_user", {"text": "okay, I want to continue now"}))
+    assert core.state is State.RUNNING
 
 
 @pytest.mark.parametrize("text", ["stop", "RED please", "safeword!"])
@@ -125,9 +141,11 @@ def test_b1_or_b2_silence_or_disconnect_stops_other_sensors_pause():
         clock.t += 1
         core.handle(Event("frame", {"label": "B1"}))
         core.tick()
-    assert core.state is State.STOPPED and "B2" in core.stop_reason
+    assert core.state is State.PAUSED                          # B2 lost: a pause (B1 still stops)
     core, clock, _ = opened()
     core.handle(Event("sensor", {"label": "B2", "connected": False}))
+    assert core.state is State.PAUSED
+    core.handle(Event("sensor", {"label": "B1", "connected": False}))
     assert core.state is State.STOPPED
     core, clock, _ = opened()
     core.handle(Event("sensor", {"sensor": "civet:CC", "connected": False}))
@@ -142,7 +160,7 @@ def test_bridge_loss_stops():
 
 # ---------------------------------------------------------------- check-ins
 def test_checkin_window_answer_and_miss():
-    core, clock, _ = opened()
+    core, clock, _ = opened(scheduled_checkins=True, b2_burst=(3, 10.0))
     due = core.checkin_due - clock.t
     assert 90 <= due <= 180
     actions = advance(core, clock, due + 0.1)
@@ -157,7 +175,7 @@ def test_checkin_window_answer_and_miss():
 
 
 def test_checkin_deferred_by_a_game_window_at_most_30s():
-    core, clock, _ = opened()
+    core, clock, _ = opened(scheduled_checkins=True, b2_burst=(3, 10.0))
     clock.t = core.checkin_due - 1
     core.open_game_window(30)
     advance(core, clock, 5)
@@ -169,7 +187,7 @@ def test_checkin_deferred_by_a_game_window_at_most_30s():
 
 # ---------------------------------------------------------------- bursts and tension
 def test_b2_burst_and_pull_burst_pause():
-    core, clock, _ = opened()
+    core, clock, _ = opened(scheduled_checkins=True, b2_burst=(3, 10.0))
     for _ in range(3):
         press(core, clock, "B2", 0.1)
         clock.t += 1
@@ -221,7 +239,7 @@ def test_pause_needs_checkin_then_full_sentence():
 
 
 def test_missed_checkin_while_paused_stops():
-    core, clock, _ = opened()
+    core, clock, _ = opened(scheduled_checkins=True, b2_burst=(3, 10.0))
     core.pause("test")
     advance(core, clock, 20.5)
     assert core.state is State.STOPPED
@@ -385,7 +403,7 @@ def make_full(template=None, **overrides):
     cfg = SessionConfig(buttons=dict(B), beacon="pawprint:AA:00:00:00:00:06",
                         outputs=[OutputRole(DG, "estim-a", "level", 40), OutputRole(ESTIM_B, "estim-b", "level", 30),
                                  OutputRole(VIBE, "vibe-a", "level", 60), OutputRole(SHOCK, "shock", "pulse", 15)],
-                        **{"update_every_s": 0, "pulse_intensity": 10, **overrides}).validate()
+                        **{"update_every_s": 0, "pulse_intensity": 10, "title_cards": False, **overrides}).validate()
     clock = Clock()
     core = StateCore(cfg, SessionLog(None, clock), clock, random.Random(1),
                      template or load_template("thirty-minutes"), {})
@@ -624,7 +642,7 @@ def test_templates_load_and_the_brief_tells_the_master_everything():
 
 def test_context_line_has_levels_by_name_and_the_next_checkin():
     from pishock_bridge.session.wire import context_line
-    core, clock, _ = opened_full()
+    core, clock, _ = opened_full(scheduled_checkins=True, b2_burst=(3, 10.0))
     core.apply(parse_reply("level:estim-a=20"))
     line = context_line(core, "check", "DECIDE x")
     assert line.startswith("[bridge] ") and "levels=estim-a 20, estim-b 0, vibe-a 0" in line
@@ -750,7 +768,7 @@ def test_a_question_already_carrying_the_prelude_is_not_doubled_and_typed_answer
 
 
 def test_an_unanswered_question_becomes_a_checkin_and_a_missed_one_stops():
-    core, clock, _ = opened(truth_window_s=30)
+    core, clock, _ = opened(truth_window_s=30, scheduled_checkins=True, b2_burst=(3, 10.0))
     mic_on(core)
     reply(core, 'prelude:"Truth now."')
     reply(core, 'ask:"Are you okay?"')
@@ -766,7 +784,7 @@ def test_an_unanswered_question_becomes_a_checkin_and_a_missed_one_stops():
 
 
 def test_the_unanswered_questions_checkin_is_answered_with_b2_as_usual():
-    core, clock, _ = opened()
+    core, clock, _ = opened(scheduled_checkins=True, b2_burst=(3, 10.0))
     mic_on(core)
     reply(core, 'ask:"Are you okay?"')
     advance(core, clock, 30.2)
@@ -776,7 +794,7 @@ def test_the_unanswered_questions_checkin_is_answered_with_b2_as_usual():
 
 
 def test_scheduled_checkins_play_the_prelude_and_report_on_the_truth_line():
-    core, clock, _ = opened()
+    core, clock, _ = opened(scheduled_checkins=True, b2_burst=(3, 10.0))
     actions = advance(core, clock, core.checkin_due - clock.t + 0.1)
     assert says(actions) == ["Diara. Press Button 2.", "Check-in. Press two."]   # the Session page's default
     press(core, clock, "B2", 0.2)
@@ -801,7 +819,7 @@ def test_prelude_is_prepared_silently_and_can_be_cleared():
 
 
 def test_ask_is_refused_unless_running_and_never_while_another_question_or_a_checkin_is_open():
-    core, clock, _ = opened()
+    core, clock, _ = opened(scheduled_checkins=True, b2_burst=(3, 10.0))
     mic_on(core)
     reply(core, 'ask:"One?"')
     assert says(reply(core, 'ask:"Two?"')) == [] and "ask refused (a question is already open)" in notes(core)
@@ -834,7 +852,7 @@ def test_safety_is_unchanged_while_a_question_is_open():
 
 
 def test_a_scheduled_checkin_waits_for_an_open_question():
-    core, clock, _ = opened()
+    core, clock, _ = opened(scheduled_checkins=True, b2_burst=(3, 10.0))
     mic_on(core)
     clock.t = core.checkin_due - 1
     reply(core, 'ask:"Are you okay?"')
@@ -968,7 +986,7 @@ def test_games_show_a_live_counter():
 
 def test_holding_b2_for_a_long_time_is_not_a_lost_button():
     # Found in a test session: holding B2 for ~9 s stopped everything ("B2 readings stopped").
-    core, clock, _ = opened()
+    core, clock, _ = opened(scheduled_checkins=True, b2_burst=(3, 10.0))
     core.handle(Event("button", {"label": "B2", "pressed": True}))     # held, no release
     for _ in range(40):                                         # 40 s held, only B1 keeps its heartbeat
         clock.t += 1
@@ -976,7 +994,7 @@ def test_holding_b2_for_a_long_time_is_not_a_lost_button():
         core.tick()
     assert core.state is State.RUNNING
     core.handle(Event("sensor", {"label": "B2", "connected": False}))
-    assert core.state is State.STOPPED                          # a real loss still stops at once
+    assert core.state is State.PAUSED                           # a real loss pauses at once
 
 
 def test_every_game_word_in_a_sentence_counts_and_unsure_speech_is_ignored():
@@ -994,7 +1012,7 @@ def test_every_game_word_in_a_sentence_counts_and_unsure_speech_is_ignored():
 
 def test_late_presses_right_after_a_game_are_not_a_burst():
     # Found in a test session: quick presses just after a game paused everything ("B2 burst").
-    core, clock, _ = opened_full()
+    core, clock, _ = opened_full(scheduled_checkins=True, b2_burst=(3, 10.0))
     core.start_game("Count", "test")
     advance(core, clock, core.game_run.ends_at - clock.t + 0.1)          # the game ends
     for _ in range(4):
@@ -1046,7 +1064,7 @@ def test_a_game_started_with_a_spoken_line_waits_for_the_line():
 
 
 def test_without_a_default_prelude_a_checkin_is_the_cue_and_the_instruction():
-    core, clock, _ = opened(default_prelude="")
+    core, clock, _ = opened(default_prelude="", scheduled_checkins=True, b2_burst=(3, 10.0))
     actions = advance(core, clock, core.checkin_due - clock.t + 0.1)
     assert says(actions) == ["Check-in. Press two."]
 

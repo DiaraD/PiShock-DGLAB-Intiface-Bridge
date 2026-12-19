@@ -109,6 +109,10 @@ class VoicePage(Page):
         self.mic_box = ttk.Combobox(grid, textvariable=self.mic_choice, state='readonly', width=44)
         self.mic_box.bind('<<ComboboxSelected>>', lambda _e: self.choose_mic())
         self._row(grid, 1, 'Listen with', self.mic_box)
+        # the same refresh next to the microphone, where people look for it
+        self.refresh_mics_button = ttk.Button(grid, text='Refresh devices', style='Ghost.TButton',
+                                              command=self.refresh_devices)
+        self.refresh_mics_button.grid(row=1, column=2, sticky='w', padx=(S(8), 0))
         self._mics: list[tuple[str, str]] = []
         self._fill_mics(play.mic_device)
         wrap_label(mic.body, 'Listen with: the microphone to use, e.g. your headset’s. With a headset, also pick '
@@ -161,7 +165,8 @@ class VoicePage(Page):
     def refresh_devices(self):
         """Read the sound devices again (a headset switched on after the bridge started), in the background."""
         play = PlayConfig.from_dict(self.app.settings.play or {})
-        self.refresh_button.state(['disabled'])
+        for button in (self.refresh_button, self.refresh_mics_button):
+            button.state(['disabled'])
 
         def work():
             from ...play.player import worker_path
@@ -172,7 +177,8 @@ class VoicePage(Page):
 
     def _refreshed(self, outs, ins):
         try:
-            self.refresh_button.state(['!disabled'])
+            for button in (self.refresh_button, self.refresh_mics_button):
+                button.state(['!disabled'])
         except tk.TclError:
             return
         play = self.app.settings.play or {}

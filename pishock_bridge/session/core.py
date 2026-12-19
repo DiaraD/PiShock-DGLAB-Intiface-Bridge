@@ -122,6 +122,7 @@ class StateCore:
         self.game_window_until = 0.0
         self.grace_until = 0.0              # just after a game: late presses don't count toward a B2 burst
         self.pending_game: tuple[str, float] | None = None   # game:X in a reply that also speaks: starts after it
+        self.title: dict | None = None             # a game's title card: shown and spoken, waiting for B2 ready
         self.permission: dict[str, float] = {}
         self.pressed: dict[str, bool] = {}
         self.press_t: dict[str, float] = {}
@@ -202,8 +203,11 @@ class StateCore:
         return any(w.lower() in words for w in (self.cfg.stop_words if stop_words is None else stop_words))
 
     def _schedule_checkin(self) -> None:
-        self.checkin_due = self.now() + self.rng.uniform(self.cfg.checkin_min_s, self.cfg.checkin_max_s)
         self.checkin_until = None
+        if not self.cfg.scheduled_checkins:
+            self.checkin_due = None
+            return
+        self.checkin_due = self.now() + self.rng.uniform(self.cfg.checkin_min_s, self.cfg.checkin_max_s)
 
     def _beacon(self, color: str, blink: str | None = None, speed: str | None = None) -> list:
         return [Light(self.cfg.beacon, color, blink, speed)] if self.cfg.beacon else []
@@ -240,6 +244,7 @@ class StateCore:
         self._withdraw_truth("stopped")
         self._withdraw_card("stopped")
         self.pending_game = None
+        self.title = None
         self.state = State.STOPPED
         self.stopped_since = self.now()
         self.stop_reason = reason
@@ -253,12 +258,27 @@ class StateCore:
                                            Post(self._fmt(OOC_STOP, reason))])
         return actions + self.ask("stop", "ACK")
 
+    def _stop_to_pause(self, reason: str) -> list:
+        """B1 twice: the first press already switched everything off (a stop); the second makes it a pause, so
+        B2 and a "continue" sentence resume it. Nothing turns on: only the way back changes."""
+        self.state = State.PAUSED
+        self.stopped_since = None
+        self.stop_reason = ""
+        self.pause_checkin_ok = False
+        self.checkin_until = None
+        self.checkin_opened_at = self.now()
+        self.note(f"PAUSE: {reason} (instead of the stop)")
+        self.show_line(self.cfg.ooc_pause_line, "ooc", True)
+        return ([StopAll(f"pause: {reason}")] + self._beacon("cyan", "off", "slow")
+                + [Say(self.cfg.ooc_pause_line, "neutral", ooc=True), Post(self._fmt(OOC_PAUSE, reason))])
+
     def pause(self, reason: str) -> list:
         if self.state is not State.RUNNING:
             return []
         self._withdraw_truth("paused")
         self._withdraw_card("paused")
         self.pending_game = None
+        self.title = None
         self.state = State.PAUSED
         self._zero_levels()
         self._end_game(silent=True)
@@ -288,6 +308,8 @@ class StateCore:
         self._schedule_checkin()
         self.note(f"session opened ({source})")
         actions = [Post("[bridge] Session open."), Cue("resume")]
+        if not self.mic_confirmed:
+            actions.append(Say(self.cfg.mic_not_ok_line, "neutral", ooc=True))   # never "speak" into a dead mic
         actions += self._phase_tick(announce=False)
         return actions + self.ask("phase", "DECIDE start")
 
@@ -320,6 +342,7 @@ class StateCore:
             return []
         self._withdraw_truth("ended")
         self._withdraw_card("ended")
+        self.title = None
         self.state = State.ENDED
         self.ended_at = self.now()
         self._end_game(silent=True)
@@ -330,12 +353,37 @@ class StateCore:
 
     # ------------------------------------------------------------ games and schedule
     def start_game(self, name: str, source: str) -> list:
+        """With title cards (the default): first the game's rules, shown and spoken, then B2 starts its clock.
+        Nobody is thrown into a game whose rules they haven't seen."""
         if self.state is not State.RUNNING or self.template is None:
             return []
         spec = self.template.game(name)
         if spec is None:
             self.note(f"unknown game {name!r} ({source})")
             return []
+        if not self.cfg.title_cards:
+            return self._begin_game(spec.name, source)
+        actions = self._end_game(silent=True) if self.game_run else []
+        if self.card is not None and not self.card.ended and self.card.game != spec.name:
+            self._withdraw_card(f"game {spec.name} started")
+        if self.next_game and self.next_game.lower() == spec.name.lower():
+            self.next_game = None
+        self.title = {"name": spec.name, "source": source, "describe": spec.describe, "seconds": spec.seconds,
+                      "shown_at": self.now()}
+        self.note(f"game {spec.name} shown ({source}): waiting for B2 ready")
+        rules = f"Next: {spec.name}. {spec.describe}"
+        return actions + [Say(rules, "neutral", ooc=True), Say(self.cfg.title_ready_line, "neutral", ooc=True),
+                          Post(f"[bridge] Next game: {spec.name} ({spec.seconds:g} s). {spec.describe} "
+                               "Press B2 when ready.")]
+
+    def _title_ready(self, how: str) -> list:
+        title, self.title = self.title, None
+        if title is None:
+            return []
+        return self._begin_game(title["name"], f'{title["source"]}, ready {how}')
+
+    def _begin_game(self, name: str, source: str) -> list:
+        spec = self.template.game(name)
         actions = self._end_game(silent=True) if self.game_run else []
         if self.card is not None and not self.card.ended and self.card.game != spec.name:
             self._withdraw_card(f"game {spec.name} started")
@@ -460,6 +508,9 @@ class StateCore:
         self.log.write("button", label=label, pressed=pressed, reason=data.get("reason"))
         if pressed:
             if label == "B1":
+                if (self.state is State.STOPPED and self.stop_reason == "B1 pressed" and self.opened_at is not None
+                        and self.stopped_since is not None and now - self.stopped_since <= self.cfg.b1_double_s):
+                    return self._stop_to_pause("B1 pressed twice")
                 return self.stop("B1 pressed")      # always, no settle window: a false stop is safe
             if now - self.reconnected_at.get(label, -math.inf) < self.cfg.reconnect_settle_s:
                 self.log.write("ignored", label=label, why="settling after reconnect")
@@ -469,8 +520,8 @@ class StateCore:
             if label == "B2" and self.state is State.SETUP:
                 return self.open("B2 pressed")
             if self.state is State.RUNNING:
-                if label == "B2" and self.truth_yesno:
-                    return []                   # the answer is read from the releases
+                if label == "B2" and (self.truth_yesno or self.title is not None):
+                    return []                   # the answer (or "ready") is read from the release
                 owned = self._card_owns(label)
                 if owned is not None:
                     if owned.run is not None:
@@ -504,6 +555,8 @@ class StateCore:
                 if owned.ready_until is not None and valid:
                     return self._card_ready("B2")
                 return []
+            if label == "B2" and self.title is not None:
+                return self._title_ready("on B2") if valid else []
             if label == "B2" and self.truth_yesno:
                 if valid:
                     self.yesno_presses.append(now)
@@ -512,6 +565,8 @@ class StateCore:
                 return []
         if label != "B2":
             return []
+        if self.state is State.PAUSED and self.checkin_until is None and valid:
+            return self._checkin_answered(duration)        # B2 "I'm okay" after a pause, whenever it comes
         if self.checkin_until is not None and self.state in (State.RUNNING, State.PAUSED):
             if not valid:
                 self.note(f"B2 held {duration:.1f}s: not a check-in answer")
@@ -528,6 +583,8 @@ class StateCore:
         return []
 
     def _burst(self, times: deque, count: int, window: float, reason: str) -> list:
+        if count <= 0:
+            return []                       # this burst is switched off
         now = self.now()
         times.append(now)
         while times and now - times[0] > window:
@@ -562,8 +619,8 @@ class StateCore:
         if connected:
             self.reconnected_at[label] = self.now()
             return []
-        if label in ("B1", "B2"):
-            return self.stop(f"{label} disconnected")
+        if label == "B1":
+            return self.stop("B1 disconnected")     # without B1 there is no stop button: everything stops
         return self.pause(f"{label} disconnected")
 
     def _on_bridge(self, data: dict) -> list:
@@ -642,9 +699,12 @@ class StateCore:
             heard["how"] = "too unsure: not used"
             self.log.write("heard_unsure", text=text[:200], confidence=confidence)
             return []                               # too unsure to act on (noise, mumbling)
+        spoken: list = []
         if not self.mic_confirmed and self.state is not State.ENDED:
             self.mic_confirmed = True
             self.note(f'microphone confirmed (heard "{text[:40]}")')
+            if self.state is State.SETUP:
+                spoken = [Say(self.cfg.mic_ok_line, "neutral", ooc=True)]   # said only when it really is
         if self.state is State.RUNNING and self.truth_until is not None:
             if self.truth_yesno:
                 answer = self._yes_or_no(text)
@@ -658,7 +718,7 @@ class StateCore:
         if self.state is not State.RUNNING:
             heard["how"] = "not used (" + ("waiting to open" if self.state is State.SETUP
                                            else self.state.value.lower()) + ")"
-            return []
+            return spoken
         card = self.card
         if card is not None and card.run is not None and card.run.live(self.now()) and \
                 card.run.spec.kind in NEEDS_MIC:
@@ -888,9 +948,10 @@ class StateCore:
         if self._card_standing() or self.pending_card is not None:
             self._withdraw_card("replaced")
         card = Card(text, self.phase_id, self.now(), check=check)
-        if self.game_run is not None:
+        if self.game_run is not None or self.title is not None:
             self.pending_card = card
-            self.note(f'card "{card.short()}" waits for game {self.game_run.spec.name} to end')
+            name = self.game_run.spec.name if self.game_run is not None else self.title["name"]
+            self.note(f'card "{card.short()}" waits for game {name} to end')
             return []
         return self._start_card(card, line_words)
 
@@ -976,6 +1037,9 @@ class StateCore:
             return []
         if self._card_busy():
             self.note("ask refused (a card is waiting for ready or its check is running)")
+            return []
+        if self.title is not None:
+            self.note(f'ask refused (game {self.title["name"]} is waiting for B2 ready)')
             return []
         if self.truth_until is not None:
             self.note("ask refused (a question is already open)")
@@ -1106,7 +1170,9 @@ class StateCore:
                 # The bridge pauses a button's heartbeat while it is held (a ping would split the press).
                 allowed = self.cfg.held_grace_s if self.pressed.get(label) else self.cfg.stale_frame_s
                 if silence > allowed:
-                    return self.stop(f"{label} readings stopped")
+                    if label == "B1":
+                        return self.stop("B1 readings stopped")
+                    actions += self.pause("B2 readings stopped")   # B1 still stops: a B2 blip pauses only
         if self.mic_confirmed and now - self.mic_level_at > self.cfg.mic_silent_s and self.state is not State.ENDED:
             self.mic_confirmed = False
             self.note("microphone not confirmed any more (no readings: off, muted in Windows or disconnected)")
@@ -1115,10 +1181,16 @@ class StateCore:
                 n = len(self.yesno_presses)
                 actions += self._yesno_answer("yes" if n == 1 else "no" if n == 2 else "unclear", "B2")
             if self.truth_until is not None and now > self.truth_until and not self.yesno_presses:
-                self.truth(f'no answer to "{short(self.truth_question or "")}" in '
-                           f'{float(self.cfg.truth_window_s):g} s: check-in instead', question=self.truth_question)
-                self._close_truth()
-                actions += self._open_checkin()
+                if self.cfg.scheduled_checkins:
+                    self.truth(f'no answer to "{short(self.truth_question or "")}" in '
+                               f'{float(self.cfg.truth_window_s):g} s: check-in instead', question=self.truth_question)
+                    self._close_truth()
+                    actions += self._open_checkin()
+                else:
+                    self.truth(f'no answer to "{short(self.truth_question or "")}" in '
+                               f'{float(self.cfg.truth_window_s):g} s', question=self.truth_question)
+                    self._close_truth()
+                    actions += self.ask("truth", "DECIDE truth")
             elif (self.checkin_until is None and self.truth_until is None and self.checkin_due is not None
                   and now >= self.checkin_due):
                 deferred = ((now < self.game_window_until and now - self.checkin_due < self.cfg.checkin_max_defer_s)
@@ -1142,8 +1214,11 @@ class StateCore:
                     self.pressed[label] = False
                     return actions + self.pause(f"{label} held without permission")
         if live and self.checkin_until is not None and now > self.checkin_until:
-            self.truth("missed check-in")
-            return actions + self.stop("missed check-in")
+            if self.cfg.scheduled_checkins:
+                self.truth("missed check-in")
+                return actions + self.stop("missed check-in")
+            if self.state is State.PAUSED:
+                self.checkin_until = None   # no deadline: B2 and a "continue" sentence resume whenever ready
         for decision_id, (kind, deadline) in list(self.decisions.items()):
             if now > deadline:
                 self.decisions.pop(decision_id)
@@ -1162,7 +1237,7 @@ class StateCore:
             if self.state is State.RUNNING:
                 actions += self._phase_tick()
             if (self.state is State.RUNNING and self.pending_card is not None and self.game_run is None
-                    and self.pending_game is None and self.checkin_until is None and self.truth_until is None):
+                    and self.pending_game is None and self.title is None and self.checkin_until is None and self.truth_until is None):
                 card, self.pending_card = self.pending_card, None
                 actions += self._start_card(card)
             if (self.state is State.RUNNING and self.pending_game is not None and now >= self.pending_game[1]
@@ -1171,7 +1246,10 @@ class StateCore:
                 actions += self.start_game(name, "Master")
             if (self.state is State.RUNNING and self.game_run is None and now >= self.rest_until
                     and self.pending_game is None and self.checkin_until is None and self.truth_until is None
-                    and self.pending_card is None and not self._card_standing()):
+                    and self.pending_card is None and not self._card_standing() and self.title is None
+                    and not any(kind in ("truth", "card_done") for kind, _d in self.decisions.values())):
+                # after an answer or a card, the Master's reaction comes first (a "no" was once followed by
+                # the next game 2.5 s later)
                 default = self._default_game()
                 if default:
                     actions += self.start_game(default, "bridge default")

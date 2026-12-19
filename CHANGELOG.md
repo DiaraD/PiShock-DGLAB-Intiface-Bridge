@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — flow after the third test (Diara's decisions)
+
+- **Title card before every game:** the rules on the display and read out, "Press two when ready.", and the game's clock starts only on that press. Nobody is thrown into a game whose rules they haven't seen.
+- **No check-ins:** the bridge schedules none and nothing stops or pauses for silence. The Master checks in with yes/no questions. An unanswered question is reported, never a stop.
+- **B2 is play:** the 3-press pause is gone. **B1 twice** turns the stop into a pause (B2 + a "continue" sentence resumes). **B2 dropping pauses**; B1 dropping still stops.
+- **After an answer, the next game waits for the Master's reply** (a "no" to "Are you doing okay?" was followed by the next game 2.5 s later).
+- **The microphone is said out loud:** "Microphone OK. Press two to begin." when it hears you before the start, "Microphone not confirmed. Answers on button two." when the session opens without it.
+- **The dry-run Master reacts:** praise and a vibe raise for a pass, a zap for a miss, a pause and "Tell me what you need." for a "no".
+- **The brief:** the new button rules, no check-ins, "a 'no' is never followed by business as usual", title cards, and the safeword wording corrected (it is never switched off; while the microphone is unconfirmed it may not be heard).
+- Session page: the check-in settings and the check-in prelude are gone; *Refresh devices* also sits next to *Listen with*.
+
 ## Unreleased — reliability after the third test
 
 - **A dead DG-LAB link is dropped and rebuilt.** "BLE writer ended: OSError: The object has been closed" left the Coyote shown as connected while every level went nowhere. A writer that fails now drops the link, shows the device as disconnected and reconnects about a second later.

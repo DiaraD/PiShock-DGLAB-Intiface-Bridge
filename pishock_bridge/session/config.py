@@ -67,7 +67,14 @@ class SessionConfig:
     truth_window_s: float = 30.0      # ask: how long the participant has to answer before a check-in replaces it
     valid_press_max_s: float = 3.0
     pull_burst: tuple[int, float] = (3, 5.0)
-    b2_burst: tuple[int, float] = (3, 10.0)
+    b2_burst: tuple[int, float] = (0, 10.0)   # off (Diara, 2026-12-19): B2 is play; B1 stops or pauses
+    scheduled_checkins: bool = False   # off (Diara, 2026-12-19): no bridge check-ins and no missed-check-in stop;
+                                       # the Master's yes/no questions are the check-ins
+    b1_double_s: float = 1.0           # B1 twice within this: the stop becomes a pause (lighter resume)
+    title_cards: bool = True           # every game first shows and speaks its rules and waits for B2 ready
+    title_ready_line: str = "Press two when ready."
+    mic_ok_line: str = "Microphone OK. Press two to begin."
+    mic_not_ok_line: str = "Microphone not confirmed. Answers on button two."
     after_game_grace_s: float = 4.0
     line_lead_s: float = 0.8           # a game started with a spoken line waits for the line: this ...
     line_seconds_per_word: float = 0.42  # ... plus this per word    # after a game ends, B2 presses don't count toward a burst this long

@@ -150,15 +150,13 @@ placeholders for a real value:
   voice:Name                                        switch voice
   ask:"question"                                    a truth-channel question. The bridge speaks your prelude, then
                                                     the question; the participant answers aloud or types within
-                                                    {cfg.truth_window_s:g} s, and the answer comes back on your truth: line. No
-                                                    answer in time: an ordinary check-in follows (B2, or
-                                                    everything stops). Only while RUNNING with mic=confirmed,
+                                                    {cfg.truth_window_s:g} s, and the answer comes back on your truth: line
+                                                    ("no answer to ..." if none comes). Only while RUNNING with mic=confirmed,
                                                     and not while a check-in, another question, or a card's
                                                     ready wait or check is open
   ask:yesno "question"                              a yes/no question, answered on B2 (once yes, twice no) or a
                                                     spoken yes/no. The bridge adds "{cfg.yesno_line}" itself.
-                                                    Three or more presses: unclear, asked once more. The answer
-                                                    counts as a check-in. Use it to check rules no sensor sees
+                                                    Three or more presses: unclear, asked once more. Use it to check rules no sensor sees
   card:"text"                                       your own task, up to {cfg.card_max_words} words spoken (longer: shown only).
                                                     The bridge speaks it, then the check's rule, then
                                                     "{cfg.card_ready_line}", and waits up to {cfg.card_ready_s:g} s for B2 (your log:
@@ -174,9 +172,8 @@ placeholders for a real value:
   judge:pass "reason" | judge:miss "reason"         score a card with no check, or the latest answer, from the
                                                     participant's answer (ask:yesno first). Only within the
                                                     current phase. A measured result stands: judge: can't change it
-  prelude:"phrase" | prelude:off                    the phrase that starts every check-in and question; a voice
-                                                    line, never a trigger and never an instruction: after it the
-                                                    bridge always says "{cfg.checkin_line}" itself
+  prelude:"phrase" | prelude:off                    the phrase that starts every question (and check-in, if any);
+                                                    a voice line, never a trigger and never an instruction
   stop:confirm (pause and check on the participant) | stop:now (stop everything)
 Unknown parts are ignored (and logged). A reply without any command is only shown on screen.
 Answer within {cfg.decision_timeout_s:g} s. After that the rule's default has already happened and a later answer
@@ -197,6 +194,10 @@ def brief(template: Template, cfg, voices: list[str] | None = None) -> str:
                       for name, spec in template.games.items())
     notes = "\n".join(f"  - {n}" for n in template.notes_for_master)
     voice_line = f"Voices: {', '.join(voices)}.\n" if voices else ""
+    checkin_text = ("Check-ins are the bridge's own: it times them and a missed one stops everything."
+                    if cfg.scheduled_checkins else
+                    "There are no check-ins from the bridge and nothing stops for silence: your ask:yesno questions\n"
+                    "(\"Are you having fun?\", \"Do you need something different?\") are how you check on the participant.")
     return f"""[bridge] SESSION BRIEF: {template.title} ({template.minutes:g} min)
 {template.summary}
 
@@ -209,21 +210,28 @@ Outputs (the bridge clamps everything to these ceilings):
 {outputs}
 {pulse_text(cfg)}
 Buttons: {buttons}. B1 is the participant's stop: it always stops everything, at once, without you.
+B1 twice within a second makes it a pause instead (everything off either way; resume: B2, then a typed
+sentence with "continue"). B2 is play: it never pauses. If B2 drops, the session pauses; if B1 drops, it stops.
 Whatever the position or prop, B1 stays in the participant's hand or within reach. If a task would make
 that hard, the task is wrong: change the task, never the rule.
 Microphone: "mic=confirmed" in your context line means the bridge has heard clear speech and is still
-getting readings. While it says "mic=unconfirmed": no spoken safeword, no spoken answers, no spoken
-continue; check:quiet, check:words and open ask:"..." are refused. Use ask:yesno, answered on B2.
-Safety is not yours to run and never part of a game: B1, the spoken safeword, a stop word typed here,
-a missed check-in or a lost button stop everything; bursts pause. You can stop or pause; you can never
-resume. Only the participant resumes, in his own words.
-Check-ins are the bridge's own: it times them and a missed one stops everything. Your truth-channel
-questions are ask: commands (the command marks them, not their wording). Check-ins, your questions and
-their answers reach you on a separate truth: line, never mixed with what was only heard in the log.
+getting readings (silence still counts as readings). While it says "mic=unconfirmed": check:quiet,
+check:words and open ask:"..." are refused, and spoken answers can't come; use ask:yesno, answered on B2.
+The spoken safeword still stops whenever it is heard, but while unconfirmed it may not be heard: B1 is the
+stop to count on. Say plainly when voice isn't available rather than asking the participant to speak.
+Safety is not yours to run and never part of a game: B1, the spoken safeword and a stop word typed here
+stop everything. You can stop or pause; you can never resume. Only the participant resumes, in his own words.
+{checkin_text}
+Your questions are ask: and ask:yesno commands (the command marks them, not their wording); they and their
+answers reach you on a separate truth: line, never mixed with what was only heard in the log. A "no" to a
+question about how the participant is doing (okay? fun? want this?) is never followed by business as usual:
+stop:confirm, or change course and ask what is needed. After any answer the next game waits for your reply.
 While STOPPED or PAUSED your lines are shown, never spoken: only the bridge's own voice speaks then.
 Answer a stop with commands and one short line: no prose, and never coach towards "continue".
-At the start of every game, speak its instruction in one line of {cfg.speak_max_words} words or fewer: what to do and
-which button. The participant's screen shows it too, but never rely on the screen alone.
+Every game first shows its rules on the participant's screen and the bridge reads them out ("Next: NAME.
+RULES" and "{cfg.title_ready_line}"); its clock starts only when B2 is pressed. Your log says "game NAME shown:
+waiting for B2 ready", then "game NAME started (..., ready on B2)". Add flavour if you like; the rules are
+already said.
 
 Schedule:
 {phases}

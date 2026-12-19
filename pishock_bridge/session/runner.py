@@ -161,6 +161,7 @@ class SessionRunner:
             "pulse": self._pulse_panel(),
             "game_describe": run.spec.describe if run else "", "game_seconds": run.spec.seconds if run else None,
             "card": self._card(now),
+            "title": (dict(core.title, shown_s=round(now - core.title["shown_at"])) if core.title else None),
             "yesno": bool(core.truth_yesno and core.truth_until is not None),
             "yesno_presses": len(core.yesno_presses),
             "mic_confirmed": core.mic_confirmed,
@@ -231,6 +232,8 @@ class SessionRunner:
                 card = core._card_owns("B2") if state is State.RUNNING else None
                 if core.checkin_until is not None:
                     role = "PRESS NOW: check-in"
+                elif core.title is not None and state is State.RUNNING:
+                    role = f"PRESS NOW: ready for {core.title['name']}"
                 elif core.truth_yesno and core.truth_until is not None:
                     role = "PRESS NOW: once = yes, twice = no"
                 elif card is not None and card.ready_until is not None:

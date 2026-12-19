@@ -145,8 +145,6 @@ class SessionPage(Page):
         for row, (key, label, low, high, step, unit, default) in enumerate((
                 ('pulse_intensity', 'Pulse (default)', 0, 100, 5, '%', 10),
                 ('pulse_min_interval_s', 'Pulses at most every', 10, 120, 5, 's', 10),
-                ('checkin_min_s', 'Check-in, earliest', 30, 600, 10, 's', 90),
-                ('checkin_max_s', 'Check-in, latest', 30, 900, 10, 's', 180),
                 ('truth_window_s', "Answer window for the Master's questions", 10, 120, 5, 's', 30),
                 ('update_every_s', 'Tell the Master at least every', 0, 300, 5, 's', 30),
                 ('master_max_tokens', 'The Master answers at most', 128, 16384, 128, 'tokens', 1500))):
@@ -174,20 +172,13 @@ class SessionPage(Page):
         entry.bind('<Return>', lambda e: self._save_safeword())
         row = ttk.Frame(rules.body, style='Card.TFrame')
         row.pack(fill='x', pady=(S(6), 0))
-        ttk.Label(row, text='Default check-in prelude', style='Card.TLabel', width=28).pack(side='left')
-        self.prelude = tk.StringVar(value=saved.get('default_prelude', 'Diara. Press Button 2.'))
-        entry = ttk.Entry(row, textvariable=self.prelude, width=34)
-        entry.pack(side='left')
-        entry.bind('<FocusOut>', lambda e: self._save(default_prelude=self.prelude.get().strip()[:120]))
-        entry.bind('<Return>', lambda e: self._save(default_prelude=self.prelude.get().strip()[:120]))
-        row = ttk.Frame(rules.body, style='Card.TFrame')
-        row.pack(fill='x', pady=(S(6), 0))
         ttk.Label(row, text='What is said goes to the Master', style='Card.TLabel', width=28).pack(side='left')
         self.heard = tk.BooleanVar(value=saved.get('heard_to_master', True))
         Switch(row, self.heard, command=lambda: self._save(heard_to_master=self.heard.get())).pack(side='left')
-        wrap_label(rules.body, 'Always on, whatever is set here: B1 stops everything at once; the spoken safeword, '
-                               'a stop word typed in the chat, a missed check-in or a lost B1/B2 stop; bursts '
-                               'pause. Only the participant\'s typed sentence with "continue" resumes.',
+        wrap_label(rules.body, 'Always on, whatever is set here: B1 stops everything at once (B1 twice: a pause '
+                               'instead); the spoken safeword, a stop word typed in the chat or losing B1 stop; '
+                               'losing B2 pauses. There are no check-ins: the Master asks yes/no questions '
+                               'instead. Only the participant\'s typed sentence with "continue" resumes.',
                    style='Faint.Card.TLabel', fill='x', pady=(S(10), 0))
 
         app.on('session', self.on_session)

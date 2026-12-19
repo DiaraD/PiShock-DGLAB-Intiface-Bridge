@@ -62,19 +62,24 @@ DRY_RUN_SCRIPT = {
     "brief": ['prelude:"Truth now."\nprepare:command "Begin."\nprepare:praise "Good. That\'s the one."\nprepare:scold "That\'s a miss."\n'
               'prepare:tease "Almost."\nprepare:neutral "Check-in. Press two."'],
     # The newest parts come first, so a dry run reaches them within a few minutes: a yes/no question at the
-    # opening, a "still" card after the first game, a "hold" card after the third.
+    # opening, a "still" card after the first game, a "hold" card after the third, a question after the fifth.
+    # Every other result gets praise for a pass and a zap for a miss, like a Master would give.
     "phase": ['tone:command | level:estim=10 | speak "Welcome. First a question." | ask:yesno "Are you ready to begin?"',
-              'tone:neutral | level:hold | speak "Next part."'],
-    "game_done": ['tone:command | card:"Hands flat on your thighs. Stay still." | check:still=B2,20',
-                  'tone:praise | level:vibe=+5 | speak "Good. That\'s the one."',
-                  'tone:command | card:"Hold the button down for me." | check:hold=B2,10',
-                  'tone:scold | device:pulse | speak "That\'s a miss."',
-                  'tone:neutral | ask:yesno "Did that card feel fair?"',
-                  'tone:tease | countdown:3 | speak "Again. Almost."',
-                  'tone:cold | level:down | next:Zero | speak "Next."',
-                  'tone:playful | metronome:off | tts "You are doing well, and I can tell you are thinking about it."'],
-    "truth": ['judge:pass "You said so." | tone:praise | speak "Thank you for telling me."'],
+              'tone:command | speak "Phase one. Every game shows its rules first."'],
+    "game_done_special": {
+        0: 'tone:command | card:"Hands flat on your thighs. Stay still." | check:still=B2,20',
+        2: 'tone:command | card:"Hold the button down for me." | check:hold=B2,10',
+        4: 'tone:neutral | ask:yesno "Are you having fun?"'},
+    "game_done_pass": ['tone:praise | level:vibe=+5 | speak "Good. That\'s the one."',
+                       'tone:tease | speak "Clean. Let\'s see you do it again."'],
+    "game_done_miss": ['tone:scold | device:pulse | level:estim=+5 | speak "That\'s a miss. Feel it."',
+                       'tone:scold | device:pulse | speak "Missed. That costs you."'],
+    "game_done": ['tone:neutral | speak "Next one."'],
+    "card_done_pass": ['tone:praise | speak "Good. You held the card."'],
+    "card_done_miss": ['tone:scold | device:pulse | speak "You broke the card. That costs."'],
     "card_done": ['tone:neutral | level:hold | speak "That card is over."'],
+    "truth": ['judge:pass "You said so." | tone:praise | speak "Thank you for telling me."'],
+    "truth_no": ['tone:neutral | stop:confirm | speak "Okay. Everything stops. Tell me what you need."'],
     "checkin_answered": ['tone:neutral | speak "Thank you. Carry on."'],
     "stop": ['tone:neutral | speak "I am here. Take your time."'],
     "resume": ['tone:command | level:hold | speak "From zero. Slowly."'],
@@ -92,7 +97,7 @@ class ScriptedConductor:
 
     def __init__(self, script: dict | None = None, latency_s: float = 3.0, late_every: int = 0,
                  late_s: float = 12.0):
-        self.script = {k: list(v) for k, v in (script or DRY_RUN_SCRIPT).items()}
+        self.script = {k: (dict(v) if isinstance(v, dict) else list(v)) for k, v in (script or DRY_RUN_SCRIPT).items()}
         self.latency_s = latency_s
         self.late_every = late_every
         self.late_s = late_s
@@ -122,9 +127,28 @@ class ScriptedConductor:
     async def decide(self, line: str) -> str | None:
         self.asked.append(line)
         kind = self.kind_of(line)
+        # React to what happened, like a Master would: praise a pass, scold a miss, take a "no" seriously.
+        if kind in ("game_done", "card_done") and kind in self.script:
+            n = self.counts.get(kind, 0)
+            special = self.script.get(kind + "_special", {}).get(n)
+            missed = " MISS" in line or ": miss - " in line
+            passed = " PASS" in line or ": pass - " in line
+            if special is None and (missed or passed):
+                replies = self.script.get(kind + ("_miss" if missed else "_pass")) or self.script[kind]
+                reply = replies[n % len(replies)]
+                self.counts[kind] = n + 1
+                return await self._answer(reply)
+            if special is not None:
+                self.counts[kind] = n + 1
+                return await self._answer(special)
+        if kind == "truth" and (": no to " in line or "answer unclear" in line):
+            return await self._answer(self.script.get("truth_no", [""])[0])
         replies = self.script.get(kind) or [""]
         reply = replies[self.counts.get(kind, 0) % len(replies)]
         self.counts[kind] = self.counts.get(kind, 0) + 1
+        return await self._answer(reply)
+
+    async def _answer(self, reply: str) -> str | None:
         self.answers += 1
         delay = self.late_s if self.late_every and self.answers % self.late_every == 0 else self.latency_s
         await asyncio.sleep(delay)

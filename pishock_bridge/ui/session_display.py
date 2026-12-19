@@ -262,6 +262,10 @@ class SessionDisplay:
                     + (f"\npressed {pressed}" if pressed else ""))
         if snap.get("question_open"):
             return f"QUESTION: {snap['question_open']}\nAnswer aloud, or type it."
+        title = snap.get("title")
+        if title:
+            return "\n".join(x for x in (f"NEXT: {title.get('name', '')}   ({_clock(title.get('seconds'))})",
+                                          title.get("describe") or "", "PRESS B2 WHEN READY") if x)
         card = snap.get("card")
         if card and card.get("state") != "game":
             if card.get("state") == "done":
@@ -292,7 +296,7 @@ class SessionDisplay:
             return {"bg": "#3a0b0d", "fg": TEXT}
         if snap.get("question_open"):
             return {"bg": "#0b2a4a", "fg": TEXT}
-        if (snap.get("card") or {}).get("state") == "ready":
+        if (snap.get("card") or {}).get("state") == "ready" or snap.get("title"):
             hot = self._flash
             return {"bg": ALERT if hot else "#3a3000", "fg": "#000000" if hot else ALERT}
         return {"bg": PANEL, "fg": TEXT}
