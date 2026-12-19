@@ -501,3 +501,44 @@ async def test_dglab_channel_announces_the_chosen_model():
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     assert reply[0].startswith(b'R:11:')
+
+
+def test_a_writer_that_fails_on_a_closed_link_drops_it_and_reconnects():
+    # Found on a real PC: "BLE writer ended: OSError: The object has been closed" while Windows still reported
+    # the Coyote connected. The device stayed "Connected", and every session level went nowhere.
+    class ClosedBLE(BLE):
+        async def write_gatt_char(self, char, data, response=True):
+            raise OSError("The object has been closed.")
+
+    links = [ClosedBLE(), BLE(limit=10_000)]
+    made = []
+
+    async def connector(address, **kw):
+        made.append(links[min(len(made), 1)])
+        return made[-1], 'BLE'
+
+    device = RememberedDevice('AA:BB:CC:DD:EE:0C', COYOTE3, 'Coyote')
+    events = queue.Queue()
+    manager = DGConnectionManager(events, device, True, connector=connector)
+    manager.configure_outputs({}, '', None, session={'A'})
+    manager.set_level('A', 'session', 10)
+    manager.start()
+    seen = []
+    try:
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline and not links[1].writes:
+            try:
+                seen.append(events.get(timeout=0.1))
+            except queue.Empty:
+                pass
+        assert links[1].writes, "no fresh link after the failed one"
+        time.sleep(0.3)
+        while not events.empty():
+            seen.append(events.get())
+        statuses = [d for kind, d in seen if kind == "device-status"]
+        assert (device.address, "Disconnected") in statuses
+        assert statuses.index((device.address, "Disconnected")) < len(statuses) - 1   # then Connected again
+        assert any(kind == "status" and "link failed while writing" in d for kind, d in seen)
+    finally:
+        manager.shutdown()
+        manager.thread.join(timeout=3)

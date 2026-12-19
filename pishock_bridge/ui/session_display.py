@@ -147,6 +147,9 @@ class SessionDisplay:
         side.pack(side="right", fill="y", padx=(20, 0))
         self.checkin = self._label(side, "mid", anchor="e")
         self.checkin.pack(anchor="e")
+        # the shocker: connected or not, and every pulse with its result, so a zap is never silent
+        self.pulse = self._label(side, "mid", anchor="e")
+        self.pulse.pack(anchor="e")
         row = tk.Frame(side, bg=BG)
         row.pack(anchor="e", pady=(4, 0))
         self.cuts = self._label(row, "tiny", fg=MUTED, anchor="w")
@@ -223,6 +226,7 @@ class SessionDisplay:
                                                          f"  {old.get('text', '')}")
         self._show_buttons(snap.get("buttons") or [])
         self._show_levels(snap.get("levels") or {}, set(snap.get("offline") or ()))
+        self._show_pulse(snap.get("pulse"))
         cuts = snap.get("cuts") or 0
         self.cuts.configure(text=f"Cuts: {cuts}")
         heard = snap.get("heard")
@@ -312,7 +316,8 @@ class SessionDisplay:
                 status.pack(fill="x")
                 cell = self._button_cells[b["label"]] = (frame, head, role, status)
             frame, head, role, status = cell
-            hot = b.get("held")
+            ago = b.get("pressed_ago")
+            hot = b.get("held") or (ago is not None and ago < 0.4)     # a quick tap shows too
             urgent = b.get("role", "").startswith(("PRESS NOW", "PULL"))
             bg = "#ffffff" if hot else ("#3a3000" if urgent else PANEL)
             fg = "#000000" if hot else (ALERT if urgent else TEXT)
@@ -321,9 +326,28 @@ class SessionDisplay:
                 widget.configure(bg=bg)
             head.configure(text=f"{name}  {b.get('name', '')}", fg=fg)
             role.configure(text=b.get("role", ""), fg=fg)
-            status.configure(text=("HELD DOWN" if hot else "") or ("connected" if b.get("connected")
+            status.configure(text=("HELD DOWN" if b.get("held") else "PRESSED" if hot else "") or ("connected" if b.get("connected")
                                                                    else "NOT CONNECTED"),
                              fg="#000000" if hot else (MUTED if b.get("connected") else OFF))
+
+    def _show_pulse(self, pulse: dict | None) -> None:
+        if not pulse:
+            self.pulse.configure(text="", fg=MUTED)
+            return
+        name = str(pulse.get("name", "shock")).upper()
+        last = pulse.get("last")
+        if not pulse.get("connected"):
+            text, fg = f"{name}: NOT CONNECTED", OFF
+        elif last is None:
+            text, fg = f"{name}: ready", MUTED
+        else:
+            result = str(last.get("result", ""))
+            text = f"{name}: {last.get('intensity')} % {last.get('seconds', 0):g} s, {last.get('ago_s', 0)} s ago, {result}"
+            fg = OFF if result.startswith("failed") else (ALERT if (last.get("ago_s") or 0) < 4 else MUTED)
+        if not pulse.get("connected") and last is not None and str(last.get("result", "")).startswith("failed") \
+                and (last.get("ago_s") or 0) < 30:
+            text += f"  (last pulse {last.get('intensity')} %: {last['result']})"
+        self.pulse.configure(text=text, fg=fg)
 
     def _show_levels(self, levels: dict, offline: set = frozenset()) -> None:
         """Every output side by side: name and percent above a bar. One row, whatever their number."""

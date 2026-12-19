@@ -327,6 +327,15 @@ class MainWindow:
                 callback(*args)
             except tk.TclError:
                 pass  # widget destroyed during a rebuild
+            except Exception as exc:
+                # One page's error must never stop the rest: an error escaping here also skipped every later
+                # event in the same batch, which froze the Session Display. Logged once per kind of error.
+                key = (topic, getattr(callback, '__qualname__', repr(callback)), type(exc).__name__)
+                seen = self.__dict__.setdefault('_emit_errors', set())
+                if key not in seen:
+                    seen.add(key)
+                    self.log(f'Display/page error ({topic}, {key[1]}): {type(exc).__name__}: {exc}',
+                             source='app', level='warn')
 
     # ------------------------------------------------------------- logging
     def log(self, message: str, source: str = 'app', level: str = 'info'):

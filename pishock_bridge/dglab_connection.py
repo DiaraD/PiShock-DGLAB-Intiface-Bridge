@@ -586,6 +586,26 @@ class DGConnectionManager:
                         self.events.put(('output-state', (active.address, f'BLE writer ended: {type(err).__name__}: {str(err)[:100]}')))
                         failed_output_client = current  # report error; no blind output retry on same BLE link
                         await stop_output()
+                        if err is not None:
+                            # A writer that failed means the link is gone, even when Windows still reports it
+                            # connected ("the object has been closed"): drop it, show it as disconnected, and
+                            # let the normal reconnect build a fresh link. Before, the device stayed "Connected"
+                            # and every level went nowhere.
+                            await stop_sensor()
+                            try:
+                                await current.disconnect()
+                            except Exception:
+                                pass
+                            address, label = active.address, active.label
+                            current = active = None
+                            failed_output_client = None
+                            attempted = time.monotonic() - self.retry_seconds + 1.0   # try again in about 1 s
+                            self.events.put(("device-status", (address, "Disconnected")))
+                            self.events.put(("status", f"{label}: the Bluetooth link failed while writing; "
+                                             + ("reconnecting" if self.auto_connect else
+                                                "press Reconnect to connect it again")))
+                            await asyncio.sleep(0.1)
+                            continue
                     else:
                         for channel in ('A', 'B'):
                             key = channel

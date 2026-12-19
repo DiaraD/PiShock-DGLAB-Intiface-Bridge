@@ -433,3 +433,38 @@ def test_the_snapshot_carries_the_card_the_yes_no_question_and_what_was_heard(sh
         assert b2["role"] == "PRESS NOW: ready for the card"
     finally:
         beats.stop.set()
+
+
+def test_a_level_to_a_dropped_output_is_reported_and_drops_and_returns_are_noted(shub):
+    # Found in a test: the Powerbox showed 10 % but its link was dead; nothing reached the Master or the display.
+    from pishock_bridge.session.actions import Pulse, SetLevel
+    configure(shub)
+    beats = Heartbeats(shub)
+    try:
+        shub.start_session(conductor=FakeConductor())
+        runner = shub.session
+        vibe = next(o for o in runner.cfg.outputs if OPOSSUM_A in o.id)
+        shock = next(o for o in runner.cfg.outputs if o.role == "pulse")
+        notes = lambda: [e["text"] for e in runner.core.log.recent if e["kind"] == "note"]
+        assert wait_until(lambda: runner._offline is not None)
+        shub.dg_status[OPOSSUM_A] = "Disconnected"
+        assert wait_until(lambda: f"{vibe.name} not connected any more: levels and pulses to it do nothing "
+                                  "until it is back" in notes())
+
+        async def act():
+            runner.execute([SetLevel(vibe.id, 10)])
+        asyncio.run_coroutine_threadsafe(act(), runner.loop).result(timeout=3)
+        assert f"level failed: {vibe.name} - not connected (set when it reconnects)" in notes()
+        shub.dg_status[OPOSSUM_A] = "Connected"
+        assert wait_until(lambda: f"{vibe.name} connected again" in notes())
+        panel = runner.snapshot()["pulse"]
+        assert panel["name"] == shock.name and panel["last"] is None
+        shub.service = None                                     # PiShock not connected
+
+        async def zap():
+            runner.execute([Pulse(shock.id, 10, 0.3)])
+        asyncio.run_coroutine_threadsafe(zap(), runner.loop).result(timeout=3)
+        last = runner.snapshot()["pulse"]["last"]
+        assert last["intensity"] == 10 and last["result"] == "failed: not connected"
+    finally:
+        beats.stop.set()

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — reliability after the third test
+
+- **A dead DG-LAB link is dropped and rebuilt.** "BLE writer ended: OSError: The object has been closed" left the Coyote shown as connected while every level went nowhere. A writer that fails now drops the link, shows the device as disconnected and reconnects about a second later.
+- **The Master hears about it:** a level to an output that isn't connected is reported ("level failed: estim-a - not connected (set when it reconnects)"), and an output that drops or comes back mid-session is noted ("estim-a not connected any more …", "estim-a connected again").
+- **The shocker on the display:** connected or not, and each pulse with its intensity, time and result (delivered or failed and why).
+- **The display shows presses at once:** the session's state reaches it when something happens (within about 0.1 s), not every half second, and a quick tap lights its button box ("PRESSED").
+- **The display froze:** an error inside one page's update escaped the event loop and stopped every later update. Each listener's error is now caught and logged once. *Show display* on an open display brings it to the front instead of building a second window.
+- **Start "did nothing":** every way a session can't start now says why in the banner, on the Session page and in the Activity log (which checklist item is missing, or the error); a missing chat with the Master is logged too.
+
 ## Unreleased — step 2: cards, checks and yes/no answers
 
 - **Cards:** `card:"text"`, the Master's own task. The bridge speaks it, then the rule in its own fixed words, then "Press two when ready.", and waits for B2. Measured by `check:` (still, hold, count, quiet, words, motion) or, without a check, scored by the Master with `judge:pass|miss "reason"`. A measured result stands; judge: never reaches into an earlier phase.

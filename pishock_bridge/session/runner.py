@@ -97,6 +97,10 @@ class SessionRunner:
         self.phase_note = "starting"
         self.dry_run = type(conductor).__name__ == "ScriptedConductor"
         self.transcript: collections.deque = collections.deque(maxlen=200)   # (clock, who, text)
+        self.last_pulse: dict | None = None        # the display's shocker panel
+        self.dirty = False                         # something happened since the last published snapshot
+        self._offline: set | None = None            # outputs not connected at the last look
+        self._outputs_checked_at = 0.0
         self._tasks: set = set()
         self._stop = threading.Event()
         self._started = threading.Event()
@@ -154,6 +158,7 @@ class SessionRunner:
             "tone": core.tone, "line": core.line, "lines": list(core.lines), "next_game": core.next_game,
             "game_progress": run.progress(now) if run else "",
             "offline": [o.name for o in self.cfg.outputs if not self._connected(o.id)],
+            "pulse": self._pulse_panel(),
             "game_describe": run.spec.describe if run else "", "game_seconds": run.spec.seconds if run else None,
             "card": self._card(now),
             "yesno": bool(core.truth_yesno and core.truth_until is not None),
@@ -164,6 +169,17 @@ class SessionRunner:
             "buttons": self._buttons(), "display": list(getattr(self.template, "display", []) or []),
             "screen": [{"who": who, "text": text} for _t, who, text in list(self.transcript)[-12:]],
         }
+
+    def _pulse_panel(self) -> dict | None:
+        """The shocker for the display: its name, whether it is connected, and the last pulse with its result."""
+        output = next((o for o in self.cfg.outputs if o.role == "pulse" and o.ceiling > 0), None)
+        if output is None:
+            return None
+        last = self.last_pulse
+        return {"name": output.name, "connected": self._connected(output.id),
+                "last": None if last is None else {"intensity": last["intensity"], "seconds": last["seconds"],
+                                                   "result": last["result"],
+                                                   "ago_s": round(time.monotonic() - last["at"])}}
 
     def _card(self, now: float) -> dict | None:
         """The card for the display: while it stands, and its result for a few seconds after."""
@@ -238,7 +254,9 @@ class SessionRunner:
                 role = ("don't squeeze: a squeeze is a miss" if run is not None and run.spec.grade == "cuts"
                         else "a squeeze cuts everything")
             out.append({"label": label, "name": device.label if device else address, "role": role,
-                        "connected": status.get(address.upper()) == "Connected", "held": bool(core.held.get(label))})
+                        "connected": status.get(address.upper()) == "Connected", "held": bool(core.held.get(label)),
+                        "pressed_ago": (round(core.now() - core.press_t[label], 2) if label in core.press_t
+                                        else None)})
         return out
 
     def _say(self, who: str, text: str) -> None:
@@ -287,6 +305,8 @@ class SessionRunner:
 
     def _failed(self, action, why: str) -> None:
         what = "pulse" if isinstance(action, Pulse) else "level"
+        if what == "pulse" and self.last_pulse:
+            self.last_pulse["result"] = f"failed: {why}"
         self.core.handle(Event("action_failed", {"what": what, "output": self.core.output_name(action.output),
                                                  "why": why}))
 
@@ -294,7 +314,14 @@ class SessionRunner:
         hub = self.hub
         if isinstance(action, SetLevel):
             hub.session_level(action.output, action.level)
+            if action.level > 0 and not self._connected(action.output):
+                # Held, and set once the device is back; but nothing is felt now, and the Master must know.
+                self._failed(action, "not connected (set when it reconnects)")
         elif isinstance(action, Pulse):
+            self.last_pulse = {"output": self.core.output_name(action.output), "intensity": action.intensity,
+                               "seconds": action.seconds, "at": time.monotonic(), "result": "sent"}
+            if not self._connected(action.output):
+                raise ConnectionError("not connected")
             future = hub.session_pulse(action.output, action.intensity, action.seconds)
             if future is not None and hasattr(future, "add_done_callback"):
                 future.add_done_callback(lambda f, a=action: self._pulse_done(a, f))
@@ -373,11 +400,14 @@ class SessionRunner:
             why = None if sent else refusal_reason(str(text))
         except Exception as exc:
             why = failure_reason(exc)
+        if self.last_pulse:
+            self.last_pulse["result"] = f"failed: {why}" if why else "delivered"
         if why:
             self.feed_threadsafe(Event("action_failed", {"what": "pulse", "why": why,
                                                          "output": self.core.output_name(action.output)}))
 
     async def feed(self, event: Event) -> None:
+        self.dirty = True                  # the display gets the change at once, not at the next half second
         try:
             self.execute(self.core.handle(event))
         except Exception as exc:
@@ -466,6 +496,11 @@ class SessionRunner:
         except Exception as exc:
             self.error = f"Open WebUI: {exc}"[:300]
             self._safe_log("chat_error", error=self.error)
+            try:
+                self.hub.log(f"Session: no chat with the Master ({self.error}); the session runs on its own rules",
+                             source="session", level="warn")
+            except Exception:
+                pass
             self.phase_note = "no chat (the session runs on its own rules)"
             return
         voices = None
@@ -501,10 +536,23 @@ class SessionRunner:
             if event is not None:
                 await self.feed(event)
 
+    def _watch_outputs(self) -> None:
+        """An output that drops or comes back during the session: the Master hears it, once each time."""
+        now = time.monotonic()
+        if now - self._outputs_checked_at < 1.0:
+            return
+        self._outputs_checked_at = now
+        offline = {o.name for o in self.cfg.outputs if not self._connected(o.id)}
+        if self._offline is not None and offline != self._offline:
+            self.execute(self.core.handle(Event("outputs_changed", {
+                "lost": sorted(offline - self._offline), "back": sorted(self._offline - offline)})))
+        self._offline = offline
+
     async def _tick_loop(self) -> None:
         while True:
             self.alive_at = time.monotonic()
             try:
+                self._watch_outputs()
                 self.execute(self.core.tick())
             except Exception as exc:
                 self._fail_safe(f"tick: {type(exc).__name__}: {exc}")

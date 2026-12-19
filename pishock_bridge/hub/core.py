@@ -333,8 +333,10 @@ class Hub:
             self._session_watchdog = False
         if ended and getattr(self, '_session_permitted', False):
             self.push()                  # the session's own permission ends with it
-        if now - self._session_published >= 0.5:
+        changed = getattr(session, 'dirty', False) and now - self._session_published >= 0.08
+        if changed or now - self._session_published >= 0.5:
             self._session_published = now
+            session.dirty = False
             try:
                 self.bus.publish('session.state', session.snapshot())
             except Exception:

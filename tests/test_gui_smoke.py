@@ -871,7 +871,28 @@ def test_session_display_shows_what_to_do_the_tone_word_the_line_and_the_buttons
         assert display.heard.cget('text') == 'Heard: "yes"  →  answer: yes'
         display.show({**base, 'mic_confirmed': False})
         assert display.heard.cget('text') == 'Microphone not confirmed: answer on B2'
+        # the shocker, and quick taps
+        display.show({**base, 'pulse': {'name': 'shock', 'connected': False, 'last': None}})
+        assert display.pulse.cget('text') == 'SHOCK: NOT CONNECTED'
+        display.show({**base, 'pulse': {'name': 'shock', 'connected': True,
+                                        'last': {'intensity': 10, 'seconds': 0.3, 'result': 'delivered', 'ago_s': 2}}})
+        assert display.pulse.cget('text') == 'SHOCK: 10 % 0.3 s, 2 s ago, delivered'
+        tap = dict(base['buttons'][0], held=False, pressed_ago=0.1)
+        display.show({**base, 'buttons': [tap]})
+        assert display._button_cells['B1'][3].cget('text') == 'PRESSED'
     finally:
         display.close()
     assert display.closed
     display.show({'state': 'RUNNING'})                       # after closing: ignored, no error
+
+
+
+def test_a_page_error_never_stops_other_updates(window):
+    app = window
+    seen = []
+    app.on('probe', lambda: 1 / 0)
+    app.on('probe', lambda: seen.append(1))
+    app.emit('probe')
+    app.emit('probe')
+    assert seen == [1, 1]
+    assert sum('ZeroDivisionError' in e[1] for e in app.log_entries) == 1     # logged once, not every time

@@ -436,6 +436,14 @@ class StateCore:
         self.note(f"{data.get('what', 'action')} failed: {data.get('output', '?')} - {data.get('why', 'unknown')}")
         return []
 
+    def _on_outputs_changed(self, data: dict) -> list:
+        """An output dropped or came back during the session (Bluetooth, Wi-Fi). Information for the Master."""
+        for name in data.get("lost", []):
+            self.note(f"{name} not connected any more: levels and pulses to it do nothing until it is back")
+        for name in data.get("back", []):
+            self.note(f"{name} connected again")
+        return []
+
     def output_name(self, output_id: str) -> str:
         return next((o.name for o in self.cfg.outputs if o.id == output_id), output_id)
 

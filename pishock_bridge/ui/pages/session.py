@@ -353,20 +353,30 @@ class SessionPage(Page):
             tk.Label(line, text=detail, bg=C.surface, fg=C.muted, font=F.base, anchor='w').pack(side='left')
         self.ready = all(ok for item, ok, _d in rows
                          if item.startswith(('B1', 'B2', 'Master')))
+        self.not_ready = [f'{item}: {detail}' for item, ok, detail in rows
+                          if not ok and item.startswith(('B1', 'B2', 'Master'))]
 
     # ------------------------------------------------------------ running
     def start(self):
+        # A real test: Start "did nothing". Every way it can't start now says why, in the banner and the log.
         self.rescan()
         if not self.ready:
-            self.app.set_error('Not ready: see the checklist (B1, B2 and the Master are needed).')
+            why = '; '.join(getattr(self, 'not_ready', [])) or 'see the checklist'
+            self._start_failed(f'Not ready to start: {why}. (A dry run needs only B1 and B2.)')
             return
         try:
             self.app.hub.start_session()
-        except (ValueError, RuntimeError, LookupError) as exc:
-            self.app.set_error(str(exc))
+        except Exception as exc:
+            self._start_failed(f'Start failed: {type(exc).__name__}: {exc}')
             return
         self.app.clear_error()
+        self.app.log('Session started', source='session')
         self.refresh_state()
+
+    def _start_failed(self, message: str):
+        self.app.set_error(message)
+        self.app.log(message, source='session', level='warn')
+        self.state_text.set(message)
 
     def dry_run(self):
         self.rescan()
@@ -378,8 +388,8 @@ class SessionPage(Page):
             return
         try:
             self.app.hub.start_dry_run(late_every=4 if self.dry_late.get() else 0)
-        except (ValueError, RuntimeError, LookupError) as exc:
-            self.app.set_error(str(exc))
+        except Exception as exc:
+            self._start_failed(f'Dry run failed: {type(exc).__name__}: {exc}')
             return
         self.app.clear_error()
         self.refresh_state()
@@ -419,7 +429,14 @@ class SessionPage(Page):
 
     def show_display(self):
         if self.display is not None and not self.display.closed:
-            self.display.close()
+            # Already open: bring it to the front instead of building a second window (clicking twice froze it).
+            try:
+                self.display.win.deiconify()
+                self.display.win.lift()
+                self.display.show(self.app.hub.session_status())
+                return
+            except tk.TclError:
+                self.display.close()
         placement = self._display_value()
         self.display = SessionDisplay(self.app.root, 'window' if placement == 'off' else placement)
         self.display.show(self.app.hub.session_status())
