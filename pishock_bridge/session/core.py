@@ -63,8 +63,9 @@ class State(str, Enum):
 OOC_STOP = ("[bridge] OUT OF CHARACTER. The session is stopped ({reason}). Everything is off. "
             "Are you okay? To go on, reply in a full sentence that includes the word \"{cont}\". "
             "To finish, type \"{end}\".")
-OOC_PAUSE = ("[bridge] OUT OF CHARACTER. Paused ({reason}). Everything is off. Press B2 now if you "
-             "are okay; then reply in a full sentence with \"{cont}\" to go on, or \"{end}\" to finish.")
+OOC_PAUSE = ("[bridge] OUT OF CHARACTER. Paused ({reason}). Everything is off. To go on: hold B2 for 2 seconds, "
+             "or say \"{cont}\" and press B2, or press B2 and type a sentence with \"{cont}\". "
+             "To finish, type \"{end}\".")
 DEFAULT_TONE_ON_TIMEOUT = {"checkin_answered": "cold"}
 
 
@@ -100,6 +101,7 @@ class StateCore:
         self.checkin_until: float | None = None
         self.checkin_opened_at: float | None = None
         self.pause_checkin_ok = False
+        self.pause_continue_at: float | None = None   # a spoken "continue" while paused, waiting for B2
         self.prelude = str(cfg.default_prelude or "")[:120]   # the phrase before every check-in and question;
                                                    # the Session page's default until the Master sets its own
         self.prelude_from_master = False           # questions use only the Master's prelude (the default is for
@@ -329,11 +331,22 @@ class StateCore:
             self.note("ready again after a stop before the start", confirmation=text[:200])
             return self._beacon("off") + [Post("[bridge] Ready again. Press B2 (or type here) when you are, "
                                                "and the session opens.")]
+        return self._resume_now("typed", text)
+
+    def _resume_now(self, how: str, text: str = "") -> list:
+        """Back to RUNNING. From a STOP only after a typed sentence (resume()); from a PAUSE also by B2 held
+        2 s or a spoken "continue" with B2 (Diara's choice). Everything starts from zero either way."""
+        if self.opened_at is None or self.state not in (State.STOPPED, State.PAUSED):
+            return []
         self.state = State.RUNNING
         self.stopped_since = None
+        self.pause_continue_at = None
         self.rest_until = self.now() + (self.template.rest_s if self.template else 0)
         self._schedule_checkin()
-        self.note("resumed after the participant's confirmation", confirmation=text[:200])
+        if text:
+            self.note("resumed after the participant's confirmation", confirmation=text[:200])
+        else:
+            self.note(f"resumed after the pause ({how})")
         return (self._beacon("off") + [Cue("resume"), Post("[bridge] Resuming. Everything starts from zero.")]
                 + self.ask("resume", "DECIDE resume"))
 
@@ -505,6 +518,9 @@ class StateCore:
         now = self.now()
         pressed = bool(data.get("pressed"))
         self.held[label] = pressed
+        # A press or release is itself a sign of life. While a button is held it sends no readings; without this
+        # the silence of a long hold counted against it the moment it was let go (a 12.8 s B2 hold paused).
+        self.last_frame[label] = now
         self.log.write("button", label=label, pressed=pressed, reason=data.get("reason"))
         if pressed:
             if label == "B1":
@@ -565,6 +581,8 @@ class StateCore:
                 return []
         if label != "B2":
             return []
+        if self.state is State.PAUSED and duration >= self.cfg.pause_hold_s:
+            return self._resume_now(f"B2 held {duration:.1f} s")
         if self.state is State.PAUSED and self.checkin_until is None and valid:
             return self._checkin_answered(duration)        # B2 "I'm okay" after a pause, whenever it comes
         if self.checkin_until is not None and self.state in (State.RUNNING, State.PAUSED):
@@ -600,8 +618,11 @@ class StateCore:
         self.truth(f"check-in answered in {took:.1f}s")
         if self.state is State.PAUSED:
             self.pause_checkin_ok = True
-            return [Post(f"[bridge] Check-in answered. Reply in a full sentence with \"{self.cfg.continue_word}\" "
-                         f"to go on, or \"{self.cfg.end_word}\" to finish.")]
+            said = getattr(self, "pause_continue_at", None)
+            if said is not None and self.now() - said <= self.cfg.pause_voice_window_s:
+                return self._resume_now('"continue" said, then B2')
+            return [Post(f"[bridge] B2 pressed. To go on: say \"{self.cfg.continue_word}\", hold B2 for "
+                         f"{self.cfg.pause_hold_s:g} s, or type a sentence with \"{self.cfg.continue_word}\".")]
         self._schedule_checkin()
         return self._beacon("green" if self.game_run else "off") + self.ask("checkin_answered", "DECIDE tone")
 
@@ -715,6 +736,13 @@ class StateCore:
                 return self._yesno_answer(answer, "spoken")
             heard["how"] = "your answer"
             return self._truth_answer(text, "spoken")
+        if self.state is State.PAUSED and self._has_stop_word(text, [self.cfg.continue_word]):
+            if self.pause_checkin_ok:
+                heard["how"] = "continue: resuming"
+                return self._resume_now('B2, then "continue" said')
+            self.pause_continue_at = self.now()
+            heard["how"] = "continue: now press B2"
+            return [Post("[bridge] Heard \"continue\". Press B2 to go on.")]
         if self.state is not State.RUNNING:
             heard["how"] = "not used (" + ("waiting to open" if self.state is State.SETUP
                                            else self.state.value.lower()) + ")"

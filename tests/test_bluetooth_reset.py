@@ -41,7 +41,7 @@ class FakeMulti:
 
     def release(self, address=None):
         self.calls.append(("release", address))
-        for a in self.devices:
+        for a in ([address] if address else self.devices):
             self.state[a] = "Released"
 
     def reconnect(self, address=None):
@@ -50,17 +50,30 @@ class FakeMulti:
             threading.Timer(0.05, lambda: self.state.__setitem__(address, "Connected")).start()
 
 
-def test_reset_lets_go_of_everything_then_connects_in_order_and_says_what_failed():
-    status = {a: "Connected" for a in (B1, B2, POWERBOX, OPOSSUM)}
+def test_reset_leaves_connected_devices_alone_and_reconnects_the_rest_in_order():
+    # Diara's test: released PawPrints needed waking by hand, so a working device must never be touched.
+    status = {B1: "Connected", B2: "Retry pending", POWERBOX: "Retry pending", OPOSSUM: "Retry pending"}
     logs = []
     multi = FakeMulti(status, missing={POWERBOX})
     hub = types.SimpleNamespace(ble_manager=multi, dg_status=status, _bt_reset_running=True,
                                 log=lambda text, **kw: logs.append(text))
     Hub._bluetooth_reset(hub, bluetooth_order(session_settings()), settle_s=0, per_device_s=0.5)
-    assert multi.calls == [("release", None), ("reconnect", B1), ("reconnect", B2), ("reconnect", POWERBOX)]
+    assert multi.calls == [("release", B2), ("release", POWERBOX), ("release", OPOSSUM),
+                           ("reconnect", B2), ("reconnect", POWERBOX)]
     assert status[B1] == status[B2] == "Connected" and status[OPOSSUM] == "Released"
-    assert multi.managers[B1].auto is True and multi.managers[OPOSSUM].auto is None
-    assert any(l.startswith("Bluetooth reset: B1 (47L120300 B1) connected") for l in logs)
+    assert multi.managers[B2].auto is True and multi.managers[OPOSSUM].auto is None
+    assert "Bluetooth reset: B1 (47L120300 B1) is connected; left alone" in logs
+    assert any(l.startswith("Bluetooth reset: B2 (47L120300 B2) connected") for l in logs)
     assert any("estim-a (47L121000) did not connect" in l for l in logs)
     assert "Bluetooth reset: left off (not used by this session): 47L127000" in logs
     assert hub._bt_reset_running is False
+
+
+def test_reset_with_everything_connected_does_nothing():
+    status = {a: "Connected" for a in (B1, B2, POWERBOX, OPOSSUM)}
+    logs = []
+    multi = FakeMulti(status)
+    hub = types.SimpleNamespace(ble_manager=multi, dg_status=status, _bt_reset_running=True,
+                                log=lambda text, **kw: logs.append(text))
+    Hub._bluetooth_reset(hub, bluetooth_order(session_settings()), settle_s=0, per_device_s=0.5)
+    assert multi.calls == [] and logs == ["Bluetooth reset: every device is connected; nothing to do"]

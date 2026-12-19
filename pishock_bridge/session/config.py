@@ -118,7 +118,9 @@ class SessionConfig:
     card_defer_s: float = 160.0        # check-ins wait for a card's ready and check up to this long
     mic_silent_s: float = 5.0          # no microphone readings this long: the microphone is not confirmed
     ooc_stop_line: str = "Stopped. Everything is off. Are you with me?"
-    ooc_pause_line: str = "Pause. Everything is off. Press two if you're okay."
+    ooc_pause_line: str = "Pause. Everything is off. Hold two to go on."
+    pause_hold_s: float = 2.0          # B2 held this long while paused: resume (Diara, 2026-12-19)
+    pause_voice_window_s: float = 30.0  # a spoken "continue" and a B2 press within this of each other: resume
 
     # Unused inside the bridge (kept so the state machine stays the same)
     alert_url: str = ""

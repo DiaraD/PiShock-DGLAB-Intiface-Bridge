@@ -207,9 +207,10 @@ class Hub:
         return rows
 
     def bluetooth_reset(self) -> bool:
-        """Let go of every Bluetooth device, then connect the session's devices one by one: B1, B2, the
-        DG-LAB outputs, the rest. Devices the session doesn't use stay off until the bridge restarts or they
-        are reconnected by hand. Not while a session runs (losing B1 would stop it)."""
+        """Reconnect the devices that aren't connected, one by one in the session's order (B1, B2, the DG-LAB
+        outputs, the rest), each from a clean start. Connected devices are left alone: once dropped, PawPrints
+        and the Coyote can't be found again until woken by hand (Diara's test). Devices the session doesn't use
+        and that aren't connected stop retrying. Not while a session runs."""
         if self.session is not None and self.session.running:
             self.log("Bluetooth reset: end the session first (it would lose its buttons)", source="dglab",
                      level="warn")
@@ -226,15 +227,20 @@ class Hub:
         manager = self.ble_manager
         try:
             devices = getattr(manager, "devices", {}) or {}
-            self.log("Bluetooth reset: letting go of every device", source="dglab")
-            manager.release()
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and any(
-                    self.dg_status.get(norm_address(a)) == "Connected" for a in devices):
-                time.sleep(0.2)
+            connected = lambda a: self.dg_status.get(norm_address(a)) == "Connected"
+            missing = [a for a in devices if not connected(a)]
+            if not missing:
+                self.log("Bluetooth reset: every device is connected; nothing to do", source="dglab")
+                return
+            for address in missing:          # a clean start: drop any half-open attempt first
+                manager.release(address)
             time.sleep(settle_s)
             manual = getattr(manager, "manual", set())
             for address, role in order:
+                if address in devices and connected(address):
+                    self.log(f"Bluetooth reset: {role} ({devices[address].label}) is connected; left alone",
+                             source="dglab")
+                    continue
                 if address not in devices:
                     self.log(f"Bluetooth reset: {role} ({address}) isn't remembered; pair it on the DG-LAB page",
                              source="dglab", level="warn")
@@ -255,7 +261,7 @@ class Hub:
                     self.log(f"Bluetooth reset: {name} did not connect within {per_device_s:.0f} s. Switch it "
                              "off and on (a PawPrint: hold it until it blinks), then press Reset again",
                              source="dglab", level="warn")
-            left = [d.label for a, d in devices.items() if a not in dict(order)]
+            left = [d.label for a, d in devices.items() if a not in dict(order) and a in missing]
             if left:
                 self.log("Bluetooth reset: left off (not used by this session): " + ", ".join(left), source="dglab")
         except Exception as exc:

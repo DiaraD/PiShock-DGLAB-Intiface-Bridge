@@ -42,6 +42,9 @@ class DGLabPage(Page):
         self.reconnect_btn = ttk.Button(bar, text='Reconnect', command=self._reconnect)
         self.reconnect_btn.pack(side='left')
         ttk.Button(bar, text='Reconnect all', command=lambda: app.reconnect_device(None)).pack(side='left', padx=(S(8), 0))
+        # Diara: it belongs here, with the controllers. Touches only devices that aren't connected.
+        ttk.Button(bar, text='Reset Bluetooth', style='Ghost.TButton',
+                   command=self._reset_bluetooth).pack(side='left', padx=(S(8), 0))
         self.rename_btn = ttk.Button(bar, text='Rename', style='Ghost.TButton', command=self._start_rename)
         self.rename_btn.pack(side='left', padx=(S(8), 0))
         self.forget_btn = ttk.Button(bar, text='Forget', style='Ghost.TButton', command=self._forget)
@@ -174,6 +177,11 @@ class DGLabPage(Page):
     def _toggle_device_auto(self):
         if self.selected():
             self.app.set_device_auto(self.selected(), self.device_auto.get())
+
+    def _reset_bluetooth(self):
+        if self.app.hub.bluetooth_reset():
+            self.app.log('Bluetooth reset: reconnecting the session\'s devices that aren\'t connected, one by one; '
+                         'connected ones are left alone', source='dglab')
 
     def _reconnect(self):
         if self.selected():

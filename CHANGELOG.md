@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — after Diara's Bluetooth test (2026-12-19, 16:41)
+
+- **Fix: a long B2 hold paused the session when it was let go.** A held button sends no readings; the bridge allowed that while it was held, but at the release it judged the silence by the normal 3-second rule (12.8 s hold, paused 60 ms after). Every press and release now counts as a sign of life.
+- **Resume after a pause** (Diara's choice, both): hold B2 for 2 seconds, or say "continue" and press B2 (either order, within 30 s). Pressing B2 and typing a sentence with "continue" still works. After a stop, typing stays the only way back. The pause line says "Pause. Everything is off. Hold two to go on."
+- **Reset Bluetooth leaves connected devices alone** and only reconnects the ones that aren't connected, in the session's order. Her test showed that a PawPrint or Coyote that was let go can't be found again until woken by hand, so a working one must never be dropped. The button moved to the DG-LAB page (next to *Reconnect all*); the Bluetooth card on the Session page is gone.
+
 ## Unreleased — Bluetooth (from Diara's bridge.log, 2026-12-19)
 
 - **A failed connection attempt is cleaned up.** On Windows a half-open attempt can keep a device taken: it stops advertising and is "not found" until pairing mode (B1 and B2: about 180 failed tries each). Every failed attempt now disconnects.

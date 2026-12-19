@@ -104,3 +104,63 @@ def test_the_dry_run_master_praises_a_pass_zaps_a_miss_and_stops_on_a_no():
         no = await c.decide("[bridge] request=DECIDE truth truth\ntruth: answer (B2): no to \"Fun?\"")
         assert "stop:confirm" in no
     asyncio.run(scenario())
+
+
+def hold_b2_without_readings(core, clock, seconds):
+    """Hold B2 the way a real PawPrint does: no readings from it while held, B1 keeps sending."""
+    core.handle(Event("button", {"label": "B2", "pressed": True}))
+    out = []
+    end = clock.t + seconds
+    while clock.t < end:
+        clock.t += 0.5
+        core.handle(Event("frame", {"label": "B1"}))
+        out += core.tick()
+    out += core.handle(Event("button", {"label": "B2", "pressed": False}))
+    core.handle(Event("frame", {"label": "B1"}))
+    out += core.tick()
+    return out
+
+
+def test_a_long_b2_hold_never_pauses_when_it_is_let_go():
+    # Diara's log 16:48:25: B2 held 12.8 s, paused 60 ms after the release ("B2 readings stopped").
+    core, clock, _ = opened()
+    hold_b2_without_readings(core, clock, 12.8)
+    assert core.state is State.RUNNING
+
+
+def test_after_a_pause_hold_b2_two_seconds_or_say_continue_with_b2():
+    core, clock, _ = opened()
+    press(core, clock, "B1")
+    clock.t += 0.3
+    core.handle(Event("button", {"label": "B1", "pressed": True}))          # B1 twice: pause
+    assert core.state is State.PAUSED
+    hold_b2_without_readings(core, clock, 2.5)
+    assert core.state is State.RUNNING and "resumed after the pause (B2 held 2.5 s)" in notes(core)
+
+    core, clock, _ = opened()
+    core.handle(Event("sensor", {"label": "B2", "connected": False}))       # B2 dropped: pause
+    core.handle(Event("sensor", {"label": "B2", "connected": True}))
+    advance(core, clock, core.cfg.reconnect_settle_s + 0.5)   # presses right after a reconnect are ignored
+    press(core, clock, "B2")
+    core.handle(Event("heard", {"text": "I am okay continue", "confidence": 0.7}))
+    assert core.state is State.RUNNING and 'resumed after the pause (B2, then "continue" said)' in notes(core)
+
+    core, clock, _ = opened()
+    core.handle(Event("sensor", {"label": "B2", "connected": False}))
+    core.handle(Event("heard", {"text": "continue", "confidence": 0.8}))
+    assert core.state is State.PAUSED and core.heard_last["how"] == "continue: now press B2"
+    core.handle(Event("sensor", {"label": "B2", "connected": True}))
+    advance(core, clock, core.cfg.reconnect_settle_s + 0.5)
+    press(core, clock, "B2")
+    assert core.state is State.RUNNING
+
+
+def test_after_a_stop_only_a_typed_sentence_resumes():
+    core, clock, _ = opened()
+    press(core, clock, "B1")
+    clock.t += 2
+    hold_b2_without_readings(core, clock, 3)
+    core.handle(Event("heard", {"text": "continue", "confidence": 0.9}))
+    assert core.state is State.STOPPED
+    core.handle(Event("chat_user", {"text": "I am fine, continue please"}))
+    assert core.state is State.RUNNING
