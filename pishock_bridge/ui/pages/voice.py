@@ -6,7 +6,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from ...play.audio import input_devices, output_devices
+from ...play.audio import fresh_devices, input_devices, output_devices
 from ...play.config import TONES, VOICE_NAME, PlayConfig
 from ..theme import C, F, S
 from ..widgets import Card, LevelBar, Segmented, Switch
@@ -69,6 +69,9 @@ class VoicePage(Page):
         self.device_box = ttk.Combobox(grid, textvariable=self.device_choice, state='readonly', width=44)
         self.device_box.bind('<<ComboboxSelected>>', lambda _e: self.choose_device())
         self._row(grid, 2, 'Sound to', self.device_box)
+        self.refresh_button = ttk.Button(grid, text='Refresh devices', style='Ghost.TButton',
+                                         command=self.refresh_devices)
+        self.refresh_button.grid(row=2, column=2, sticky='w', padx=(S(8), 0))
         self._devices: list[tuple[str, str]] = []
         self._fill_devices(play.speaker)
         wrap_label(speech.body, 'PC speaker: the microphone is muted while the bridge talks, so it doesn’t hear '
@@ -117,7 +120,7 @@ class VoicePage(Page):
         ttk.Label(level_row, text='Level', style='Card.TLabel', width=14).pack(side='left')
         self.level = LevelBar(level_row, width=220, height=8)
         self.level.pack(side='left')
-        self.level_text = ttk.Label(level_row, text='', style='Faint.Card.TLabel')
+        self.level_text = ttk.Label(level_row, text='', style='Faint.Card.TLabel', width=16)  # fixed: no jumping
         self.level_text.pack(side='left', padx=(S(8), 0))
         self.heard = tk.StringVar(value='')
         wrap_label(mic.body, textvariable=self.heard, fill='x', pady=(S(8), 0))
@@ -155,9 +158,33 @@ class VoicePage(Page):
         except (ValueError, TypeError):
             return False
 
-    def _fill_devices(self, current: str):
+    def refresh_devices(self):
+        """Read the sound devices again (a headset switched on after the bridge started), in the background."""
+        play = PlayConfig.from_dict(self.app.settings.play or {})
+        self.refresh_button.state(['disabled'])
+
+        def work():
+            from ...play.player import worker_path
+            outs = fresh_devices('output', play.python, str(worker_path()))
+            ins = fresh_devices('input', play.python, str(worker_path()))
+            self.app.root.after(0, lambda: self._refreshed(outs, ins))
+        threading.Thread(target=work, daemon=True, name='DeviceRefresh').start()
+
+    def _refreshed(self, outs, ins):
+        try:
+            self.refresh_button.state(['!disabled'])
+        except tk.TclError:
+            return
+        play = self.app.settings.play or {}
+        self._fill_devices(play.get('speaker', ''), outs)
+        self._fill_mics(play.get('mic_device', ''), ins)
+        found = 'from the voice environment' if outs is not None else 'from the bridge (the voice environment did not answer)'
+        self.app.log(f'Sound devices read again {found}: {len(self._devices)} outputs, {len(self._mics)} microphones',
+                     source='play')
+
+    def _fill_devices(self, current: str, found=None):
         """The output devices Windows has now; the saved one is kept even if it is unplugged."""
-        self._devices = output_devices()
+        self._devices = found if found is not None else output_devices()
         labels = [DEFAULT_DEVICE] + [name for _value, name in self._devices]
         shown = DEFAULT_DEVICE
         if current:
@@ -168,9 +195,9 @@ class VoicePage(Page):
         self.device_box.configure(values=labels)
         self.device_choice.set(shown)
 
-    def _fill_mics(self, current: str):
+    def _fill_mics(self, current: str, found=None):
         """The microphones Windows has now; the saved one is kept even if it is unplugged."""
-        self._mics = input_devices()
+        self._mics = found if found is not None else input_devices()
         labels = [DEFAULT_MIC] + [name for _value, name in self._mics]
         shown = DEFAULT_MIC
         if current:

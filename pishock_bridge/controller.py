@@ -51,6 +51,7 @@ class Controller:
         self.broker = broker
         self.emit = emit
         self.states: dict[str, OutputState] = {}
+        self.session_keys: set[str] = set()   # "uid:mode" a running session chose (its own permission)
 
     def _state(self, shocker: Shocker) -> OutputState:
         if shocker.uid not in self.states:
@@ -58,8 +59,10 @@ class Controller:
         return self.states[shocker.uid]
 
     def allowed(self, uid: str, mode: str) -> bool:
-        """Exposed to Intiface, or allowed for external control (API/OSC/scenes)."""
-        return self.settings.is_enabled(uid, mode) or self.settings.external_allowed(f"{uid}:{mode}")
+        """Exposed to Intiface, allowed for external control (API/OSC/scenes), or chosen by the running
+        session on its Session page (that permission ends with the session)."""
+        return (self.settings.is_enabled(uid, mode) or self.settings.external_allowed(f"{uid}:{mode}")
+                or f"{uid}:{mode}" in self.session_keys)
 
     def _duration(self, ms: int) -> int:
         """Configured duration, capped by "Max duration" (0 = no extra cap)."""

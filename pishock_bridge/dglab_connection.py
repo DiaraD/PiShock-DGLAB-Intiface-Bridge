@@ -283,10 +283,11 @@ class DGConnectionManager:
         for ch in ((channel,) if channel else ('A', 'B')):
             self.set_level(ch, source, 0)
 
-    def _clear_sources(self, keep: str | None = None, channel: str | None = None):
+    def _clear_sources(self, keep=None, channel: str | None = None):
+        keep = (keep,) if isinstance(keep, str) or keep is None else tuple(keep)
         with self._sources_lock:
             for ch in ((channel,) if channel else ('A', 'B')):
-                self.sources[ch] = {k: v for k, v in self.sources[ch].items() if k == keep}
+                self.sources[ch] = {k: v for k, v in self.sources[ch].items() if k in keep}
                 if self._driver is not None:
                     self._driver.levels[ch] = max(self.sources[ch].values(), default=0)
 
@@ -316,9 +317,12 @@ class DGConnectionManager:
     def set_auto_connect(self, value: bool):
         self.actions.put(("auto", bool(value)))
 
-    def configure_outputs(self, enabled: dict, url: str, options, external=(), pawprint=None):
+    def configure_outputs(self, enabled: dict, url: str, options, external=(), pawprint=None, session=()):
+        """``session``: channels a running session chose on its Session page. Only the session's own levels
+        pass there (not API/OSC/scenes), so *Allow external control* isn't needed for a session."""
         self.output_config = {'enabled': dict(enabled), 'url': url, 'options': options,
-                              'external': set(external or ()), 'pawprint': dict(pawprint or {})}
+                              'external': set(external or ()), 'pawprint': dict(pawprint or {}),
+                              'session': set(session or ())}
         sensor, loop = self._sensor, self._loop
         if sensor is not None and loop is not None and hasattr(sensor, 'configure'):
             try:   # sensor sensitivity etc. apply at once, without reconnecting
@@ -512,10 +516,12 @@ class DGConnectionManager:
                 # for channels only allowed for external control (API/OSC/scenes).
                 wanted = set(ch for ch in ('A', 'B') if enabled.get(ch)) if supported and writable else set()
                 permitted = set(cfg.get('external', ())) & {'A', 'B'}
-                external = permitted if supported and writable else set()
+                for_session = set(cfg.get('session', ())) & {'A', 'B'}
+                external = (permitted | for_session) if supported and writable else set()
                 for ch in ('A', 'B'):
                     if ch not in permitted:   # permission off: drop API/OSC/scene levels (kept while reconnecting)
-                        self._clear_sources(keep='intiface', channel=ch)
+                        self._clear_sources(keep=('intiface', 'session') if ch in for_session else 'intiface',
+                                            channel=ch)
                 writer_wanted = wanted | external
                 if (active is not None and active.kind in (PAWPRINT, CIVET) and writable and current.is_connected
                         and current is not failed_sensor_client):
@@ -721,7 +727,7 @@ class DGMultiConnectionManager:
         self.set_manual(manual)
 
     def configure_outputs(self, enabled: dict, url: str, options, external: dict | None = None,
-                          pawprint: dict | None = None):
+                          pawprint: dict | None = None, session: dict | None = None):
         """``external``: address -> channels allowed for API/OSC/scenes;
         ``pawprint``: address -> sensor settings (colour, motion threshold)."""
         self.output_enabled = {address.upper().replace('-', ':'): dict(channels)
@@ -730,6 +736,7 @@ class DGMultiConnectionManager:
         self.output_options = options
         self.output_external = {a.upper().replace('-', ':'): set(c) for a, c in (external or {}).items()}
         self.pawprint_config = {a.upper().replace('-', ':'): dict(c) for a, c in (pawprint or {}).items()}
+        self.output_session = {a.upper().replace('-', ':'): set(c) for a, c in (session or {}).items()}
         for address, manager in self.managers.items():
             self._configure(address, manager)
 
@@ -740,7 +747,8 @@ class DGMultiConnectionManager:
         try:
             manager.configure_outputs(self.output_enabled.get(address, {}), self.output_url, options,
                                       external=self.output_external.get(address, set()),
-                                      pawprint=self.pawprint_config.get(address, {}))
+                                      pawprint=self.pawprint_config.get(address, {}),
+                                      session=getattr(self, 'output_session', {}).get(address, set()))
         except TypeError:  # older/fake managers without external control
             manager.configure_outputs(self.output_enabled.get(address, {}), self.output_url, options)
 

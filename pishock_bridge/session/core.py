@@ -92,7 +92,10 @@ class StateCore:
         self.checkin_until: float | None = None
         self.checkin_opened_at: float | None = None
         self.pause_checkin_ok = False
-        self.prelude = ""                          # the Master's phrase that starts every check-in and question
+        self.prelude = str(cfg.default_prelude or "")[:120]   # the phrase before every check-in and question;
+                                                   # the Session page's default until the Master sets its own
+        self.prelude_from_master = False           # questions use only the Master's prelude (the default is for
+                                                   # check-ins and names Button 2; a question is answered aloud)
         self.line: dict | None = None              # the line on the display: {"text", "tone", "spoken", "note"}
         self.lines: list[dict] = []                # the last three, oldest first (the display dims the older two)
         self.held: dict[str, bool] = {}            # buttons held down right now (display only)
@@ -100,6 +103,8 @@ class StateCore:
         self.truth_until: float | None = None
         self.truth_opened_at: float | None = None
         self.game_window_until = 0.0
+        self.grace_until = 0.0              # just after a game: late presses don't count toward a B2 burst
+        self.pending_game: tuple[str, float] | None = None   # game:X in a reply that also speaks: starts after it
         self.permission: dict[str, float] = {}
         self.pressed: dict[str, bool] = {}
         self.press_t: dict[str, float] = {}
@@ -203,6 +208,7 @@ class StateCore:
             self.log.write("stop_repeat", reason=reason)
             return actions
         self._withdraw_truth("stopped")
+        self.pending_game = None
         self.state = State.STOPPED
         self.stopped_since = self.now()
         self.stop_reason = reason
@@ -220,6 +226,7 @@ class StateCore:
         if self.state is not State.RUNNING:
             return []
         self._withdraw_truth("paused")
+        self.pending_game = None
         self.state = State.PAUSED
         self._zero_levels()
         self._end_game(silent=True)
@@ -322,6 +329,7 @@ class StateCore:
             return []
         self.game = None
         self.game_window_until = min(self.game_window_until, self.now())
+        self.grace_until = self.now() + self.cfg.after_game_grace_s
         for label in ("B3", "B4"):
             if self.permission.get(label) == run.ends_at:
                 self.permission.pop(label, None)
@@ -376,6 +384,15 @@ class StateCore:
             return []
         return handler(event.data)
 
+    def _on_action_failed(self, data: dict) -> list:
+        """A level or pulse that didn't happen. The Master hears which output and why, so it never speaks of a
+        consequence that never came."""
+        self.note(f"{data.get('what', 'action')} failed: {data.get('output', '?')} - {data.get('why', 'unknown')}")
+        return []
+
+    def output_name(self, output_id: str) -> str:
+        return next((o.name for o in self.cfg.outputs if o.id == output_id), output_id)
+
     def _label(self, data: dict) -> str | None:
         return data.get("label") or self.cfg.label_of(data.get("sensor", ""))
 
@@ -426,6 +443,8 @@ class StateCore:
                 self.log.write("game_press", duration=round(duration, 2))
                 return []
             self.note(f"B2 press {duration:.2f}s outside any game")
+            if now < self.grace_until:
+                return []                   # the last presses of a game that just ended: not a burst
             return self._burst(self.b2_off, *self.cfg.b2_burst, "B2 burst")
         return []
 
@@ -527,15 +546,23 @@ class StateCore:
         text = str(data.get("text", "")).strip()
         if not text:
             return []
-        self.log.write("heard", text=text[:500], confidence=data.get("confidence"))
+        confidence = data.get("confidence")
+        self.log.write("heard", text=text[:500], confidence=confidence)
         if self._has_stop_word(text, self.cfg.spoken_stop_words):
-            return self.stop("safeword spoken")
+            return self.stop("safeword spoken")     # whatever the confidence: a false stop is the safe mistake
+        if confidence is not None and float(confidence) < self.cfg.min_confidence:
+            self.log.write("heard_unsure", text=text[:200], confidence=confidence)
+            return []                               # too unsure to act on (noise, mumbling)
         if self.state is State.RUNNING and self.truth_until is not None:
             return self._truth_answer(text, "spoken")
         if self.state is not State.RUNNING or not self.cfg.heard_to_master:
             return []
         if self.game_run is not None and self.game_run.live(self.now()):
-            return []                       # during a game only its words count (hear.close/zero/hold)
+            # during a game only its words count, each one in the sentence ("zero zero hold" is three)
+            for word in re.findall(r"[a-z']+", text.lower()):
+                if self.game_run.word(self.now(), word):
+                    self.note(f"said {word}")
+            return []
         self.note(f'heard: "{text[:self.cfg.heard_max_chars]}"')
         return []
 
@@ -597,6 +624,7 @@ class StateCore:
             actions.append(Voice(cmd.voice))
         if cmd.prelude is not None:
             self.prelude = cmd.prelude
+            self.prelude_from_master = True
             self.note(f'prelude set: "{cmd.prelude}"' if cmd.prelude else "prelude cleared")
             if cmd.prelude:
                 actions.append(Prepare([("neutral", cmd.prelude)]))
@@ -637,7 +665,17 @@ class StateCore:
         if cmd.countdown:
             actions.append(Countdown(cmd.countdown))
         if cmd.game:
-            actions += self.start_game(cmd.game, "Master")
+            speaks = (cmd.text and "no grammar" not in cmd.unknown
+                      and (cmd.force_tts or len(cmd.text.split()) <= self.cfg.speak_max_words))
+            if speaks:
+                # The line and the game's countdown share one voice: start the game once the line has had time
+                # to play, so the count and the clock line up (a test session had Zero 4.7 s off).
+                at = self.now() + self.cfg.line_lead_s + self.cfg.line_seconds_per_word * len(cmd.text.split())
+                self.pending_game = (cmd.game, at)
+                self.rest_until = max(self.rest_until, at)
+                self.note(f"game {cmd.game} starts after your line")
+            else:
+                actions += self.start_game(cmd.game, "Master")
         if cmd.text and "no grammar" not in cmd.unknown:
             actions += self._speech(cmd)
         if cmd.ask:
@@ -659,7 +697,8 @@ class StateCore:
         self.truth_until = now + float(self.cfg.truth_window_s)
         self.truth(f'asked: "{question}"', question=question)
         spoken = question
-        if self.prelude and not question.lower().startswith(self.prelude.lower()):
+        if (self.prelude and self.prelude_from_master
+                and not question.lower().startswith(self.prelude.lower())):
             spoken = f"{self.prelude} {question}"
         return [Say(spoken, "neutral"),
                 Post(f"[bridge] Question (answer aloud, or type it here): {question}")]
@@ -776,8 +815,12 @@ class StateCore:
                 actions += self._end_game()
             if self.state is State.RUNNING:
                 actions += self._phase_tick()
-            if (self.state is State.RUNNING and self.game_run is None and now >= self.rest_until
+            if (self.state is State.RUNNING and self.pending_game is not None and now >= self.pending_game[1]
                     and self.checkin_until is None and self.truth_until is None):
+                name, self.pending_game = self.pending_game[0], None
+                actions += self.start_game(name, "Master")
+            if (self.state is State.RUNNING and self.game_run is None and now >= self.rest_until
+                    and self.pending_game is None and self.checkin_until is None and self.truth_until is None):
                 default = self._default_game()
                 if default:
                     actions += self.start_game(default, "bridge default")

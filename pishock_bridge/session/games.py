@@ -39,7 +39,7 @@ class GameSpec:
     target: float = 0.0
     tolerance: float = 0.0
     every: int = 1                     # on_beat: every n-th beat
-    window_s: float = 0.15             # on_beat: how close to a beat counts
+    window_s: float = 0.2              # on_beat: how close to a beat counts (after the measured delay)
     max_gap_s: float = 10.0
     quiet_db: float = -40.0
     max_loud_s: float = 2.0
@@ -126,7 +126,7 @@ class GameRun:
             return f"reports {len(self.words)}/{int(spec.target)}"
         if kind == "on_beat":
             beats = [b for b in self.beat_times() if b <= now + spec.window_s]
-            hits = sum(1 for p in self.presses if beats and min(abs(p - b) for b in beats) <= spec.window_s)
+            hits = self._hits(beats)
             return f"on the beat {hits}/{len(beats)} · off {len(self.presses) - hits}"
         if kind == "timing":
             return "pressed" if self.presses else "press once, exactly at zero"
@@ -154,6 +154,25 @@ class GameRun:
             n += 1
         return beats
 
+    def beat_delay(self) -> float:
+        """The steady delay between a beat and the participant's press: the tick's sound reaching him and
+        the button's Bluetooth signal reaching the bridge. Measured from his own presses (the median of how
+        late they are, near a beat), between 0 and 0.3 s, so a steady lateness isn't scored as a miss."""
+        beats = self.beat_times()
+        late = []
+        for press in self.presses:
+            nearest = min(beats, key=lambda b: abs(press - b)) if beats else None
+            if nearest is not None and abs(press - nearest) <= 0.45:
+                late.append(press - nearest)
+        if len(late) < 4:
+            return 0.0
+        late.sort()
+        return max(0.0, min(0.3, late[len(late) // 2]))
+
+    def _hits(self, beats: list[float]) -> int:
+        delay = self.beat_delay()
+        return sum(1 for p in self.presses if beats and min(abs(p - delay - b) for b in beats) <= self.spec.window_s)
+
     def result(self) -> dict:
         spec = self.spec
         out: dict = {"game": spec.name, "grade": "done", "presses": len(self.presses)}
@@ -172,10 +191,11 @@ class GameRun:
             out.update(target=int(spec.target), grade="pass" if off <= spec.tolerance else "miss")
         elif kind == "on_beat":
             beats = self.beat_times()
-            hits = sum(1 for p in self.presses if beats and min(abs(p - b) for b in beats) <= spec.window_s)
+            hits = self._hits(beats)
             wrong = len(self.presses) - hits
             share = hits / len(beats) if beats else 0.0
             out.update(beats=len(beats), on_beat=hits, off_beat=wrong, share=round(share, 2),
+                       delay_ms=round(self.beat_delay() * 1000),
                        grade="pass" if share >= (spec.target or 0.7) and wrong <= spec.tolerance else "miss")
         elif kind == "timing":
             if self.presses:

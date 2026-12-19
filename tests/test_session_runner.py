@@ -173,7 +173,7 @@ def test_a_session_runs_on_the_bridge_and_b1_stops_before_any_session_code(shub)
         assert wait_until(lambda: runner.core.state is State.RUNNING)
         assert wait_until(lambda: coyote_level(shub) == 5)                   # 25 % = level 5 of 20
         assert any(c[1] == ("Go.", "command") for c in shub.audio.names("speak"))
-        assert any("Game: Count" in p for p in fake.posts)
+        assert wait_until(lambda: any("Game: Count" in p for p in fake.posts))   # after the line "Go."
         snap = shub.session_status()
         assert snap["state"] == "RUNNING" and snap["game"] == "Count" and snap["levels"]["estim-a"] == 25
         # B1: the hub releases everything on the main thread, in the same call
@@ -349,3 +349,62 @@ def test_four_buttons_and_the_bluetooth_warning(shub):
     assert bluetooth({**session, "bluetooth_limit": 6,
                       "buttons": {k: v for k, v in session["buttons"].items() if k != "B4"}})[0]
     assert setup.bluetooth_limit({"bluetooth_limit": "x"}) == setup.DEFAULT_BLUETOOTH_LIMIT
+
+
+
+def test_a_running_session_may_drive_its_own_outputs_and_the_permission_ends_with_it(shub):
+    configure(shub)
+    beats = Heartbeats(shub)
+    try:
+        shub.start_session(conductor=FakeConductor())
+        granted = shub.ble_manager.configured[-1]["session"]
+        assert granted.get(COYOTE) == {"A", "B"}
+        assert shub._session_pishock_keys() == {"11:22:shock"}
+        shub.session_hotkey("end")
+        assert wait_until(lambda: (shub.tick(), shub.ble_manager.configured[-1]["session"] == {})[1])
+        assert shub._session_pishock_keys() == set()
+    finally:
+        beats.stop.set()
+
+
+def test_a_pulse_or_level_that_fails_reaches_the_master_with_the_reason(shub):
+    # Found in a test session: the PiShock was never connected and every "punishment" pulse silently failed.
+    from pishock_bridge.session.actions import Pulse, SetLevel
+    from pishock_bridge.session.runner import failure_reason, refusal_reason
+    configure(shub)
+    beats = Heartbeats(shub)
+    try:
+        shub.start_session(conductor=FakeConductor())
+        runner = shub.session
+        shub.service = None                                     # PiShock not connected
+        shock = next(o for o in runner.cfg.outputs if o.id.startswith("pishock:") and o.role == "pulse")
+
+        async def act():
+            runner.execute([Pulse(shock.id, 10, 0.3), SetLevel("dglab:AA:AA:AA:AA:AA:AA:A", 10)])
+        asyncio.run_coroutine_threadsafe(act(), runner.loop).result(timeout=3)
+        notes = [e["text"] for e in runner.core.log.recent if e["kind"] == "note"]
+        assert f"pulse failed: {shock.name} - not connected" in notes
+        assert any(n.startswith("level failed: dglab:AA:AA:AA:AA:AA:AA:A - refused") for n in notes)
+    finally:
+        beats.stop.set()
+    assert failure_reason(TimeoutError()) == "no answer (timeout)"
+    assert failure_reason(RuntimeError("boom")) == "device error: RuntimeError: boom"
+    assert refusal_reason("too soon (cooldown)") == "refused: too soon (cooldown)"
+    assert refusal_reason("PiShock is not connected") == "not connected"
+
+
+def test_outputs_not_connected_at_the_start_are_named_in_the_brief_and_on_the_display(shub):
+    configure(shub)
+    shub.dg_status[OPOSSUM_A] = "Disconnected"
+    beats = Heartbeats(shub)
+    try:
+        shub.start_session(conductor=FakeConductor())
+        runner = shub.session
+        vibes = [o.name for o in runner.cfg.outputs if OPOSSUM_A in o.id]
+        assert vibes and "Not connected at the start: " in runner.template.notes_for_master[-1]
+        assert all(name in runner.template.notes_for_master[-1] for name in vibes)
+        assert set(vibes) <= set(shub.session_status()["offline"])
+        shub.dg_status[OPOSSUM_A] = "Connected"
+        assert not set(vibes) & set(shub.session_status()["offline"])
+    finally:
+        beats.stop.set()

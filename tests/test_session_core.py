@@ -111,9 +111,14 @@ def test_b1_or_b2_silence_or_disconnect_stops_other_sensors_pause():
     core.handle(Event("frame", {"label": "B1"}))
     core.tick()
     assert core.state is State.RUNNING
-    clock.t += 5.5
+    clock.t += 5.5                                             # past the old 10 s: still fine
     core.handle(Event("frame", {"label": "B1"}))
     core.tick()
+    assert core.state is State.RUNNING
+    for _ in range(110):                                       # but not forever (held_grace_s, 120 s)
+        clock.t += 1
+        core.handle(Event("frame", {"label": "B1"}))
+        core.tick()
     assert core.state is State.STOPPED and "B2" in core.stop_reason
     core, clock, _ = opened()
     core.handle(Event("sensor", {"label": "B2", "connected": False}))
@@ -763,7 +768,7 @@ def test_the_unanswered_questions_checkin_is_answered_with_b2_as_usual():
 def test_scheduled_checkins_play_the_prelude_and_report_on_the_truth_line():
     core, clock, _ = opened()
     actions = advance(core, clock, core.checkin_due - clock.t + 0.1)
-    assert says(actions) == ["Check-in. Press two."]            # no prelude set: the cue and the instruction
+    assert says(actions) == ["Diara. Press Button 2.", "Check-in. Press two."]   # the Session page's default
     press(core, clock, "B2", 0.2)
     reply(core, 'prelude:"Truth now."')
     actions = advance(core, clock, core.checkin_due - clock.t + 0.1)
@@ -945,3 +950,93 @@ def test_games_show_a_live_counter():
     gap.press(4)
     assert gap.progress(10) == "6 s since the last press (at most 8)"
     assert GameRun(GameSpec("Edge", 120, grade="cuts"), 0.0).progress(1) == "cuts 0 (allowed 0)"
+
+
+def test_holding_b2_for_a_long_time_is_not_a_lost_button():
+    # Found in a test session: holding B2 for ~9 s stopped everything ("B2 readings stopped").
+    core, clock, _ = opened()
+    core.handle(Event("button", {"label": "B2", "pressed": True}))     # held, no release
+    for _ in range(40):                                         # 40 s held, only B1 keeps its heartbeat
+        clock.t += 1
+        core.handle(Event("frame", {"label": "B1"}))
+        core.tick()
+    assert core.state is State.RUNNING
+    core.handle(Event("sensor", {"label": "B2", "connected": False}))
+    assert core.state is State.STOPPED                          # a real loss still stops at once
+
+
+def test_every_game_word_in_a_sentence_counts_and_unsure_speech_is_ignored():
+    # Found in a test session: "zero zero hold" counted nothing in Report, because only single-word
+    # utterances were scored.
+    core, clock, _ = opened_full()
+    core.start_game("Report", "test")
+    core.handle(Event("heard", {"text": "Zero, zero... hold.", "confidence": 0.76}))
+    assert core.game_run.words and [w for _t, w in core.game_run.words] == ["zero", "zero", "hold"]
+    core.handle(Event("heard", {"text": "close", "confidence": 0.2}))
+    assert len(core.game_run.words) == 3                        # too unsure: not counted
+    core.handle(Event("heard", {"text": "red", "confidence": 0.1}))
+    assert core.state is State.STOPPED                          # the safeword counts whatever the confidence
+
+
+def test_late_presses_right_after_a_game_are_not_a_burst():
+    # Found in a test session: quick presses just after a game paused everything ("B2 burst").
+    core, clock, _ = opened_full()
+    core.start_game("Count", "test")
+    advance(core, clock, core.game_run.ends_at - clock.t + 0.1)          # the game ends
+    for _ in range(4):
+        press(core, clock, "B2", 0.1)
+    assert core.state is State.RUNNING
+    advance(core, clock, 5)                                              # later, a burst still pauses
+    for _ in range(3):
+        press(core, clock, "B2", 0.1)
+    assert core.state is State.PAUSED
+
+
+def test_the_metronome_allows_for_a_steady_delay():
+    # From a test session: presses landed ~0.14 s after the beat (sound + Bluetooth); with a 0.15 s window
+    # only 29 of 56 counted. The delay is measured from the presses themselves and allowed for.
+    from pishock_bridge.session.games import GameRun, GameSpec
+    import random as _random
+    rng = _random.Random(3)
+    spec = GameSpec("Metronome", 60, grade="on_beat", metronome_bpm=60, target=0.7, tolerance=3)
+    run = GameRun(spec, 0.0)
+    for beat in run.beat_times():
+        run.press(beat + 0.14 + rng.uniform(-0.08, 0.08))
+    result = run.result()
+    assert result["grade"] == "pass" and result["on_beat"] == len(run.beat_times())
+    assert 110 <= result["delay_ms"] <= 170
+    sloppy = GameRun(spec, 0.0)                                   # random presses still miss
+    for beat in sloppy.beat_times():
+        sloppy.press(beat + rng.uniform(-0.5, 0.5))
+    assert sloppy.result()["grade"] == "miss"
+    on_time = GameRun(spec, 0.0)
+    for beat in on_time.beat_times():
+        on_time.press(beat + 0.01)
+    assert on_time.result()["delay_ms"] <= 20 and on_time.result()["grade"] == "pass"
+
+
+def test_a_game_started_with_a_spoken_line_waits_for_the_line():
+    # Found in a test session: the Master's line and Zero's countdown shared one voice while the game clock
+    # had already started; the spoken zero came 4.7 s after the real one.
+    core, clock, _ = opened_full()
+    actions = core.apply(parse_reply('tone:scold | speak "Zero presses. You froze. That is another pulse." | game:Zero'))
+    assert core.game is None and [type(a).__name__ for a in actions] == ["Say"]
+    assert "game Zero starts after your line" in notes(core)
+    advance(core, clock, 1.0)
+    assert core.game is None
+    advance(core, clock, 3.5)                                   # 0.8 s + 0.42 s x 8 words, then it starts
+    assert core.game == "Zero"
+    silent = core.apply(parse_reply("game:Count"))              # no line: starts at once, as before
+    assert core.game == "Count" and "GameNote" in [type(a).__name__ for a in silent]
+
+
+
+def test_without_a_default_prelude_a_checkin_is_the_cue_and_the_instruction():
+    core, clock, _ = opened(default_prelude="")
+    actions = advance(core, clock, core.checkin_due - clock.t + 0.1)
+    assert says(actions) == ["Check-in. Press two."]
+
+
+def test_a_question_does_not_start_with_the_default_checkin_prelude():
+    core, clock, _ = opened()                                   # default "Diara. Press Button 2."
+    assert says(reply(core, 'ask:"Are you okay?"')) == ["Are you okay?"]

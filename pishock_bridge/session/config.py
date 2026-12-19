@@ -68,9 +68,15 @@ class SessionConfig:
     valid_press_max_s: float = 3.0
     pull_burst: tuple[int, float] = (3, 5.0)
     b2_burst: tuple[int, float] = (3, 10.0)
+    after_game_grace_s: float = 4.0
+    line_lead_s: float = 0.8           # a game started with a spoken line waits for the line: this ...
+    line_seconds_per_word: float = 0.42  # ... plus this per word    # after a game ends, B2 presses don't count toward a burst this long
     sustained_tension_s: float = 3.0
     stale_frame_s: float = 3.0        # B1/B2 heartbeat (~1/s): silence this long = link lost
-    held_grace_s: float = 10.0        # the heartbeat pauses while a button is held; allow this long
+    default_prelude: str = "Diara. Press Button 2."   # before each check-in, until the Master sets its own
+    min_confidence: float = 0.4       # heard speech below this is too unsure to act on (the safeword always counts)
+    held_grace_s: float = 120.0       # the heartbeat pauses while a button is held (HOLD tasks, long presses);
+                                      # a real loss still stops at once via the Bluetooth disconnect
     require_frames: bool = True       # B1/B2 heartbeats must be arriving before a session can open
     reconnect_settle_s: float = 1.5   # ignore B2-B4 game presses this long after a button reconnects
     decision_timeout_s: float = 10.0
@@ -170,7 +176,8 @@ class SessionConfig:
     # ------------------------------------------------------------ settings.json
     SAVED = ("openwebui_url", "master_model_id", "folder", "template", "buttons", "beacon", "civet",
              "pulse_intensity", "pulse_min_interval_s", "checkin_min_s", "checkin_max_s", "update_every_s",
-             "truth_window_s", "spoken_stop_words", "heard_to_master", "civet_cut", "master_max_tokens", "master_thinking", "display")
+             "truth_window_s", "spoken_stop_words", "heard_to_master", "civet_cut", "master_max_tokens", "master_thinking", "display",
+             "default_prelude")
 
     @classmethod
     def from_settings(cls, data: dict | None) -> "SessionConfig":

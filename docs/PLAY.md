@@ -46,6 +46,11 @@ switches at once without reloading the model. The Activity log says which device
 can't be opened (unplugged), the Windows default device plays instead and the log says so; if no output opens
 at all, the log warns that nothing will be heard.
 
+Windows' list of sound devices is read once when the sound library starts, so a headset switched on later was
+missing. **Refresh devices** (next to *Sound to*) reads both lists again, in a short-lived process of the voice
+environment; and when the chosen device isn't found at playback, the bridge reads its own list again once
+before falling back to the default.
+
 ## 2. The graphics card
 
 On your 4090, with the language model using most of its memory:

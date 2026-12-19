@@ -155,7 +155,20 @@ def make_backend(speaker: str = "", problems: list[str] | None = None, mixer=Mix
     """The best output that opens: the chosen device, else the default device, else Windows' simple
     player, else silence. What failed on the way is added to `problems` (shown in the Activity log)."""
     problems = problems if problems is not None else []
-    for device in ([speaker, ""] if speaker else [""]):
+    if speaker:
+        try:
+            return mixer(speaker)
+        except Exception as exc:
+            # Windows' device list is read once when the sound library starts: a headset switched on later
+            # isn't in it. Read it again (only now, when nothing of ours is playing on it) and retry once.
+            if "no output device matching" in str(exc).lower() or "not found" in str(exc).lower():
+                if reread_devices():
+                    try:
+                        return mixer(speaker)
+                    except Exception as again:
+                        exc = again
+            problems.append(f"the chosen device {speaker!r}: {type(exc).__name__}: {exc}"[:300])
+    for device in [""]:
         try:
             return mixer(device)
         except Exception as exc:
@@ -169,6 +182,17 @@ def make_backend(speaker: str = "", problems: list[str] | None = None, mixer=Mix
     return NullBackend()
 
 
+def reread_devices() -> bool:
+    """Make the sound library read Windows' device list again (sounddevice/PortAudio)."""
+    try:
+        import sounddevice as sd
+        sd._terminate()
+        sd._initialize()
+        return True
+    except Exception:
+        return False
+
+
 def output_devices() -> list[tuple[str, str]]:
     """[(value for play.speaker, name to show)] for every output device. Only the default device's
     host API is listed (on Windows MME), so each device appears once and takes any sample rate; the
@@ -179,6 +203,28 @@ def output_devices() -> list[tuple[str, str]]:
 def input_devices() -> list[tuple[str, str]]:
     """[(value for play.mic_device, name to show)] for every microphone, listed like output_devices."""
     return _devices("input")
+
+
+def fresh_devices(kind: str, python: str, worker: str, timeout: float = 15.0) -> list[tuple[str, str]] | None:
+    """Like output_devices/input_devices, read by a short-lived process (the voice environment's Python), so
+    devices switched on after the bridge started are included. None if that process can't run (then the
+    caller uses the bridge's own, older list)."""
+    import json
+    import subprocess
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        done = subprocess.run([python, worker, "devices"], capture_output=True, text=True, timeout=timeout,
+                              creationflags=flags)
+        answer = next((json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")), {})
+    except Exception:
+        return None
+    if not answer.get("ok"):
+        return None
+    hostapi = answer["default_input" if kind == "input" else "default_output"]
+    api_name = answer["hostapis"][hostapi]
+    return [(f"{d['name'].strip()}, {api_name}", d["name"].strip()) for d in answer["devices"]
+            if d["hostapi"] == hostapi and d[f"max_{kind}_channels"] > 0 and d["name"].strip()
+            and "sound mapper" not in d["name"].lower()]
 
 
 def _devices(kind: str) -> list[tuple[str, str]]:

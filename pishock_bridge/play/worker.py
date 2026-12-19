@@ -524,6 +524,7 @@ def main(argv=None) -> int:
     dl.add_argument("--voice", default="bm_fable,bm_george")
     dl.add_argument("--whisper", default="")
     sub.add_parser("check")
+    sub.add_parser("devices")
     args = parser.parse_args(argv)
     protect_stdout()
     if args.command == "tts":
@@ -532,7 +533,28 @@ def main(argv=None) -> int:
         return serve_mic(args)
     if args.command == "download":
         return download(args)
+    if args.command == "devices":
+        return devices()
     return check()
+
+
+def devices() -> int:
+    """The sound devices as Windows has them NOW (a fresh process reads the list anew, so a headset switched
+    on after the bridge started shows up)."""
+    try:
+        import sounddevice as sd
+        found = {"devices": [dict(name=str(d.get("name", "")), hostapi=int(d.get("hostapi", 0)),
+                                  max_input_channels=int(d.get("max_input_channels", 0)),
+                                  max_output_channels=int(d.get("max_output_channels", 0)))
+                             for d in sd.query_devices()],
+                 "hostapis": [str(h.get("name", "")) for h in sd.query_hostapis()],
+                 "default_input": int(sd.query_devices(kind="input")["hostapi"]),
+                 "default_output": int(sd.query_devices(kind="output")["hostapi"])}
+        out({"ok": True, **found})
+        return 0
+    except Exception as exc:
+        out({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        return 1
 
 
 if __name__ == "__main__":

@@ -133,6 +133,18 @@ Every session writes a log to `%APPDATA%\PiShockIntifaceBridge\sessions\`.
   once. Its results (levels set, a pulse given or refused, a game started)
   show up in the log of its next message. The bridge never sends a result
   back and waits.
+- **A game in the same reply as a spoken line starts after the line**
+  (0.8 s plus 0.42 s per word), so the game's clock doesn't run while its
+  instruction is still being spoken.
+- **The session drives its own outputs.** While a session runs, its DG-LAB
+  channels and its PiShock mode take the session's levels and pulses even
+  without *Allow external control*; nothing else gets through on them. The
+  permission ends with the session.
+- **What failed is reported.** A pulse or level that can't happen reaches the
+  Master's log with the reason: `pulse failed: Shocker - not connected`
+  (other reasons: `refused: …`, `no answer (timeout)`, `device error: …`).
+  Outputs not connected when the session starts are named in the brief and
+  shown as NOT CONNECTED on the display.
 - **If the Master is silent** (more than 10 s at a decision point), the
   rule's default applies and the schedule carries on. After a rest, the
   next game of the phase starts by itself.
@@ -162,7 +174,9 @@ under a new id.
   - the spoken safeword (`red`, microphone on);
   - a stop word typed in the chat (`stop`, `red`, `safeword`);
   - a missed check-in;
-  - B1 or B2 going silent or disconnecting.
+  - B1 or B2 going silent or disconnecting. A button that is held down
+    sends nothing; that counts as silence only after 120 s
+    (`held_grace_s`), so a long B2 hold doesn't stop the session.
 
   After a stop:
   - the stop cue plays;
@@ -173,6 +187,8 @@ under a new id.
   The Master's lines are only shown on screen while stopped or paused.
 - **Pauses:** pull bursts, B2 bursts, B3/B4 held over 3 s without
   permission, another sensor dropping, or the Master's `stop:confirm`.
+  B2 presses in the 4 s after a game ends (`after_game_grace_s`) don't count
+  towards a burst: they are the game's last presses, not a request.
 - **Only the participant resumes:** a typed sentence of 4 or more words
   with "continue" (after a pause, B2 first). The Master can stop or pause,
   never resume. Speech never opens, resumes or escalates anything.
@@ -186,6 +202,10 @@ under a new id.
 - **Paused or stopped:** everything heard is dropped. The safeword still
   stops.
 - **During a game:** only that game's words count (close, zero, hold).
+  Every word of what was heard counts ("zero zero hold" is three).
+- **Heard with low confidence** (under 0.4, `min_confidence`): logged as
+  unsure and otherwise dropped. The safeword is checked first and stops at
+  any confidence.
 - **Otherwise:** everything said goes to the Master as `heard: "…"`.
 - **While a question (`ask:`) is open:** the next thing said or typed is the
   answer. It goes to the Master's `truth:` line, not to `heard:`, and no game
@@ -195,7 +215,7 @@ under a new id.
 ## Check-ins and the truth channel
 
 - **Check-ins are the bridge's own.** It schedules them (*Check-in,
-  earliest/latest*), plays the cue, then the Master's prelude, then its own
+  earliest/latest*), plays the cue, then the prelude, then its own
   words "Check-in. Press two." (and shows "Check-in: press B2 within 20 s"),
   and gives 20 s for a B2 press. The bridge's words come last on purpose: a
   prelude can never leave the participant unsure what to do. A missed
@@ -216,7 +236,10 @@ under a new id.
     never resume it.
 - **The prelude:** `prelude:"phrase"` (or `prelude:off`). The Master's phrase
   starts every check-in the bridge opens (after the cue) and every question,
-  so they all sound the same. It is a voice line and never a trigger. It is
+  so they all sound the same. Until the Master sets one, scheduled check-ins
+  use *Default check-in prelude* (Session page, Rules; "Diara. Press Button
+  2." by default). Questions don't: a default that names Button 2 would
+  contradict "answer aloud". A prelude the Master sets is used for both. It is a voice line and never a trigger. It is
   made ahead of time when set, so it plays at once. The bridge's own
   out-of-character lines (stop and pause) don't use it: those must never
   sound like the scene.

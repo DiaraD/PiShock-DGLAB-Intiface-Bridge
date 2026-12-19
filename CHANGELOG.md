@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — second test session: step 1 fixes
+
+- **The Powerbox never fired in a session** unless *Allow external control* was on: the session's levels were dropped. A running session now drives its own DG-LAB channels and PiShock mode; nothing else gets through on them, and the permission ends with the session.
+- **Failures reach the Master:** a pulse or level that can't happen is in its next log with the reason (`pulse failed: Shocker - not connected`; also `refused`, `no answer (timeout)`, `device error`). Outputs not connected at the start are named in the brief and shown as NOT CONNECTED on the display.
+- **Holding B2 for about 9 s stopped the session** (a held button sends nothing, and that counted as lost). It now counts as lost after 120 s.
+- **Words:** every word heard counts in a game ("zero zero hold" is three); speech heard with low confidence is logged as unsure and dropped. The safeword stops at any confidence.
+- **No pause from a game's last presses:** B2 in the 4 s after a game ends doesn't count towards a burst.
+- **A game starts after the line that introduces it,** not while it's still being spoken (Zero ran 4.7 s short).
+- **Metronome lateness is allowed for:** the median lag of your presses (up to 0.3 s) shifts the beat window; the window is ±0.2 s.
+- **Default check-in prelude** (Session page, Rules): "Diara. Press Button 2." before scheduled check-ins until the Master sets its own. Questions don't use the default.
+- **Refresh devices** (Voice page): a headset switched on after the bridge started now shows up; playback also re-reads the list once if the chosen device isn't found.
+- **Steady readouts:** the microphone level text no longer jumps around; the Session page shows the graphics memory in use and warns when it's nearly full.
+
 ## Unreleased — first real test session: fixes and the Session Display
 
 - **Safety: the bridge's own chat lines could come back as "typed".** While the bridge sent a line to Open WebUI, its check for new messages could read that line before marking it as its own ("participant typed: [bridge] t=00:00:30 …"). A stop message holds the word "continue", so this could have resumed a stop. Lines are now marked as the bridge's before they are sent, and a line starting with `[bridge]` is never taken as typed.

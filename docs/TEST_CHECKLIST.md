@@ -88,6 +88,19 @@ Everything below has passed the automated tests with stand-in devices. None of i
 - [ ] *Sound to*: pick your headset; *Speak* plays there (no model reload). Back to *Windows default device*. The Activity log names the device each time.
 - [ ] Session page: four buttons (B1 stop, B2 response, B3/B4 pull), no light. The checklist's *Bluetooth* row counts 7 devices with everything in use. Set *Bluetooth adapter holds* to 6: the row turns red and says to leave 1 out; set B4 to — and it turns green. Put both back.
 
+### Fixes from the second test session
+
+- [ ] Session page, *Allow external control* **off** for the Powerbox: start a session; when the Master sets a level, the Powerbox runs it. After End, a level from elsewhere doesn't get through.
+- [ ] Start a session with the PiShock off: the display shows it NOT CONNECTED; when the Master pulses, its next message says `pulse failed: … - not connected`.
+- [ ] Hold B2 for 20 s during a session: nothing stops (before, ~9 s stopped it).
+- [ ] In a Zero game, say "zero zero hold": three words counted (the Session page shows "said zero" etc.).
+- [ ] Right after a game, press B2 a few times quickly: no pause.
+- [ ] When the Master says a line and starts a game in the same reply, the game's clock starts after the line ends.
+- [ ] Metronome: press on the beat as you hear it; the hits count (the log's `delay_ms` shows the lag that was allowed for).
+- [ ] Session page, Rules, *Default check-in prelude*: a scheduled check-in says it before "Check-in. Press two.", until the Master sets its own.
+- [ ] Switch your headset on after the bridge has started; Voice page, *Refresh devices*: it appears under *Sound to* and *Listen with*.
+- [ ] The Session page shows *Graphics memory … GB*; with Chatterbox and the AI model loaded, check it stays below "nearly full".
+
 ## What to send back
 
 For anything that failed: what you did, what happened, and the matching lines from the Activity log (*Copy* button, or `bridge.log` via *Settings → Open folder*). The log never contains your API key or token.

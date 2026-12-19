@@ -1313,3 +1313,55 @@ def test_a_failed_model_download_is_reported_and_not_retried_forever(make):
     texts = [text for _level, text in rec.logs]
     assert any("could not be downloaded (ConnectionError: no internet)" in t for t in texts)
     assert not any("should not be asked again" in t for t in texts)
+
+
+def test_devices_switched_on_later_are_found(tmp_path, monkeypatch):
+    # Found on a real PC: a Bluetooth headset switched on after the bridge started stayed "(not connected)".
+    from pishock_bridge.play import audio
+    script = tmp_path / "devices.py"
+    script.write_text(
+        "import json, sys\n"
+        "assert sys.argv[1] == 'devices'\n"
+        "print(json.dumps({'ok': True, 'hostapis': ['MME', 'WASAPI'], 'default_input': 0, 'default_output': 0,"
+        " 'devices': [{'name': 'Headset Microphone (Maxwell)', 'hostapi': 0, 'max_input_channels': 1,"
+        " 'max_output_channels': 0}, {'name': 'Headphones (Maxwell)', 'hostapi': 0, 'max_input_channels': 0,"
+        " 'max_output_channels': 2}, {'name': 'Headphones (Maxwell)', 'hostapi': 1, 'max_input_channels': 0,"
+        " 'max_output_channels': 2}]}))\n")
+    assert audio.fresh_devices("input", sys.executable, str(script)) == [
+        ("Headset Microphone (Maxwell), MME", "Headset Microphone (Maxwell)")]
+    assert audio.fresh_devices("output", sys.executable, str(script)) == [
+        ("Headphones (Maxwell), MME", "Headphones (Maxwell)")]
+    assert audio.fresh_devices("output", sys.executable, str(tmp_path / "missing.py")) is None
+    # Playback: the chosen device isn't in the old list; the list is read again and it opens
+    reread = []
+    monkeypatch.setattr(audio, "reread_devices", lambda: reread.append(1) or True)
+    opened = []
+
+    def mixer(device):
+        if device and not reread:
+            raise ValueError(f"No output device matching {device!r}")
+        opened.append(device)
+        return ("backend", device)
+    problems = []
+    assert audio.make_backend("Headphones (Maxwell), MME", problems, mixer=mixer) == \
+        ("backend", "Headphones (Maxwell), MME")
+    assert problems == [] and reread == [1]
+
+
+def test_graphics_memory_readout():
+    from pishock_bridge.gpu import VramMonitor
+    m = VramMonitor(reader=lambda: None)
+    assert m.text() == ""
+    m.value = (11469, 12288)
+    assert m.text() == "Graphics memory 11.2 / 12.0 GB (93%)  - nearly full: expect stalls"
+    m.value = (4096, 12288)
+    assert m.text() == "Graphics memory 4.0 / 12.0 GB (33%)"
+    readings = iter([(1, 2), (3, 4)])
+    m = VramMonitor(every_s=0.01, reader=lambda: next(readings, (3, 4)))
+    m.start()
+    import time
+    deadline = time.time() + 2
+    while m.value != (3, 4) and time.time() < deadline:
+        time.sleep(0.01)
+    m.stop()
+    assert m.value == (3, 4)

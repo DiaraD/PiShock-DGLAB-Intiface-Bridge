@@ -100,6 +100,7 @@ class Hub:
         self.session = None            # session.runner.SessionRunner while a session runs
         self._session_watchdog = False
         self._session_published = 0.0
+        self._session_permitted = False
         self._audio_config: dict | None = None
         self._audio_lock = threading.Lock()
 
@@ -215,6 +216,14 @@ class Hub:
         if left_out:
             self.log('Session: left out (hardware missing): '
                      + ', '.join(f'{name} ({why})' for name, why in left_out.items()), source='session')
+        offline = [o.name for o in cfg.outputs if not self.output_connected(o.id)]
+        if offline:
+            note = ("Not connected at the start: " + ", ".join(offline) + ". Anything sent to them won't happen, "
+                    "and your log says so (\"... failed: NAME - not connected\"). Don't promise what can't come.")
+            import dataclasses
+            template = dataclasses.replace(template, notes_for_master=list(template.notes_for_master) + [note])
+            self.log('Session: not connected at the start: ' + ', '.join(offline) + ' (they do nothing until '
+                     'connected)', source='session', level='warn')
         if conductor is None and not (cfg.openwebui_url and cfg.master_model_id and cfg.api_key):
             raise ValueError('Set the Open WebUI address, API key and model on the Settings page')
         for output in cfg.outputs:
@@ -223,9 +232,40 @@ class Hub:
         self.session = runner
         self._session_watchdog = False
         runner.start()
+        self.push()                      # the session's own outputs may now take its levels
         self.log(f'Session started: {template.title}', source='session')
         self.bus.publish('session.state', runner.snapshot())
         return runner.snapshot()
+
+    def _session_channels(self) -> dict:
+        """address -> channels the running session uses (its own permission; ends with the session)."""
+        session = self.session
+        if session is None or session.core.state.value == 'ENDED':
+            return {}
+        out: dict = {}
+        for role in session.cfg.outputs:
+            output = OutputId.parse(role.id)
+            if output.family == 'dglab':
+                out.setdefault(output.device.upper(), set()).add(output.channel)
+        return out
+
+    def output_connected(self, output_id: str) -> bool:
+        """Is the device behind a session output connected right now? (checklist, display, brief)"""
+        output = OutputId.parse(output_id)
+        if output.family == 'pishock':
+            return bool(self.service and getattr(self.service, 'broker', None) and self.service.broker.connected)
+        return self.dg_status.get(output.device.upper()) == 'Connected'
+
+    def _session_pishock_keys(self) -> set:
+        session = self.session
+        if session is None or session.core.state.value == 'ENDED':
+            return set()
+        keys = set()
+        for role in session.cfg.outputs:
+            if role.id.startswith('pishock:'):
+                output = OutputId.parse(role.id)
+                keys.add(output.settings_key)
+        return keys
 
     def session_hotkey(self, name: str) -> dict:
         if self.session is None:
@@ -291,6 +331,8 @@ class Hub:
                      source='session', level='warn')
         elif not (dead or stalled):
             self._session_watchdog = False
+        if ended and getattr(self, '_session_permitted', False):
+            self.push()                  # the session's own permission ends with it
         if now - self._session_published >= 0.5:
             self._session_published = now
             try:
@@ -435,9 +477,20 @@ class Hub:
                             if self.settings.external_allowed(dglab_output(address, ch).settings_key)]
                 if channels:
                     external[address] = channels
-            self.ble_manager.configure_outputs(
-                self.settings.dglab_enabled, self.settings.intiface_url, self.dglab_options(),
-                external=external, pawprint={**self.settings.civet, **self.settings.pawprint})
+            session = self._session_channels()
+            pishock_keys = self._session_pishock_keys()
+            self._session_permitted = bool(session or pishock_keys)
+            if self.service is not None and getattr(self.service, 'controller', None) is not None:
+                self.service.controller.session_keys = pishock_keys
+            try:
+                self.ble_manager.configure_outputs(
+                    self.settings.dglab_enabled, self.settings.intiface_url, self.dglab_options(),
+                    external=external, pawprint={**self.settings.civet, **self.settings.pawprint},
+                    session=session)
+            except TypeError:   # an older manager without session permission
+                self.ble_manager.configure_outputs(
+                    self.settings.dglab_enabled, self.settings.intiface_url, self.dglab_options(),
+                    external=external, pawprint={**self.settings.civet, **self.settings.pawprint})
             if self.server is not None:
                 self.server.reconfigure()
             elif self.settings.api_enabled or self.settings.osc_enabled or self.settings.http_enabled:

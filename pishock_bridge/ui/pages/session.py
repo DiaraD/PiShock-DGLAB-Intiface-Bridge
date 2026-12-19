@@ -70,6 +70,14 @@ class SessionPage(Page):
                  anchor='w').pack(fill='x', pady=(S(12), S(2)))
         self.detail_text = tk.StringVar(value='')
         wrap_label(run.body, textvariable=self.detail_text, fill='x')
+        # Graphics memory: voice and a local AI model share the card; when it is full the PC stalls.
+        from ...gpu import VramMonitor
+        self.vram = VramMonitor()
+        self.vram.start()
+        self.vram_text = tk.StringVar(value='')
+        self.vram_label = ttk.Label(run.body, textvariable=self.vram_text, style='Faint.Card.TLabel')
+        self.vram_label.pack(fill='x')
+        self._show_vram()
         self.result_text = tk.StringVar(value='')
         wrap_label(run.body, textvariable=self.result_text, style='Faint.Card.TLabel', fill='x', pady=(S(4), 0))
         self.screen = tk.Text(run.body, height=9, bg=C.surface2, fg=C.text, font=F.mono, relief='flat',
@@ -164,6 +172,14 @@ class SessionPage(Page):
         entry.pack(side='left')
         entry.bind('<FocusOut>', lambda e: self._save_safeword())
         entry.bind('<Return>', lambda e: self._save_safeword())
+        row = ttk.Frame(rules.body, style='Card.TFrame')
+        row.pack(fill='x', pady=(S(6), 0))
+        ttk.Label(row, text='Default check-in prelude', style='Card.TLabel', width=28).pack(side='left')
+        self.prelude = tk.StringVar(value=saved.get('default_prelude', 'Diara. Press Button 2.'))
+        entry = ttk.Entry(row, textvariable=self.prelude, width=34)
+        entry.pack(side='left')
+        entry.bind('<FocusOut>', lambda e: self._save(default_prelude=self.prelude.get().strip()[:120]))
+        entry.bind('<Return>', lambda e: self._save(default_prelude=self.prelude.get().strip()[:120]))
         row = ttk.Frame(rules.body, style='Card.TFrame')
         row.pack(fill='x', pady=(S(6), 0))
         ttk.Label(row, text='What is said goes to the Master', style='Card.TLabel', width=28).pack(side='left')
@@ -423,6 +439,13 @@ class SessionPage(Page):
     def _on_audio_for_display(self, topic, data):
         if topic == 'hear.level' and self.display is not None and not self.display.closed:
             self.display.mic(float(data.get('db', -90)), bool(data.get('muted')))
+
+    def _show_vram(self):
+        try:
+            self.vram_text.set(self.vram.text())
+            self.app.root.after(5000, self._show_vram)
+        except (tk.TclError, RuntimeError):
+            self.vram.stop()
 
     def refresh_state(self):
         self.show(self.app.hub.session_status())

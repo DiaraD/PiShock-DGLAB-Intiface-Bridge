@@ -68,8 +68,8 @@ class FakeDG:
     def set_auto_connect(self, value): pass
     def shutdown(self, wait=0): pass
 
-    def configure_outputs(self, enabled, url, options, external=None, pawprint=None):
-        self.configured.append({'options': options, 'external': external})
+    def configure_outputs(self, enabled, url, options, external=None, pawprint=None, session=None):
+        self.configured.append({'options': options, 'external': external, 'session': session})
 
     def set_level(self, address, channel, source, level):
         self.managers[address].set_level(channel, source, level)
@@ -1257,3 +1257,35 @@ def test_the_list_of_devices_that_dont_connect_by_themselves_is_checked():
     Settings(dglab_manual=['AA:BB:CC:DD:EE:01']).validate()
     with pytest.raises(ValueError):
         Settings(dglab_manual=['not an address']).validate()
+
+
+
+def test_a_session_channel_keeps_the_sessions_level_but_no_other_external_one():
+    # Found in a test session: the Powerbox showed 5 % and never fired, because session levels were dropped
+    # unless "Allow external control" was ticked. A session now has its own permission on its own channels.
+    from pishock_bridge.dglab_output import opossum_b3
+    client = PawBLE()
+    device = RememberedDevice(OPOSSUM_ADDR, 'Opossum vibration controller (V1)', 'Opossum')
+    manager, _events = _manager(device, client, session={'A'})
+    try:
+        manager.set_level('A', 'session', 10)
+        manager.set_level('A', 'api:1', 20)
+        assert wait_until(lambda: opossum_b3(100, 0) in client.writes, timeout=5)    # the writer runs
+        assert wait_until(lambda: manager.sources['A'] == {'session': 10}, timeout=5)  # API isn't allowed
+        manager.configure_outputs({'A': False, 'B': False}, 'ws://127.0.0.1:9', None, session=set())
+        assert wait_until(lambda: manager.sources['A'] == {}, timeout=5)               # ends with the session
+    finally:
+        manager.shutdown()
+        manager.thread.join(timeout=3)
+
+
+
+def test_a_session_may_pulse_its_own_pishock_mode_only_while_it_runs():
+    from pishock_bridge.controller import Controller
+    settings = Settings(devices=[Shocker(11, 22, "Collar")])
+    controller = Controller(settings, None, lambda *a: None)
+    assert not controller.allowed("11:22", "shock")
+    controller.session_keys = {"11:22:shock"}
+    assert controller.allowed("11:22", "shock") and not controller.allowed("11:22", "vibration")
+    controller.session_keys = set()
+    assert not controller.allowed("11:22", "shock")

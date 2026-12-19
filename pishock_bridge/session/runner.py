@@ -47,6 +47,27 @@ def history_path() -> Path:
     return config_directory() / "session_history.json"
 
 
+def failure_reason(exc: BaseException) -> str:
+    """The Master's four reasons: not connected / refused / no answer (timeout) / device error."""
+    text = str(exc)
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or "timed out" in text.lower():
+        return "no answer (timeout)"
+    if isinstance(exc, ConnectionError) or "not connected" in text.lower() or "not available" in text.lower():
+        return "not connected"
+    if isinstance(exc, (PermissionError, LookupError)):
+        return f"refused: {text[:80]}"
+    return f"device error: {type(exc).__name__}: {text[:80]}"
+
+
+def refusal_reason(text: str) -> str:
+    low = text.lower()
+    if "not connected" in low or "disconnected" in low:
+        return "not connected"
+    if "timeout" in low or "timed out" in low:
+        return "no answer (timeout)"
+    return f"refused: {text[:80]}"
+
+
 class SessionRunner:
     def __init__(self, hub, cfg: SessionConfig, template: Template, conductor=None,
                  clock: Callable[[], float] = time.perf_counter, rng=None, log_path: Path | None = None,
@@ -132,10 +153,18 @@ class SessionRunner:
             "dry_run": self.dry_run,
             "tone": core.tone, "line": core.line, "lines": list(core.lines), "next_game": core.next_game,
             "game_progress": run.progress(now) if run else "",
+            "offline": [o.name for o in self.cfg.outputs if not self._connected(o.id)],
             "game_describe": run.spec.describe if run else "", "game_seconds": run.spec.seconds if run else None,
             "buttons": self._buttons(), "display": list(getattr(self.template, "display", []) or []),
             "screen": [{"who": who, "text": text} for _t, who, text in list(self.transcript)[-12:]],
         }
+
+    def _connected(self, output_id: str) -> bool:
+        check = getattr(self.hub, "output_connected", None)
+        try:
+            return True if check is None else bool(check(output_id))
+        except Exception:
+            return False
 
     def _buttons(self) -> list[dict]:
         """B1..B4 and the civet as the participant needs them: name, connected, held, and what it does now."""
@@ -212,13 +241,22 @@ class SessionRunner:
                 self._do(action)
             except Exception as exc:
                 self._safe_log("error", where=type(action).__name__, error=f"{type(exc).__name__}: {str(exc)[:300]}")
+                if isinstance(action, (SetLevel, Pulse)):
+                    self._failed(action, failure_reason(exc))
+
+    def _failed(self, action, why: str) -> None:
+        what = "pulse" if isinstance(action, Pulse) else "level"
+        self.core.handle(Event("action_failed", {"what": what, "output": self.core.output_name(action.output),
+                                                 "why": why}))
 
     def _do(self, action) -> None:
         hub = self.hub
         if isinstance(action, SetLevel):
             hub.session_level(action.output, action.level)
         elif isinstance(action, Pulse):
-            hub.session_pulse(action.output, action.intensity, action.seconds)
+            future = hub.session_pulse(action.output, action.intensity, action.seconds)
+            if future is not None and hasattr(future, "add_done_callback"):
+                future.add_done_callback(lambda f, a=action: self._pulse_done(a, f))
         elif isinstance(action, Light):
             hub.sensor_light(action.sensor, action.color, action.blink, action.speed or "slow")
         elif isinstance(action, Cue):
@@ -287,6 +325,17 @@ class SessionRunner:
         except Exception:
             pass
 
+    def _pulse_done(self, action, future) -> None:
+        """The PiShock answers later: report a pulse that wasn't sent (from the PiShock thread)."""
+        try:
+            sent, text = future.result()
+            why = None if sent else refusal_reason(str(text))
+        except Exception as exc:
+            why = failure_reason(exc)
+        if why:
+            self.feed_threadsafe(Event("action_failed", {"what": "pulse", "why": why,
+                                                         "output": self.core.output_name(action.output)}))
+
     async def feed(self, event: Event) -> None:
         try:
             self.execute(self.core.handle(event))
@@ -320,8 +369,7 @@ class SessionRunner:
             return Event("sensor", {"sensor": sensor, "connected": False})
         if topic == "hear.text":
             return Event("heard", dict(data))
-        if topic.startswith("hear.") and topic[5:] in WORDS:
-            return Event("heard_word", {"word": topic[5:]})
+        # hear.close/zero/hold: not used any more - the game's words are read from the whole sentence (hear.text)
         if topic == "hear.level":
             return Event("level", dict(data))
         return None

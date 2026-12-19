@@ -151,7 +151,7 @@ class SessionDisplay:
         row.pack(anchor="e", pady=(4, 0))
         self.cuts = self._label(row, "tiny", fg=MUTED, anchor="w")
         self.cuts.pack(side="left", padx=(0, 12))
-        self.mic_text = self._label(row, "tiny", fg=MUTED, anchor="e")
+        self.mic_text = self._label(row, "tiny", fg=MUTED, anchor="e", width=46)    # fixed width: no jumping
         self.mic_text.configure(text="Microphone")
         self.mic_text.pack(side="left", padx=(0, 6))
         self.mic_bar = tk.Canvas(row, bg=PANEL, highlightthickness=0, width=120, height=14)
@@ -219,7 +219,7 @@ class SessionDisplay:
             label.configure(text="" if old is None else f"{TONE_WORDS.get(old.get('tone'), str(old.get('tone', '')).upper())}:"
                                                          f"  {old.get('text', '')}")
         self._show_buttons(snap.get("buttons") or [])
-        self._show_levels(snap.get("levels") or {})
+        self._show_levels(snap.get("levels") or {}, set(snap.get("offline") or ()))
         cuts = snap.get("cuts") or 0
         self.cuts.configure(text=f"Cuts: {cuts}")
         if snap.get("checkin_open"):
@@ -298,7 +298,7 @@ class SessionDisplay:
                                                                    else "NOT CONNECTED"),
                              fg="#000000" if hot else (MUTED if b.get("connected") else OFF))
 
-    def _show_levels(self, levels: dict) -> None:
+    def _show_levels(self, levels: dict, offline: set = frozenset()) -> None:
         """Every output side by side: name and percent above a bar. One row, whatever their number."""
         c = self.levels
         c.delete("all")
@@ -310,7 +310,8 @@ class SessionDisplay:
         for i, (name, level) in enumerate(levels.items()):
             x0, x1 = i * cell, (i + 1) * cell - 16
             c.create_text(x0, 12, text=name, fill=TEXT, anchor="w", font=self.fonts["small"])
-            c.create_text(x1, 12, text=f"{level} %", fill=TEXT, anchor="e", font=self.fonts["small"])
+            c.create_text(x1, 12, text="NOT CONNECTED" if name in offline else f"{level} %",
+                          fill=OFF if name in offline else TEXT, anchor="e", font=self.fonts["small"])
             c.create_rectangle(x0, 30, x1, 48, fill=PANEL, outline="")
             c.create_rectangle(x0, 30, x0 + (x1 - x0) * max(0, min(100, level)) / 100, 48, fill="#f2d27e",
                                outline="")
