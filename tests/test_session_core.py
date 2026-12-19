@@ -57,6 +57,12 @@ def opened(**overrides):
     return core, clock, actions
 
 
+def mic_on(core):
+    """The microphone confirmed for the rest of the test (readings never stop)."""
+    core.mic_confirmed = True
+    core.mic_level_at = float("inf")
+
+
 def press(core, clock, label, hold=0.2):
     out = core.handle(Event("button", {"label": label, "pressed": True}))
     clock.t += hold
@@ -717,6 +723,7 @@ def says(actions):
 
 def test_ask_speaks_the_prelude_then_the_question_and_the_answer_is_a_truth_entry():
     core, clock, _ = opened()
+    mic_on(core)
     reply(core, 'prelude:"Truth now."')
     actions = reply(core, 'tone:tease | ask:"Are you okay?"')
     assert says(actions) == ["Truth now. Are you okay?"]
@@ -726,7 +733,7 @@ def test_ask_speaks_the_prelude_then_the_question_and_the_answer_is_a_truth_entr
     answer = core.handle(Event("heard", {"text": "Yes, I'm fine, honestly."}))
     asks = [a for a in answer if isinstance(a, AskConductor)]
     assert len(asks) == 1 and asks[0].kind == "truth" and core.truth_until is None
-    assert truths(core)[-1] == 'answer (spoken, 4s): "Yes, I\'m fine, honestly."'
+    assert truths(core)[-1] == 'answer (spoken, 4s) to "Are you okay?": "Yes, I\'m fine, honestly."'
     lines = asks[0].line.splitlines()
     assert lines[1].startswith("truth: ") and "asked: \"Are you okay?\"" in lines[1] and "I'm fine" in lines[1]
     assert not any("heard:" in n or "I'm fine" in n for n in notes(core))     # never mixed with heard:
@@ -734,6 +741,7 @@ def test_ask_speaks_the_prelude_then_the_question_and_the_answer_is_a_truth_entr
 
 def test_a_question_already_carrying_the_prelude_is_not_doubled_and_typed_answers_count():
     core, clock, _ = opened()
+    mic_on(core)
     reply(core, 'prelude:"Truth now."')
     assert says(reply(core, 'ask:"Truth now. Still with me?"')) == ["Truth now. Still with me?"]
     answer = core.handle(Event("chat_user", {"text": "yes, still here"}))
@@ -743,6 +751,7 @@ def test_a_question_already_carrying_the_prelude_is_not_doubled_and_typed_answer
 
 def test_an_unanswered_question_becomes_a_checkin_and_a_missed_one_stops():
     core, clock, _ = opened(truth_window_s=30)
+    mic_on(core)
     reply(core, 'prelude:"Truth now."')
     reply(core, 'ask:"Are you okay?"')
     actions = advance(core, clock, 29)
@@ -750,7 +759,7 @@ def test_an_unanswered_question_becomes_a_checkin_and_a_missed_one_stops():
     actions = advance(core, clock, 1.2)
     assert core.truth_until is None and core.checkin_until is not None
     assert kinds(actions).count("Cue") == 1 and says(actions) == ["Truth now.", "Check-in. Press two."]
-    assert truths(core)[-2:] == ["no answer in 30 s: check-in instead", "check-in"]
+    assert truths(core)[-2:] == ["no answer to \"Are you okay?\" in 30 s: check-in instead", "check-in"]
     advance(core, clock, 20.5)
     assert core.state is State.STOPPED and core.stop_reason == "missed check-in"
     assert truths(core)[-1] == "missed check-in"
@@ -758,6 +767,7 @@ def test_an_unanswered_question_becomes_a_checkin_and_a_missed_one_stops():
 
 def test_the_unanswered_questions_checkin_is_answered_with_b2_as_usual():
     core, clock, _ = opened()
+    mic_on(core)
     reply(core, 'ask:"Are you okay?"')
     advance(core, clock, 30.2)
     answered = press(core, clock, "B2", 0.2)
@@ -792,6 +802,7 @@ def test_prelude_is_prepared_silently_and_can_be_cleared():
 
 def test_ask_is_refused_unless_running_and_never_while_another_question_or_a_checkin_is_open():
     core, clock, _ = opened()
+    mic_on(core)
     reply(core, 'ask:"One?"')
     assert says(reply(core, 'ask:"Two?"')) == [] and "ask refused (a question is already open)" in notes(core)
     core.handle(Event("heard", {"text": "fine"}))
@@ -804,6 +815,7 @@ def test_ask_is_refused_unless_running_and_never_while_another_question_or_a_che
 
 def test_safety_is_unchanged_while_a_question_is_open():
     core, clock, _ = opened()
+    mic_on(core)
     reply(core, 'ask:"Are you okay?"')
     core.handle(Event("heard", {"text": "red"}))
     assert core.state is State.STOPPED and core.truth_until is None
@@ -823,6 +835,7 @@ def test_safety_is_unchanged_while_a_question_is_open():
 
 def test_a_scheduled_checkin_waits_for_an_open_question():
     core, clock, _ = opened()
+    mic_on(core)
     clock.t = core.checkin_due - 1
     reply(core, 'ask:"Are you okay?"')
     advance(core, clock, 5)
@@ -834,6 +847,7 @@ def test_a_scheduled_checkin_waits_for_an_open_question():
 
 def test_a_question_pauses_the_games_speech_grading():
     core, clock, _ = opened_full()
+    mic_on(core)
     core.start_game("Report", "test")
     reply(core, 'ask:"Are you okay?"')
     core.handle(Event("heard_word", {"word": "close"}))
@@ -1039,4 +1053,5 @@ def test_without_a_default_prelude_a_checkin_is_the_cue_and_the_instruction():
 
 def test_a_question_does_not_start_with_the_default_checkin_prelude():
     core, clock, _ = opened()                                   # default "Diara. Press Button 2."
+    mic_on(core)
     assert says(reply(core, 'ask:"Are you okay?"')) == ["Are you okay?"]

@@ -101,6 +101,15 @@ class SessionConfig:
     speak_max_words: int = 20          # longer speak lines are only shown (tts is always spoken)
     prepare_max: int = 8               # prepare: lines made per reply (each costs the voice model time)
     checkin_line: str = "Check-in. Press two."   # the bridge's own words at every check-in, after the prelude
+    yesno_line: str = "One press yes, two presses no."          # after every ask:yesno question
+    yesno_unclear_line: str = "Unclear. One press yes, two presses no."
+    yesno_gap_s: float = 1.5           # after a press, wait this long for another before reading the answer
+    card_ready_line: str = "Press two when ready."               # after a card's text (and its rule)
+    card_ready_s: float = 30.0         # a card waits this long for B2 "ready", then starts anyway
+    card_max_words: int = 30           # a card's text is spoken up to this many words, else only shown
+    card_max_s: float = 300.0          # an unmeasured card stands at most this long without a judge:
+    card_defer_s: float = 160.0        # check-ins wait for a card's ready and check up to this long
+    mic_silent_s: float = 5.0          # no microphone readings this long: the microphone is not confirmed
     ooc_stop_line: str = "Stopped. Everything is off. Are you with me?"
     ooc_pause_line: str = "Pause. Everything is off. Press two if you're okay."
 

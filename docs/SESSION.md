@@ -250,9 +250,71 @@ under a new id.
   truth: 04:01 check-in | 04:03 check-in answered in 2.1s | 06:10 asked: "Are you okay?" | 06:14 answer (spoken, 4s): "Yes."
   ```
 
-  Other entries: `missed check-in`, `no answer in 30 s: check-in instead`,
+  Other entries: `missed check-in`, `no answer to "…" in 30 s: check-in instead`,
   `question withdrawn (stopped)`. In the session log (JSONL) they are
   entries of kind `truth`, apart from `heard` and `note`.
+
+- **Yes/no questions:** `ask:yesno "Did you keep your hands flat?"`. After the
+  question the bridge says "One press yes, two presses no." B2 once is yes,
+  twice is no; the bridge waits 1.5 s after a press for another. Three or more
+  presses: "Unclear. One press yes, two presses no." and the question is asked
+  once more; unclear again goes to the Master as unclear. A spoken or typed
+  yes/no answers too. While the question is open, B2 belongs to the answer and
+  never counts toward a pause (B1 still stops). Any answer counts as a check-in.
+  Truth entries: `asked (yes/no): "…"`, `answer (B2): yes to "Did you keep your
+  hands…"`, `answer (spoken): no to "…"`, `answer unclear to "…": asked again`,
+  `answer unclear to "…"`. Open answers: `answer (spoken, 4s) to "…": "…"`.
+
+## The microphone
+
+The microphone counts as **confirmed** once the bridge has heard clear speech
+(confidence 0.4 or more) and only while its readings keep arriving (none for
+5 s: not confirmed any more). Before the session opens, the display asks the
+participant to say "ready". The Master sees `mic=confirmed` or
+`mic=unconfirmed` in every context line, and a note when it changes.
+
+While it is not confirmed the bridge refuses `check:quiet`, `check:words` and
+open `ask:"…"` questions ("refused: microphone not confirmed"); `ask:yesno`
+works on B2. The spoken safeword still stops whenever it is heard, but B1 is
+the stop to count on.
+
+The display shows what was heard last and what it was used for (`Heard: "zero
+zero hold" → game: 3 word(s) counted`, `→ your answer`, `→ too unsure: not
+used`), so a mishearing shows at once.
+
+## Cards
+
+A card is the Master's own task: `card:"Hands flat on your thighs."`, measured
+by a check or scored by the Master.
+
+- **Shown and spoken:** the bridge speaks the card (up to 30 words; longer is
+  shown only), then the check's rule in its own fixed words ("Don't press B2 for
+  30 seconds."), then "Press two when ready." It waits up to 30 s for B2; the
+  Master gets `card ready (B2)` or `card ready (timeout)` at once. The check's
+  clock starts then, after the speech. A check without a card starts once the
+  reply's line has played.
+- **Checks** (at most 120 s): `check:still=B2,30` no press; `check:hold=B2,20`
+  held 20 s, the press starting within 10 s; `check:count=B2,6,30` six presses;
+  `check:quiet=30` nothing heard and no loud sound; `check:words=hold,3,60`;
+  `check:motion=B3,30` no pull. A check ends as soon as its result is certain.
+  The result: `card "Hands flat on your thighs.": pass - check still=b2,30: 30 s
+  kept`, followed by a DECIDE next.
+- **While a card waits for "ready" or its check runs,** its button belongs to it
+  (no pause, no game press), check-ins wait (up to 160 s), and questions are
+  refused. B1 always stops; a stop or pause withdraws the card.
+- **With a game:** `game:Count | card:"Count them for me."` shows the card with
+  the game's rules, and the game's grade is the card's result. A card sent
+  during a game waits for the game to end; a game the Master starts replaces a
+  standing card.
+- **Not measured** (a card without a check): it stands, and the bridge's
+  default games wait, until the Master scores it with `judge:`, the phase ends,
+  or 300 s pass.
+- **judge:pass "reason" | judge:miss "reason"** scores the running card, or the
+  last card of the current phase, or else the latest answer in this phase. It
+  never reaches into an earlier phase, and **a measured result stands**: a
+  judge: on a measured card is refused. The note says what it rests on:
+  `judged miss: card "…" "reason" (from Diara's answer)` when an answer came
+  after the card. A "no" is never turned into a miss by the bridge.
 
 ## The 30-minute template
 
@@ -277,7 +339,7 @@ TONE, N and Name are placeholders for a real value.
 
 ```
 tone:praise|scold|tease|command|neutral|cold|flat|playful
-speak "line"  (or say "line")         spoken if 12 words or fewer; longer lines are only shown
+speak "line"  (or say "line")         spoken if 20 words or fewer; longer lines are only shown
 tts "line"                            always spoken, whatever its length (up to 400 characters)
 level:30 | level:up | level:down | level:+5 | level:-5   every level output (5 % steps, clamped)
 level:estim=30,vibe=+10               per output or group (estim = estim-a and estim-b)
@@ -290,6 +352,11 @@ prepare:TONE "line"                   made now, silently, played at once later
                                       e.g. prepare:scold "There's the pull."
 voice:name
 ask:"question"                        a truth-channel question (see Check-ins and the truth channel)
+ask:yesno "question"                  answered on B2: once yes, twice no
+card:"text"                           the Master's own task (see Cards)
+check:still=B2,30 | check:hold=B2,20 | check:count=B2,6,30
+check:quiet=30 | check:words=hold,3,60 | check:motion=B3,30
+judge:pass "reason" | judge:miss "reason"
 prelude:"phrase" | prelude:off        the phrase that starts every check-in and question
 stop:confirm | stop:now
 ```

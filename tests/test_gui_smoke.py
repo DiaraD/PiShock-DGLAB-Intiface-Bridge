@@ -847,6 +847,30 @@ def test_session_display_shows_what_to_do_the_tone_word_the_line_and_the_buttons
         assert 'Press B2 when you are ready' in display.todo.cget('text')
         display.mic(-35.0)
         assert display.mic_text.cget('text') == 'Microphone -35 dB'
+        # step 2: cards, yes/no questions, what was heard, the microphone check before opening
+        assert 'Say "ready"' in display.todo.cget('text')
+        display.show({**base, 'state': 'SETUP', 'game': None, 'mic_confirmed': True})
+        assert display.todo.cget('text').startswith('Microphone OK.')
+        card = {'text': 'Hands flat.', 'state': 'ready', 'rule': "Don't press B2 for 30 seconds.", 'progress': '',
+                'left_s': None, 'game': None, 'result': None}
+        display.show({**base, 'game': None, 'card': card})
+        text = display.todo.cget('text')
+        assert 'Hands flat.' in text and "Don't press B2" in text and 'PRESS B2 WHEN READY' in text
+        display.show({**base, 'game': None, 'card': {**card, 'state': 'checking', 'left_s': 12,
+                                                     'progress': '12 s left'}})
+        assert display.todo.cget('text').startswith('CARD   00:12 left')
+        display.show({**base, 'game': None, 'card': {**card, 'state': 'done',
+                                                     'result': {'result': 'pass', 'why': '30 s kept'}}})
+        assert display.todo.cget('text') == 'CARD: PASS\n30 s kept'
+        display.show({**base, 'card': {**card, 'state': 'game', 'text': 'Count them for me.'}})
+        assert 'Press B2 exactly 12 times.' in display.todo.cget('text') and 'Count them' in display.todo.cget('text')
+        display.show({**base, 'question_open': 'Did you move?', 'yesno': True, 'yesno_presses': 1,
+                      'heard': {'text': 'yes', 'how': 'answer: yes'}})
+        text = display.todo.cget('text')
+        assert 'Did you move?' in text and 'B2 once = YES, twice = NO' in text and 'pressed 1' in text
+        assert display.heard.cget('text') == 'Heard: "yes"  →  answer: yes'
+        display.show({**base, 'mic_confirmed': False})
+        assert display.heard.cget('text') == 'Microphone not confirmed: answer on B2'
     finally:
         display.close()
     assert display.closed

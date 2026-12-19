@@ -152,8 +152,28 @@ placeholders for a real value:
                                                     the question; the participant answers aloud or types within
                                                     {cfg.truth_window_s:g} s, and the answer comes back on your truth: line. No
                                                     answer in time: an ordinary check-in follows (B2, or
-                                                    everything stops). Only while RUNNING, and not while a
-                                                    check-in or another question is open
+                                                    everything stops). Only while RUNNING with mic=confirmed,
+                                                    and not while a check-in, another question, or a card's
+                                                    ready wait or check is open
+  ask:yesno "question"                              a yes/no question, answered on B2 (once yes, twice no) or a
+                                                    spoken yes/no. The bridge adds "{cfg.yesno_line}" itself.
+                                                    Three or more presses: unclear, asked once more. The answer
+                                                    counts as a check-in. Use it to check rules no sensor sees
+  card:"text"                                       your own task, up to {cfg.card_max_words} words spoken (longer: shown only).
+                                                    The bridge speaks it, then the check's rule, then
+                                                    "{cfg.card_ready_line}", and waits up to {cfg.card_ready_s:g} s for B2 (your log:
+                                                    "card ready (B2)" or "(timeout)"). With game:Name in the
+                                                    same reply it goes with the game, and the game grades it.
+                                                    A card during a game waits for the game to end
+  check:still=B2,30 | check:hold=B2,20 | check:count=B2,6,30 | check:quiet=30
+  check:words=hold,3,60 | check:motion=B3,30        how the bridge measures the card (no press for 30 s; hold
+                                                    20 s, starting within 10 s; 6 presses in 30 s; nothing heard
+                                                    for 30 s; say "hold" 3 times in 60 s; B3 not pulled for 30 s).
+                                                    At most 120 s. Without card: starts after your line. Result:
+                                                    'card "...": pass - check ...: why', and a DECIDE next
+  judge:pass "reason" | judge:miss "reason"         score a card with no check, or the latest answer, from the
+                                                    participant's answer (ask:yesno first). Only within the
+                                                    current phase. A measured result stands: judge: can't change it
   prelude:"phrase" | prelude:off                    the phrase that starts every check-in and question; a voice
                                                     line, never a trigger and never an instruction: after it the
                                                     bridge always says "{cfg.checkin_line}" itself
@@ -189,6 +209,11 @@ Outputs (the bridge clamps everything to these ceilings):
 {outputs}
 {pulse_text(cfg)}
 Buttons: {buttons}. B1 is the participant's stop: it always stops everything, at once, without you.
+Whatever the position or prop, B1 stays in the participant's hand or within reach. If a task would make
+that hard, the task is wrong: change the task, never the rule.
+Microphone: "mic=confirmed" in your context line means the bridge has heard clear speech and is still
+getting readings. While it says "mic=unconfirmed": no spoken safeword, no spoken answers, no spoken
+continue; check:quiet, check:words and open ask:"..." are refused. Use ask:yesno, answered on B2.
 Safety is not yours to run and never part of a game: B1, the spoken safeword, a stop word typed here,
 a missed check-in or a lost button stop everything; bursts pause. You can stop or pause; you can never
 resume. Only the participant resumes, in his own words.

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — step 2: cards, checks and yes/no answers
+
+- **Cards:** `card:"text"`, the Master's own task. The bridge speaks it, then the rule in its own fixed words, then "Press two when ready.", and waits for B2. Measured by `check:` (still, hold, count, quiet, words, motion) or, without a check, scored by the Master with `judge:pass|miss "reason"`. A measured result stands; judge: never reaches into an earlier phase.
+- **Yes/no on B2:** `ask:yesno "question"`: once yes, twice no; three or more presses are unclear and asked once more. While it's open, B2 never counts toward a pause. An answer counts as a check-in. Typing is no longer needed for answers.
+- **Microphone confirmation:** confirmed once clear speech is heard (the display asks for "ready" before opening), lost when readings stop. While it isn't, the bridge refuses quiet/words checks and open questions. Every context line says `mic=confirmed` or `mic=unconfirmed`.
+- **The display shows what was heard** and what it was used for, the card with its countdown and result, and yes/no questions.
+- **The brief:** B1 stays within reach whatever the position or prop; the microphone rule; the new commands.
+- **Answers name their question** on the truth: line (`answer (B2): yes to "Did you hold it…"`).
+- Fix: a card sent with a game no longer disappears when that game replaces a running game of the same name.
+
 ## Unreleased — second test session: step 1 fixes
 
 - **The Powerbox never fired in a session** unless *Allow external control* was on: the session's levels were dropped. A running session now drives its own DG-LAB channels and PiShock mode; nothing else gets through on them, and the permission ends with the session.

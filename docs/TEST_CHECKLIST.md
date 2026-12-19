@@ -101,6 +101,14 @@ Everything below has passed the automated tests with stand-in devices. None of i
 - [ ] Switch your headset on after the bridge has started; Voice page, *Refresh devices*: it appears under *Sound to* and *Listen with*.
 - [ ] The Session page shows *Graphics memory … GB*; with Chatterbox and the AI model loaded, check it stays below "nearly full".
 
+### Cards and yes/no answers (step 2)
+
+- [ ] Before opening, with the microphone on, say "ready": the display says "Microphone OK." With it off, the display says "Microphone not confirmed: answer on B2".
+- [ ] Dry run: when the Master asks "Are you doing okay?", press B2 once: the display shows the question with "B2 once = YES, twice = NO", and the Session page's Master message has `answer (B2): yes to "Are you doing okay?"`. Again with two presses: no. Three quick presses: "Unclear…" and it asks once more. No pause in any of these.
+- [ ] Dry run: the card "Hands flat on your thighs. Stay still." is spoken, then "Don't press B2 for 20 seconds.", then "Press two when ready." The display flashes PRESS B2 WHEN READY. Press B2, then keep off it: the display counts down and shows CARD: PASS. Next time, press during the count: CARD: MISS at once.
+- [ ] B1 during a card: everything stops, and the card is withdrawn.
+- [ ] Say something while a card or question is not open: *Heard:* on the display shows your words and "to the Master".
+
 ## What to send back
 
 For anything that failed: what you did, what happened, and the matching lines from the Activity log (*Copy* button, or `bridge.log` via *Settings → Open folder*). The log never contains your API key or token.

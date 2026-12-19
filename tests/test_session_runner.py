@@ -408,3 +408,28 @@ def test_outputs_not_connected_at_the_start_are_named_in_the_brief_and_on_the_di
         assert not set(vibes) & set(shub.session_status()["offline"])
     finally:
         beats.stop.set()
+
+
+def test_the_snapshot_carries_the_card_the_yes_no_question_and_what_was_heard(shub):
+    from pishock_bridge.session.actions import Event
+    configure(shub)
+    beats = Heartbeats(shub)
+    try:
+        shub.start_session(conductor=FakeConductor())
+        runner = shub.session
+        runner.feed_threadsafe(Event("heard", {"text": "ready", "confidence": 0.9}))
+        runner.feed_threadsafe(Event("level", {"db": -50}))
+        assert wait_until(lambda: runner.snapshot()["mic_confirmed"])
+        assert runner.snapshot()["heard"] == {"text": "ready", "how": "not used (waiting to open)"}
+        time.sleep(0.3)
+        press(shub, 2)
+        press(shub, 2, False)
+        assert wait_until(lambda: runner.snapshot()["state"] == "RUNNING")
+        runner.feed_threadsafe(Event("conductor_reply", {"text": 'card:"Hands flat." | check:still=B2,30'}))
+        assert wait_until(lambda: (runner.snapshot()["card"] or {}).get("state") == "ready")
+        snap = runner.snapshot()
+        assert snap["card"]["rule"] == "Don't press B2 for 30 seconds."
+        b2 = next(b for b in snap["buttons"] if b["label"] == "B2")
+        assert b2["role"] == "PRESS NOW: ready for the card"
+    finally:
+        beats.stop.set()

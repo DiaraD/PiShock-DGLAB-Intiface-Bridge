@@ -155,9 +155,40 @@ class SessionRunner:
             "game_progress": run.progress(now) if run else "",
             "offline": [o.name for o in self.cfg.outputs if not self._connected(o.id)],
             "game_describe": run.spec.describe if run else "", "game_seconds": run.spec.seconds if run else None,
+            "card": self._card(now),
+            "yesno": bool(core.truth_yesno and core.truth_until is not None),
+            "yesno_presses": len(core.yesno_presses),
+            "mic_confirmed": core.mic_confirmed,
+            "heard": ({"text": core.heard_last["text"], "how": core.heard_last["how"]}
+                      if core.heard_last and now - core.heard_last["at"] < 15 else None),
             "buttons": self._buttons(), "display": list(getattr(self.template, "display", []) or []),
             "screen": [{"who": who, "text": text} for _t, who, text in list(self.transcript)[-12:]],
         }
+
+    def _card(self, now: float) -> dict | None:
+        """The card for the display: while it stands, and its result for a few seconds after."""
+        card = self.core.card
+        if card is None:
+            return None
+        if card.ended and not (card.result and card.ended_at is not None and now - card.ended_at < 8):
+            return None
+        if card.ended:
+            state = "done"
+        elif card.ready_until is not None:
+            state = "ready"
+        elif card.game:
+            state = "game"
+        elif card.run is not None:
+            state = "checking"
+        else:
+            state = "standing"
+        run = card.run
+        return {"text": card.text, "state": state, "game": card.game,
+                "rule": card.check.rule() if card.check else "",
+                "progress": run.progress(now) if run is not None else "",
+                "left_s": (max(0, round(run.ends_at - now)) if run is not None and run.result is None
+                           and now >= run.starts_at and run.spec.kind != "hold" else None),
+                "result": dict(card.result) if card.result else None}
 
     def _connected(self, output_id: str) -> bool:
         check = getattr(self.hub, "output_connected", None)
@@ -181,8 +212,16 @@ class SessionRunner:
             if label == "B1":
                 role = "STOP. Always."
             elif label == "B2":
+                card = core._card_owns("B2") if state is State.RUNNING else None
                 if core.checkin_until is not None:
                     role = "PRESS NOW: check-in"
+                elif core.truth_yesno and core.truth_until is not None:
+                    role = "PRESS NOW: once = yes, twice = no"
+                elif card is not None and card.ready_until is not None:
+                    role = "PRESS NOW: ready for the card"
+                elif card is not None and card.run is not None:
+                    role = {"still": "DON'T PRESS (card)", "hold": "HOLD (card)",
+                            "count": "PRESS (card)"}.get(card.run.spec.kind, "card")
                 elif state is State.SETUP:
                     role = "press to open the session"
                 elif state is State.PAUSED:
@@ -191,6 +230,8 @@ class SessionRunner:
                     role = f"press: {run.spec.name}"
                 else:
                     role = "answers check-ins"
+            elif label in ("B3", "B4") and state is State.RUNNING and core._card_owns(label) is not None:
+                role = "DON'T PULL (card)"
             elif label in ("B3", "B4"):
                 role = f"PULL: {run.spec.name}" if run is not None and run.spec.pulls else "don't pull now (it pauses)"
             else:

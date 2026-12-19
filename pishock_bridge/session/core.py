@@ -22,7 +22,14 @@ Rules that never depend on the Master (the model):
   by any phrase; one left unanswered for its window becomes an ordinary
   check-in. Check-ins and questions start with the Master's prelude (a voice
   line, never a trigger). Their answers are "truth" entries, kept apart from
-  what is merely heard.
+  what is merely heard. ask:yesno is answered on B2 (once yes, twice no); while
+  it is open B2 belongs to the answer and never counts toward a pause.
+* Cards (cards.py): the Master's own tasks. A check the bridge measures
+  stands; judge: scores only what isn't measured, within the current phase.
+  While a card waits for "ready" or its check runs, its button belongs to it.
+* The microphone counts as confirmed only once the bridge has heard clear
+  speech, and only while readings keep arriving. Until then the checks and
+  questions that need it are refused.
 """
 from __future__ import annotations
 
@@ -35,6 +42,7 @@ from enum import Enum
 from typing import Callable
 
 from . import wire
+from .cards import NEEDS_MIC, Card, CheckRun, parse_check, short
 from .actions import (Alert, AskConductor, Countdown, Cue, Event, GameNote, Light, Metronome, Post, Prepare,
                       Pulse, Say, SetLevel, StopAll, Voice)
 from .commands import Command, parse_reply
@@ -102,6 +110,15 @@ class StateCore:
         self.truth_question: str | None = None     # ask: open question
         self.truth_until: float | None = None
         self.truth_opened_at: float | None = None
+        self.truth_yesno = False                   # the open question is answered on B2
+        self.yesno_presses: list[float] = []
+        self.yesno_retries = 0
+        self.last_answer: dict | None = None       # the latest answer, for judge: when no card is there
+        self.card: Card | None = None              # the current card, or the last one
+        self.pending_card: Card | None = None      # waits for the running game to end
+        self.mic_confirmed = False                 # heard clear speech, and readings still arrive
+        self.mic_level_at = -math.inf
+        self.heard_last: dict | None = None        # for the display: what was heard and what it was used for
         self.game_window_until = 0.0
         self.grace_until = 0.0              # just after a game: late presses don't count toward a B2 burst
         self.pending_game: tuple[str, float] | None = None   # game:X in a reply that also speaks: starts after it
@@ -162,7 +179,20 @@ class StateCore:
     def _withdraw_truth(self, why: str) -> None:
         if self.truth_until is not None:
             self.truth(f"question withdrawn ({why})", question=self.truth_question)
+        self._close_truth()
+
+    def _close_truth(self) -> None:
         self.truth_question = self.truth_until = self.truth_opened_at = None
+        self.truth_yesno = False
+        self.yesno_presses = []
+        self.yesno_retries = 0
+
+    def _withdraw_card(self, why: str) -> None:
+        self.pending_card = None
+        card = self.card
+        if card is not None and not card.ended:
+            card.ended = True
+            self.note(f'card "{card.short()}" withdrawn ({why})')
 
     def _fmt(self, template: str, reason: str) -> str:
         return template.format(reason=reason, cont=self.cfg.continue_word, end=self.cfg.end_word)
@@ -208,6 +238,7 @@ class StateCore:
             self.log.write("stop_repeat", reason=reason)
             return actions
         self._withdraw_truth("stopped")
+        self._withdraw_card("stopped")
         self.pending_game = None
         self.state = State.STOPPED
         self.stopped_since = self.now()
@@ -226,6 +257,7 @@ class StateCore:
         if self.state is not State.RUNNING:
             return []
         self._withdraw_truth("paused")
+        self._withdraw_card("paused")
         self.pending_game = None
         self.state = State.PAUSED
         self._zero_levels()
@@ -287,6 +319,7 @@ class StateCore:
         if self.state is State.ENDED:
             return []
         self._withdraw_truth("ended")
+        self._withdraw_card("ended")
         self.state = State.ENDED
         self.ended_at = self.now()
         self._end_game(silent=True)
@@ -304,6 +337,8 @@ class StateCore:
             self.note(f"unknown game {name!r} ({source})")
             return []
         actions = self._end_game(silent=True) if self.game_run else []
+        if self.card is not None and not self.card.ended and self.card.game != spec.name:
+            self._withdraw_card(f"game {spec.name} started")
         now = self.now()
         run = GameRun(spec, now, self.history.get(spec.name))
         self.game_run, self.game = run, spec.name
@@ -333,11 +368,18 @@ class StateCore:
         for label in ("B3", "B4"):
             if self.permission.get(label) == run.ends_at:
                 self.permission.pop(label, None)
+        card = self.card if (self.card is not None and not self.card.ended and self.card.game == run.spec.name
+                             and self.card.made_at <= run.armed_at) else None   # not one made for a newer run
         if silent:
             self.note(f"game {run.spec.name} stopped early")
+            if card is not None:
+                self._withdraw_card(f"game {run.spec.name} stopped")
             return [Metronome(0, 0)] if run.spec.metronome_bpm else []
         result = run.result()
         self.results.append(result)
+        if card is not None:                # the game's grade is the card's measured result
+            card.result, card.ended = {"what": "card", "card": card.short(), "by": "measured",
+                                       "result": result.get("grade", "none")}, True
         if run.spec.grade == "race":
             self.history[run.spec.name] = max(self.history.get(run.spec.name, 0), len(run.presses))
         self.note("result: " + GameRun.summary(result))
@@ -367,6 +409,10 @@ class StateCore:
         phase = self.template.phase_at(minutes)
         if phase.id == self.phase_id:
             return []
+        card = self.card
+        if card is not None and not card.ended and not card.measured and card.ready_until is None:
+            card.ended = True
+            self.note(f'card "{card.short()}" ended at the phase change without a result')
         self.phase_id = phase.id
         self.phase = phase.id
         self.note(f"phase {phase.id}: {phase.title}")
@@ -414,6 +460,16 @@ class StateCore:
             self.press_t[label] = now
             if label == "B2" and self.state is State.SETUP:
                 return self.open("B2 pressed")
+            if self.state is State.RUNNING:
+                if label == "B2" and self.truth_yesno:
+                    return []                   # the answer is read from the releases
+                owned = self._card_owns(label)
+                if owned is not None:
+                    if owned.run is not None:
+                        result = owned.run.press(label, now)
+                        if result:
+                            return self._card_result(owned, result)
+                    return []                   # the card's button: not a game press, pull or burst
             run = self.game_run
             if label == "B2" and run is not None and run.spec.b2 and self.state is State.RUNNING:
                 run.press(now)
@@ -430,9 +486,24 @@ class StateCore:
             return []
         self.pressed[label] = False
         duration = now - self.press_t.get(label, now)
+        valid = duration <= self.cfg.valid_press_max_s
+        if self.state is State.RUNNING:
+            owned = self._card_owns(label)
+            if owned is not None:
+                if owned.run is not None:
+                    result = owned.run.release(label, now)
+                    return self._card_result(owned, result) if result else []
+                if owned.ready_until is not None and valid:
+                    return self._card_ready("B2")
+                return []
+            if label == "B2" and self.truth_yesno:
+                if valid:
+                    self.yesno_presses.append(now)
+                else:
+                    self.note(f"B2 held {duration:.1f}s: not an answer")
+                return []
         if label != "B2":
             return []
-        valid = duration <= self.cfg.valid_press_max_s
         if self.checkin_until is not None and self.state in (State.RUNNING, State.PAUSED):
             if not valid:
                 self.note(f"B2 held {duration:.1f}s: not a check-in answer")
@@ -533,6 +604,12 @@ class StateCore:
                 return self.end("participant ended it")
             return self.resume(text)
         if self.state is State.RUNNING and self.truth_until is not None:
+            if self.truth_yesno:
+                answer = self._yes_or_no(text)
+                if answer is not None:
+                    return self._yesno_answer(answer, "typed")
+                self.note(f"participant typed: {text[:120]}")
+                return []
             return self._truth_answer(text, "typed")
         if self.state is State.RUNNING:
             self.note(f"participant typed: {text[:120]}")
@@ -548,21 +625,49 @@ class StateCore:
             return []
         confidence = data.get("confidence")
         self.log.write("heard", text=text[:500], confidence=confidence)
+        self.mic_level_at = max(self.mic_level_at, self.now())
+        heard = self.heard_last = {"text": text[:200], "at": self.now(), "how": ""}
         if self._has_stop_word(text, self.cfg.spoken_stop_words):
+            heard["how"] = "safeword: stop"
             return self.stop("safeword spoken")     # whatever the confidence: a false stop is the safe mistake
         if confidence is not None and float(confidence) < self.cfg.min_confidence:
+            heard["how"] = "too unsure: not used"
             self.log.write("heard_unsure", text=text[:200], confidence=confidence)
             return []                               # too unsure to act on (noise, mumbling)
+        if not self.mic_confirmed and self.state is not State.ENDED:
+            self.mic_confirmed = True
+            self.note(f'microphone confirmed (heard "{text[:40]}")')
         if self.state is State.RUNNING and self.truth_until is not None:
+            if self.truth_yesno:
+                answer = self._yes_or_no(text)
+                if answer is None:
+                    heard["how"] = "not yes or no: answer on B2"
+                    return []
+                heard["how"] = f"answer: {answer}"
+                return self._yesno_answer(answer, "spoken")
+            heard["how"] = "your answer"
             return self._truth_answer(text, "spoken")
-        if self.state is not State.RUNNING or not self.cfg.heard_to_master:
+        if self.state is not State.RUNNING:
+            heard["how"] = "not used (" + ("waiting to open" if self.state is State.SETUP
+                                           else self.state.value.lower()) + ")"
+            return []
+        card = self.card
+        if card is not None and card.run is not None and card.run.live(self.now()) and \
+                card.run.spec.kind in NEEDS_MIC:
+            heard["how"] = "the card's check"
+            result = card.run.heard(self.now(), text)
+            return self._card_result(card, result) if result else []
+        if not self.cfg.heard_to_master:
+            heard["how"] = "not passed on"
             return []
         if self.game_run is not None and self.game_run.live(self.now()):
             # during a game only its words count, each one in the sentence ("zero zero hold" is three)
-            for word in re.findall(r"[a-z']+", text.lower()):
-                if self.game_run.word(self.now(), word):
-                    self.note(f"said {word}")
+            counted = [w for w in re.findall(r"[a-z']+", text.lower()) if self.game_run.word(self.now(), w)]
+            for word in counted:
+                self.note(f"said {word}")
+            heard["how"] = f"game: {len(counted)} word(s) counted"
             return []
+        heard["how"] = "to the Master"
         self.note(f'heard: "{text[:self.cfg.heard_max_chars]}"')
         return []
 
@@ -577,6 +682,12 @@ class StateCore:
         return []
 
     def _on_level(self, data: dict) -> list:
+        self.mic_level_at = self.now()
+        card = self.card
+        if card is not None and card.run is not None and self.state is State.RUNNING:
+            result = card.run.level(self.now(), float(data.get("db", -90)), bool(data.get("muted")))
+            if result:
+                return self._card_result(card, result)
         run = self.game_run
         if (run is not None and run.spec.grade == "quiet" and self.state is State.RUNNING
                 and self.truth_until is None):
@@ -634,6 +745,10 @@ class StateCore:
                 self.log.write("refused", why=f"state {self.state.value}", device=cmd.device, level=cmd.level)
             if cmd.ask:
                 self.note(f"ask refused (state {self.state.value})")
+            if cmd.card or cmd.check:
+                self.note(f"card refused (state {self.state.value})")
+            if cmd.judge:
+                self.note(f"judge refused (state {self.state.value})")
             if self.state is State.SETUP and cmd.text and "no grammar" not in cmd.unknown:
                 actions += self._speech(cmd)
             elif self.state in (State.STOPPED, State.PAUSED) and cmd.text and "no grammar" not in cmd.unknown:
@@ -664,13 +779,18 @@ class StateCore:
             self.note(f"metronome {cmd.metronome}")
         if cmd.countdown:
             actions.append(Countdown(cmd.countdown))
-        if cmd.game:
-            speaks = (cmd.text and "no grammar" not in cmd.unknown
+        speaks = bool(cmd.text and "no grammar" not in cmd.unknown
                       and (cmd.force_tts or len(cmd.text.split()) <= self.cfg.speak_max_words))
-            if speaks:
+        line_words = len(cmd.text.split()) if speaks else 0
+        game_card = bool(cmd.game and cmd.card and self.template is not None and self.template.game(cmd.game))
+        if cmd.game and cmd.check:
+            self.note("check ignored: a game was started in the same reply (the game's grade is the result)")
+        if cmd.game:
+            words = line_words + (self._card_words(cmd.card) if game_card else 0)
+            if words:
                 # The line and the game's countdown share one voice: start the game once the line has had time
                 # to play, so the count and the clock line up (a test session had Zero 4.7 s off).
-                at = self.now() + self.cfg.line_lead_s + self.cfg.line_seconds_per_word * len(cmd.text.split())
+                at = self.now() + self.cfg.line_lead_s + self.cfg.line_seconds_per_word * words
                 self.pending_game = (cmd.game, at)
                 self.rest_until = max(self.rest_until, at)
                 self.note(f"game {cmd.game} starts after your line")
@@ -678,13 +798,177 @@ class StateCore:
                 actions += self.start_game(cmd.game, "Master")
         if cmd.text and "no grammar" not in cmd.unknown:
             actions += self._speech(cmd)
+        if game_card:
+            actions += self._game_card(cmd.card, cmd.game)
+        elif cmd.card or (cmd.check and not cmd.game):
+            actions += self._new_card(cmd.card or "", cmd.check, line_words)
+        if cmd.judge:
+            self._judge(*cmd.judge)
         if cmd.ask:
-            actions += self._ask_truth(cmd.ask)
+            actions += self._ask_truth(cmd.ask, cmd.ask_yesno)
         return actions
 
+    # ------------------------------------------------------------ cards
+    def _card_words(self, text: str | None) -> int:
+        n = len((text or "").split())
+        return n if n <= self.cfg.card_max_words else 0
+
+    def _card_owns(self, label: str) -> Card | None:
+        """The card whose button this is right now: waiting for B2 "ready", or its check about to run or
+        running on that button."""
+        card = self.card
+        if card is None or card.ended:
+            return None
+        if card.ready_until is not None:
+            return card if label == "B2" else None
+        if card.run is not None and card.run.result is None and card.run.spec.label == label:
+            return card
+        return None
+
+    def _card_busy(self) -> bool:
+        """Waiting for "ready" or measuring: check-ins and questions wait, B2 belongs to it."""
+        card = self.card
+        return card is not None and not card.ended and (
+            card.ready_until is not None or (card.run is not None and card.run.result is None))
+
+    def _card_standing(self) -> bool:
+        card = self.card
+        return card is not None and not card.ended and card.result is None
+
+    def _card_says(self, card: Card, extra_words: int, rule: bool) -> list:
+        """The card's text (in the Master's tone, if short enough), then the bridge's own fixed lines."""
+        lines: list = []
+        words = extra_words
+        if card.text:
+            if len(card.text.split()) <= self.cfg.card_max_words:
+                lines.append(Say(card.text, self.tone))
+                words += len(card.text.split())
+            else:
+                self.note(f"card too long to speak ({len(card.text.split())} words, at most "
+                          f"{self.cfg.card_max_words}): shown only")
+        if rule and card.check is not None:
+            lines.append(Say(card.check.rule(), "neutral", ooc=True))
+            words += len(card.check.rule().split())
+        if rule and card.text:
+            lines.append(Say(self.cfg.card_ready_line, "neutral", ooc=True))
+            words += len(self.cfg.card_ready_line.split())
+        card.speech_until = self.now() + (self.cfg.line_lead_s + self.cfg.line_seconds_per_word * words
+                                          if words else 0)
+        return lines
+
+    def _game_card(self, text: str, game: str) -> list:
+        """card: with game: in one reply - the card goes with the game's rules, and the game grades it."""
+        if self._card_standing():
+            self._withdraw_card("replaced")
+        card = Card(text, self.phase_id, self.now(), game=self.template.game(game).name)
+        self.card = card
+        self.note(f'card "{card.short()}" shown with game {card.game}')
+        return self._card_says(card, 0, rule=False) + [Post(f"[bridge] Card ({card.game}): {text}")]
+
+    def _new_card(self, text: str, check_text: str | None, line_words: int) -> list:
+        check = parse_check(check_text) if check_text else None
+        if check_text and check is None:
+            self.note(f"check refused: {check_text!r} is not a valid check")
+            if not text:
+                return []
+        if check is not None and check.kind in NEEDS_MIC and not self.mic_confirmed:
+            self.note(f"card refused: microphone not confirmed (check:{check.raw})")
+            return []
+        if check is not None and check.kind not in NEEDS_MIC and not self.cfg.buttons.get(check.label):
+            self.note(f"card refused: {check.label} is not set up (check:{check.raw})")
+            return []
+        if self._card_standing() or self.pending_card is not None:
+            self._withdraw_card("replaced")
+        card = Card(text, self.phase_id, self.now(), check=check)
+        if self.game_run is not None:
+            self.pending_card = card
+            self.note(f'card "{card.short()}" waits for game {self.game_run.spec.name} to end')
+            return []
+        return self._start_card(card, line_words)
+
+    def _start_card(self, card: Card, extra_words: int = 0) -> list:
+        self.card = card
+        card.made_at = self.now()
+        actions = self._card_says(card, extra_words, rule=True)
+        if card.text:
+            card.ready_until = max(card.speech_until, self.now()) + self.cfg.card_ready_s
+        elif card.check is not None:
+            card.run = CheckRun(card.check, max(card.speech_until, self.now()),
+                                held=bool(self.held.get(card.check.label)))
+        what = (f"check {card.check.raw}" if card.check else "not measured: judge it")
+        self.note(f'card "{card.short()}" shown ({what})' + ("; waiting for B2 ready" if card.text else ""))
+        post = " ".join(x for x in (card.text, card.check.rule() if card.check else "",
+                                    "Press B2 when ready." if card.text else "") if x)
+        return actions + [Post(f"[bridge] Card: {post}")]
+
+    def _card_ready(self, how: str) -> list:
+        card = self.card
+        if card is None or card.ready_until is None:
+            return []
+        card.ready_until = None
+        card.made_at = self.now()            # an unmeasured card stands from here
+        if card.check is not None:
+            card.run = CheckRun(card.check, max(card.speech_until, self.now()),
+                                held=bool(self.held.get(card.check.label)))
+        self.note(f"card ready ({how})")
+        return self.ask("update", "INFO")
+
+    def _card_result(self, card: Card, result: dict) -> list:
+        card.result = {"what": "card", "card": card.short(), "by": "measured", **result}
+        card.ended, card.ended_at = True, self.now()
+        self.results.append(dict(card.result))
+        self.note(f'card "{card.short()}": {result["result"]} - check {result["check"]}: {result["why"]}')
+        self.rest_until = self.now() + (self.template.rest_s if self.template else 0)
+        return self.ask("card_done", "DECIDE next")
+
+    def _judge(self, verdict: str, reason: str) -> None:
+        """judge:pass|miss "reason": the running card, else the last card of THIS phase, else the latest answer
+        in this phase. A measured result stands; nothing from an earlier phase is ever scored again."""
+        now = self.now()
+        card = self.card if (self.card is not None and self.card.phase == self.phase_id) else None
+        answer = self.last_answer if (self.last_answer is not None and self.last_answer["phase"] == self.phase_id
+                                      and not self.last_answer.get("judged")) else None
+        why = f' "{reason}"' if reason else ""
+        if card is not None and card.ready_until is None and not card.measured and card.result is None:
+            from_answer = answer is not None and answer["at"] >= card.made_at - 0.001
+            basis = "from Diara's answer" if from_answer else "the Master's own judgement"
+            card.result = {"what": "card", "card": card.short(), "result": verdict, "why": reason,
+                           "by": "Master", "basis": basis}
+            card.ended, card.ended_at = True, now
+            if from_answer:
+                answer["judged"] = True
+            self.results.append(dict(card.result))
+            self.rest_until = now + (self.template.rest_s if self.template else 0)
+            self.note(f'judged {verdict}: card "{card.short()}"{why} ({basis})')
+            return
+        if answer is not None and (card is None or answer["at"] >= card.made_at):
+            answer["judged"] = True
+            result = {"what": "answer", "question": short(answer["question"]), "answer": answer["answer"],
+                      "result": verdict, "why": reason, "by": "Master", "basis": "from Diara's answer"}
+            self.results.append(result)
+            self.note(f'judged {verdict}: answer {answer["answer"]!r} to "{short(answer["question"])}"{why} '
+                      "(from Diara's answer)")
+            return
+        if card is not None and card.ready_until is not None:
+            self.note("judge refused: the card is still waiting for B2 ready")
+        elif card is not None and card.measured:
+            measured = card.result.get("result") if card.result else "still running"
+            self.note(f'judge refused: measured result stands (card "{card.short()}": {measured})')
+        elif card is not None:
+            self.note(f'judge refused: card "{card.short()}" is already scored')
+        else:
+            self.note("judge ignored: nothing to judge in this phase")
+
     # ------------------------------------------------------------ the truth channel
-    def _ask_truth(self, question: str) -> list:
-        """ask: a marked question. The command is the marker; the prelude is only what it sounds like."""
+    def _ask_truth(self, question: str, yesno: bool = False) -> list:
+        """ask: a marked question. The command is the marker; the prelude is only what it sounds like.
+        ask:yesno is answered on B2 (once yes, twice no) or a spoken or typed yes/no."""
+        if not yesno and not self.mic_confirmed:
+            self.note("ask refused: microphone not confirmed (use ask:yesno)")
+            return []
+        if self._card_busy():
+            self.note("ask refused (a card is waiting for ready or its check is running)")
+            return []
         if self.truth_until is not None:
             self.note("ask refused (a question is already open)")
             return []
@@ -692,23 +976,59 @@ class StateCore:
             self.note("ask refused (a check-in is open)")
             return []
         now = self.now()
+        self._close_truth()
         self.truth_question = question
         self.truth_opened_at = now
         self.truth_until = now + float(self.cfg.truth_window_s)
-        self.truth(f'asked: "{question}"', question=question)
+        self.truth_yesno = yesno
+        self.truth(f'asked{" (yes/no)" if yesno else ""}: "{question}"', question=question)
         spoken = question
         if (self.prelude and self.prelude_from_master
                 and not question.lower().startswith(self.prelude.lower())):
             spoken = f"{self.prelude} {question}"
+        if yesno:
+            return [Say(spoken, "neutral"), Say(self.cfg.yesno_line, "neutral", ooc=True),
+                    Post(f"[bridge] Yes/no question (B2 once = yes, twice = no): {question}")]
         return [Say(spoken, "neutral"),
                 Post(f"[bridge] Question (answer aloud, or type it here): {question}")]
+
+    def _remember_answer(self, question: str | None, answer: str) -> None:
+        self.last_answer = {"question": question or "", "answer": answer, "phase": self.phase_id,
+                            "at": self.now(), "judged": False}
 
     def _truth_answer(self, text: str, how: str) -> list:
         question = self.truth_question
         took = self.now() - (self.truth_opened_at or self.now())
-        self.truth_question = self.truth_until = self.truth_opened_at = None
-        self.truth(f'answer ({how}, {took:.0f}s): "{text[:self.cfg.heard_max_chars]}"',
+        self._close_truth()
+        self.truth(f'answer ({how}, {took:.0f}s) to "{short(question or "")}": "{text[:self.cfg.heard_max_chars]}"',
                    question=question, answer=text[:500], how=how)
+        self._remember_answer(question, text[:200])
+        return self.ask("truth", "DECIDE truth")
+
+    @staticmethod
+    def _yes_or_no(text: str) -> str | None:
+        words = set(re.findall(r"[a-z']+", text.lower()))
+        yes, no = bool(words & {"yes", "yeah", "yep", "yup"}), bool(words & {"no", "nope"})
+        return "yes" if yes and not no else "no" if no and not yes else None
+
+    def _yesno_answer(self, answer: str, how: str) -> list:
+        """yes / no / unclear. An answer also counts as a check-in: the participant was clearly there."""
+        question = self.truth_question or ""
+        if answer == "unclear" and self.yesno_retries == 0:
+            self.yesno_retries = 1
+            self.yesno_presses = []
+            self.truth_until = self.now() + float(self.cfg.truth_window_s)
+            self.truth(f'answer unclear to "{short(question)}": asked again', question=question)
+            return [Say(self.cfg.yesno_unclear_line, "neutral", ooc=True),
+                    Post("[bridge] Unclear. B2 once = yes, twice = no.")]
+        self._close_truth()
+        if answer == "unclear":
+            self.truth(f'answer unclear to "{short(question)}"', question=question, answer="unclear", how=how)
+        else:
+            self.truth(f'answer ({how}): {answer} to "{short(question)}"', question=question, answer=answer,
+                       how=how)
+        self._remember_answer(question, answer)
+        self._schedule_checkin()
         return self.ask("truth", "DECIDE truth")
 
     def _speech(self, cmd: Command) -> list:
@@ -779,17 +1099,35 @@ class StateCore:
                 allowed = self.cfg.held_grace_s if self.pressed.get(label) else self.cfg.stale_frame_s
                 if silence > allowed:
                     return self.stop(f"{label} readings stopped")
+        if self.mic_confirmed and now - self.mic_level_at > self.cfg.mic_silent_s and self.state is not State.ENDED:
+            self.mic_confirmed = False
+            self.note("microphone not confirmed any more (no readings: off, muted in Windows or disconnected)")
         if self.state is State.RUNNING:
-            if self.truth_until is not None and now > self.truth_until:
-                self.truth(f"no answer in {float(self.cfg.truth_window_s):g} s: check-in instead",
-                           question=self.truth_question)
-                self.truth_question = self.truth_until = self.truth_opened_at = None
+            if self.truth_yesno and self.yesno_presses and now - self.yesno_presses[-1] >= self.cfg.yesno_gap_s:
+                n = len(self.yesno_presses)
+                actions += self._yesno_answer("yes" if n == 1 else "no" if n == 2 else "unclear", "B2")
+            if self.truth_until is not None and now > self.truth_until and not self.yesno_presses:
+                self.truth(f'no answer to "{short(self.truth_question or "")}" in '
+                           f'{float(self.cfg.truth_window_s):g} s: check-in instead', question=self.truth_question)
+                self._close_truth()
                 actions += self._open_checkin()
             elif (self.checkin_until is None and self.truth_until is None and self.checkin_due is not None
                   and now >= self.checkin_due):
-                deferred = now < self.game_window_until and now - self.checkin_due < self.cfg.checkin_max_defer_s
+                deferred = ((now < self.game_window_until and now - self.checkin_due < self.cfg.checkin_max_defer_s)
+                            or (self._card_busy() and now - self.checkin_due < self.cfg.card_defer_s))
                 if not deferred:
                     actions += self._open_checkin()
+            card = self.card
+            if card is not None and not card.ended and self.state is State.RUNNING:
+                if card.ready_until is not None and now > card.ready_until:
+                    actions += self._card_ready("timeout")
+                elif card.run is not None:
+                    result = card.run.tick(now)
+                    if result:
+                        actions += self._card_result(card, result)
+                elif not card.measured and card.ready_until is None and now - card.made_at > self.cfg.card_max_s:
+                    card.ended = True
+                    self.note(f'card "{card.short()}" ended without a result (after {self.cfg.card_max_s:g} s)')
             for label in ("B3", "B4"):
                 if (self.pressed.get(label) and self.permission.get(label, 0) < now
                         and now - self.press_t.get(label, now) > self.cfg.sustained_tension_s):
@@ -815,12 +1153,17 @@ class StateCore:
                 actions += self._end_game()
             if self.state is State.RUNNING:
                 actions += self._phase_tick()
+            if (self.state is State.RUNNING and self.pending_card is not None and self.game_run is None
+                    and self.pending_game is None and self.checkin_until is None and self.truth_until is None):
+                card, self.pending_card = self.pending_card, None
+                actions += self._start_card(card)
             if (self.state is State.RUNNING and self.pending_game is not None and now >= self.pending_game[1]
                     and self.checkin_until is None and self.truth_until is None):
                 name, self.pending_game = self.pending_game[0], None
                 actions += self.start_game(name, "Master")
             if (self.state is State.RUNNING and self.game_run is None and now >= self.rest_until
-                    and self.pending_game is None and self.checkin_until is None and self.truth_until is None):
+                    and self.pending_game is None and self.checkin_until is None and self.truth_until is None
+                    and self.pending_card is None and not self._card_standing()):
                 default = self._default_game()
                 if default:
                     actions += self.start_game(default, "bridge default")

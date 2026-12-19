@@ -1,6 +1,6 @@
 """The bridge's message to the Master at each turn: where things stand, and everything since the last turn.
 
-    [bridge] t=00:04:12 state=RUNNING phase=P1 game=Metronome levels=estim-a 30, vibe-a 20 cuts=1 next_checkin=48s request=DECIDE next game_done
+    [bridge] t=00:04:12 state=RUNNING phase=P1 game=Metronome levels=estim-a 30, vibe-a 20 cuts=1 mic=confirmed next_checkin=48s request=DECIDE next game_done
     truth: 04:01 check-in | 04:03 check-in answered in 2.1s
     log: 03:58 game Metronome started (Master) | 04:05 result: Metronome PASS (beats 60, on_beat 47, ...) | ...
 
@@ -20,13 +20,25 @@ def _clock(seconds: float) -> str:
 def context_line(core, kind: str, request: str | None) -> str:
     levels = ", ".join(f"{core.cfg.output_name(o)} {lvl}" for o, lvl in core.levels.items()) or "-"
     parts = [f"t={_clock(core.session_time())}", f"state={core.state.value}", f"phase={core.phase}",
-             f"game={core.game or '-'}", f"levels={levels}", f"cuts={core.cuts}"]
+             f"game={core.game or '-'}", f"levels={levels}", f"cuts={core.cuts}",
+             f"mic={'confirmed' if getattr(core, 'mic_confirmed', False) else 'unconfirmed'}"]
+    card = getattr(core, "card", None)
+    if card is not None and not card.ended:
+        if card.ready_until is not None:
+            parts.append("card=waiting-for-ready")
+        elif card.run is not None:
+            parts.append(f"card=checking-{card.run.spec.raw}-{max(0, round(card.run.ends_at - core.now()))}s")
+        elif card.game:
+            parts.append(f"card=with-{card.game}")
+        else:
+            parts.append("card=not-measured")
     if core.checkin_due is not None and core.state.value == "RUNNING" and core.checkin_until is None:
         parts.append(f"next_checkin={max(0, round(core.checkin_due - core.now()))}s")
     if core.next_game:
         parts.append(f"next={core.next_game}")
     if core.truth_until is not None:
-        parts.append(f"question_open={max(0, round(core.truth_until - core.now()))}s")
+        parts.append(f"question_open={max(0, round(core.truth_until - core.now()))}s"
+                     + ("-yesno" if getattr(core, "truth_yesno", False) else ""))
     parts.append(f"request={request or 'INFO'} {kind}")
     truths = core.log.since(core.marker_t, {"truth"})[-MAX_LOG_ITEMS:]
     notes = core.log.since(core.marker_t, {"note"})

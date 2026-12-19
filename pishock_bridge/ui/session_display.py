@@ -156,6 +156,9 @@ class SessionDisplay:
         self.mic_text.pack(side="left", padx=(0, 6))
         self.mic_bar = tk.Canvas(row, bg=PANEL, highlightthickness=0, width=120, height=14)
         self.mic_bar.pack(side="left")
+        # what the microphone heard, and what it was used for: a mishearing shows at once
+        self.heard = self._label(side, "small", fg=MUTED, anchor="e", justify="right", wraplength=520)
+        self.heard.pack(anchor="e", pady=(4, 0))
 
     def place(self, placement: str) -> None:
         """auto: full screen on a second screen if there is one, else a window; N: full screen on screen N."""
@@ -222,6 +225,9 @@ class SessionDisplay:
         self._show_levels(snap.get("levels") or {}, set(snap.get("offline") or ()))
         cuts = snap.get("cuts") or 0
         self.cuts.configure(text=f"Cuts: {cuts}")
+        heard = snap.get("heard")
+        self.heard.configure(text=f'Heard: "{heard["text"]}"  →  {heard["how"]}' if heard else
+                             ("" if snap.get("mic_confirmed") else "Microphone not confirmed: answer on B2"))
         if snap.get("checkin_open"):
             self.checkin.configure(text="CHECK-IN: PRESS B2", fg=ALERT)
         elif snap.get("next_checkin_s") is not None:
@@ -240,16 +246,34 @@ class SessionDisplay:
         if state == "ENDED":
             return "Session ended. Everything is off."
         if state == "SETUP":
-            return "Get into position.\nPress B2 when you are ready, and the session opens."
+            if snap.get("mic_confirmed"):
+                return "Microphone OK.\nGet into position. Press B2 when you are ready, and the session opens."
+            return ("Get into position.\nSay \"ready\" to check the microphone.\n"
+                    "Press B2 when you are ready, and the session opens.")
         if snap.get("checkin_open"):
             return "CHECK-IN\nPress B2 now."
+        if snap.get("yesno"):
+            pressed = snap.get("yesno_presses") or 0
+            return (f"QUESTION: {snap['question_open']}\nB2 once = YES, twice = NO"
+                    + (f"\npressed {pressed}" if pressed else ""))
         if snap.get("question_open"):
             return f"QUESTION: {snap['question_open']}\nAnswer aloud, or type it."
+        card = snap.get("card")
+        if card and card.get("state") != "game":
+            if card.get("state") == "done":
+                result = card.get("result") or {}
+                return "\n".join(x for x in (f"CARD: {str(result.get('result', '')).upper()}",
+                                              result.get("why") or "") if x)
+            left = card.get("left_s")
+            head = "CARD" + (f"   {_clock(left)} left" if left is not None else "")
+            tail = "PRESS B2 WHEN READY" if card.get("state") == "ready" else (card.get("progress") or "").upper()
+            return "\n".join(x for x in (head, card.get("text") or "", card.get("rule") or "", tail) if x)
         if snap.get("game"):
             left = snap.get("game_left_s")
             head = f"{snap['game']}" + (f"   {_clock(left)} left" if left is not None and left >= 0 else "")
             progress = snap.get("game_progress") or ""
-            return "\n".join(x for x in (head, snap.get("game_describe") or "", progress.upper()) if x)
+            card_text = (card or {}).get("text") if (card or {}).get("state") == "game" else ""
+            return "\n".join(x for x in (head, snap.get("game_describe") or "", card_text, progress.upper()) if x)
         if state == "RUNNING":
             nxt = snap.get("next_game")
             return "Wait for the next game." + (f"\nNext: {nxt}" if nxt else "")
@@ -264,6 +288,9 @@ class SessionDisplay:
             return {"bg": "#3a0b0d", "fg": TEXT}
         if snap.get("question_open"):
             return {"bg": "#0b2a4a", "fg": TEXT}
+        if (snap.get("card") or {}).get("state") == "ready":
+            hot = self._flash
+            return {"bg": ALERT if hot else "#3a3000", "fg": "#000000" if hot else ALERT}
         return {"bg": PANEL, "fg": TEXT}
 
     def _show_buttons(self, buttons: list[dict]) -> None:

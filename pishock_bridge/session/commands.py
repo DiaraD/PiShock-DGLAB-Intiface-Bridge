@@ -13,6 +13,10 @@ Grammar (one or more lines; a leading ">" is optional):
     voice:warm                       switch the voice
     ask:"Are you okay?"              a truth-channel question (answered aloud or typed)
     prelude:"Truth now."             the phrase that starts every check-in and question (prelude:off clears)
+    ask:yesno "Did you hold it?"     a yes/no question, answered on B2 (once yes, twice no)
+    card:"Hands flat. Don't move."   the Master's own task, shown and spoken (see cards.py)
+    check:still=B2,30                how the bridge measures it (still/hold/count/quiet/words/motion)
+    judge:pass "reason" | judge:miss "reason"   score an unmeasured card or the last answer
 
 Segments are separated by "|". A segment is ``key:value``, ``verb "text"``,
 or ``key:value "text"``. Unknown keys and values are kept in ``unknown`` and
@@ -27,8 +31,9 @@ from dataclasses import dataclass, field
 TONES = {"praise", "scold", "tease", "cold", "flat", "command", "playful", "neutral"}
 DEVICE = {"pulse", "cut", "none"}
 SPEECH_VERBS = {"tts", "speak", "say"}
-TEXT_KEYS = {"ask", "prelude"}           # key:"text" whose text is their own, not a line to speak
+TEXT_KEYS = {"ask", "prelude", "card", "judge"}   # key:"text" whose text is their own, not a line to speak
 ASK_MAX_CHARS = 300
+CARD_MAX_CHARS = 300
 _QUOTED = re.compile(r'"([^"]*)"|“([^”]*)”')
 _KEYVAL = re.compile(r"^([a-z_]+)\s*:\s*([^\s\"“]*)\s*$", re.I)
 _LEVEL = re.compile(r"^(hold|up|down|[+-]?\d{1,3})%?$")
@@ -47,6 +52,10 @@ class Command:
     prepare: list = field(default_factory=list)  # [(tone, text)]
     voice: str | None = None
     ask: str | None = None               # a truth-channel question
+    ask_yesno: bool = False              # ask:yesno "..." - answered on B2
+    card: str | None = None              # card:"text"
+    check: str | None = None             # check:still=B2,30 (validated by the core)
+    judge: tuple | None = None           # ("pass" | "miss", reason)
     prelude: str | None = None           # "" = clear it
     next_game: str | None = None
     hint: str | None = None
@@ -61,7 +70,8 @@ class Command:
     def empty(self) -> bool:
         return not any((self.tone, self.device, self.level, self.levels, self.next_game, self.hint, self.phase,
                         self.escalate, self.stop, self.text, self.game, self.metronome, self.countdown,
-                        self.prepare, self.voice, self.ask, self.prelude is not None))
+                        self.prepare, self.voice, self.ask, self.prelude is not None, self.card, self.check,
+                        self.judge))
 
 
 def _quoted(segment: str) -> tuple[str, str | None]:
@@ -151,8 +161,24 @@ def parse_line(line: str, cmd: Command) -> bool:
         elif key == "voice":
             cmd.voice = value
         elif key == "ask":
-            if text and not value:
+            if text and (not value or low in ("yesno", "yes/no", "yn")):
                 cmd.ask = text[:ASK_MAX_CHARS]
+                cmd.ask_yesno = bool(value)
+            else:
+                cmd.unknown.append(segment)
+        elif key == "card":
+            if text and not value:
+                cmd.card = text[:CARD_MAX_CHARS]
+            else:
+                cmd.unknown.append(segment)
+        elif key == "check":
+            if value:
+                cmd.check = low
+            else:
+                cmd.unknown.append(segment)
+        elif key == "judge":
+            if low in ("pass", "miss"):
+                cmd.judge = (low, (text or "")[:200])
             else:
                 cmd.unknown.append(segment)
         elif key == "prelude":
