@@ -2,6 +2,7 @@
 
 ## Unreleased — the display froze after the first answer
 
+- **Fix: a busy voice engine could hold the whole session.** Sound and voice calls (and the voice list at the start) ran on the session's own loop; while the voice engine was busy, Stop and End from the Session page waited behind it. They now run on their own thread. B1 was never affected: the bridge handles it directly.
 - **Fix: the Session page and the display stopped updating a few seconds into a session.** The page's "last results" line expected every result to be a game; the first judged answer (or card) made it fail on every update, and the display, which was updated after it, froze. Results of every kind are now listed, and the display is updated even if the page fails. A window test now runs the dry run through the opening question.
 
 ## Unreleased — flow after the third test (Diara's decisions)

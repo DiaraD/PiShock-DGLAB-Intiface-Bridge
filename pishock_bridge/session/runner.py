@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import concurrent.futures
 import datetime as _dt
 import json
 import threading
@@ -98,6 +99,9 @@ class SessionRunner:
         self.dry_run = type(conductor).__name__ == "ScriptedConductor"
         self.transcript: collections.deque = collections.deque(maxlen=200)   # (clock, who, text)
         self.last_pulse: dict | None = None        # the display's shocker panel
+        # Sound and voice calls run here, one after the other, never on the session's own loop: a busy voice
+        # engine (a model loading) once held the whole session, and Stop/End from the page waited behind it.
+        self._audio = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="SessionAudio")
         self.dirty = False                         # something happened since the last published snapshot
         self._offline: set | None = None            # outputs not connected at the last look
         self._outputs_checked_at = 0.0
@@ -330,24 +334,8 @@ class SessionRunner:
                 future.add_done_callback(lambda f, a=action: self._pulse_done(a, f))
         elif isinstance(action, Light):
             hub.sensor_light(action.sensor, action.color, action.blink, action.speed or "slow")
-        elif isinstance(action, Cue):
-            name = CUE_NAMES.get(action.name, action.name)
-            if name:
-                hub.play_sound(name)
-        elif isinstance(action, Say):
-            hub.play_speak(action.text, action.tone)
-        elif isinstance(action, Metronome):
-            if action.bpm:
-                hub.play_metronome("start", bpm=action.bpm, seconds=action.seconds or None)
-            else:
-                hub.play_metronome("stop")
-        elif isinstance(action, Countdown):
-            hub.play_countdown("start", start=action.start, interval_s=1.0)
-        elif isinstance(action, Prepare):
-            # one take each in a session: the voice model shares the graphics card with the Master
-            hub.play_prepare([{"text": text, "tone": tone} for tone, text in action.lines], takes=1)
-        elif isinstance(action, Voice):
-            hub.play_voice(action.name)
+        elif isinstance(action, (Cue, Say, Metronome, Countdown, Prepare, Voice)):
+            self._audio_call(action)
         elif isinstance(action, GameNote):
             text = f"[bridge] Game: {action.name} ({action.seconds:g} s). {action.describe}"
             self._say("bridge", text)
@@ -357,6 +345,37 @@ class SessionRunner:
             self._spawn(self._safe("post", self.conductor.post(action.text)))
         elif isinstance(action, AskConductor):
             self._spawn(self._ask(action))
+
+    def _audio_call(self, action) -> None:
+        """Hand a sound or voice action to the audio thread; errors are logged there, never raised here."""
+        hub = self.hub
+
+        def run():
+            try:
+                if isinstance(action, Cue):
+                    name = CUE_NAMES.get(action.name, action.name)
+                    if name:
+                        hub.play_sound(name)
+                elif isinstance(action, Say):
+                    hub.play_speak(action.text, action.tone)
+                elif isinstance(action, Metronome):
+                    if action.bpm:
+                        hub.play_metronome("start", bpm=action.bpm, seconds=action.seconds or None)
+                    else:
+                        hub.play_metronome("stop")
+                elif isinstance(action, Countdown):
+                    hub.play_countdown("start", start=action.start, interval_s=1.0)
+                elif isinstance(action, Prepare):
+                    # one take each in a session: the voice model shares the graphics card with the Master
+                    hub.play_prepare([{"text": text, "tone": tone} for tone, text in action.lines], takes=1)
+                elif isinstance(action, Voice):
+                    hub.play_voice(action.name)
+            except Exception as exc:
+                self._safe_log("error", where=type(action).__name__, error=f"{type(exc).__name__}: {str(exc)[:300]}")
+        try:
+            self._audio.submit(run)
+        except RuntimeError:            # shut down (the session is over)
+            pass
 
     def _spawn(self, coro) -> None:
         task = asyncio.get_running_loop().create_task(coro)
@@ -458,6 +477,7 @@ class SessionRunner:
         finally:
             self.loop = None
             self._started.set()
+            self._audio.shutdown(wait=False)
             self._save_history()
             try:
                 self.log.close()
@@ -508,9 +528,11 @@ class SessionRunner:
             return
         voices = None
         try:
-            voices = self.hub.play_voice().get("voices")
+            loop = asyncio.get_running_loop()
+            answer = await asyncio.wait_for(loop.run_in_executor(self._audio, self.hub.play_voice), timeout=3.0)
+            voices = answer.get("voices")
         except Exception:
-            pass
+            pass                        # no voice list (voice off or busy): the brief goes without it
         self.phase_note = "waiting for the Master's opening"
         text = brief(self.template, self.cfg, voices)
         self._spawn(self._opening(text))

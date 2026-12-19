@@ -172,10 +172,10 @@ def test_a_session_runs_on_the_bridge_and_b1_stops_before_any_session_code(shub)
         press(shub, 2, False)
         assert wait_until(lambda: runner.core.state is State.RUNNING)
         assert wait_until(lambda: coyote_level(shub) == 5)                   # 25 % = level 5 of 20
-        assert any(c[1] == ("Go.", "command") for c in shub.audio.names("speak"))
+        assert wait_until(lambda: any(c[1] == ("Go.", "command") for c in shub.audio.names("speak")))
         # after the line "Go.": first the title card, and B2 starts the game's clock
         assert wait_until(lambda: any(p.startswith("[bridge] Next game: Count") for p in fake.posts))
-        assert any(c[1][0].startswith("Next: Count.") for c in shub.audio.names("speak"))
+        assert wait_until(lambda: any(c[1][0].startswith("Next: Count.") for c in shub.audio.names("speak")))
         assert runner.core.game_run is None and shub.session_status()["title"]["name"] == "Count"
         press(shub, 2)
         press(shub, 2, False)
