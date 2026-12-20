@@ -160,6 +160,7 @@ class StateCore:
         self.patterns_now: dict[str, str] = {}          # output id -> the pattern the session set
         self.last_reply_at = self.clock()
         self.silent_noted_at = -math.inf
+        self.limits_now = False                         # send a "Limits now" block with the next message
 
     # ------------------------------------------------------------ helpers
     def now(self) -> float:
@@ -247,6 +248,12 @@ class StateCore:
         self._next_decision += 1
         self.decisions[decision_id] = (kind, self.now() + self.cfg.decision_timeout_s)
         line = wire.context_line(self, kind, request)
+        if self.limits_now:
+            from .template import outputs_text, pulse_text
+            self.limits_now = False
+            line += ("\nLimits now (Diara changed them; these replace the brief's):\n"
+                     + outputs_text(self.cfg) + "\n" + pulse_text(self.cfg)
+                     + f"\n  Debt threshold {self.cfg.debt_threshold}, points threshold {self.cfg.points_threshold}.")
         self.marker_t = self.now()
         self.last_ask_at = self.now()
         self.log.write("ask", decision=decision_id, decision_kind=kind, line=line)
@@ -465,7 +472,7 @@ class StateCore:
         if spec is None:
             self.note(f"unknown game {name!r} ({source})")
             return []
-        if spec.grade in ("words", "quiet") and spec.custom and not self.mic_confirmed:
+        if spec.grade in ("words", "quiet") and not self.mic_confirmed:
             self.note(f"game {spec.name} refused: microphone not confirmed (it listens)")
             return []
         if spec.pulls and not (self.cfg.buttons.get("B3") or self.cfg.buttons.get("B4")):
@@ -652,6 +659,7 @@ class StateCore:
             self.template.minutes = float(self.cfg.session_minutes)
         if changed:
             self.note("Diara changed the settings: " + "; ".join(changed))
+            self.limits_now = True       # the next message carries the full current table (wire)
         return actions
 
     def output_name(self, output_id: str) -> str:

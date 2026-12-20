@@ -349,3 +349,26 @@ def test_a_powerbox_zap_holds_the_level_for_its_length_then_lets_go(hub):
     hub.release("session-pulse")                              # a stop lets go at once
     assert hub.ble_manager.managers[OPOSSUM_ADDR].level("A") == 0
     _time.sleep(0.05)
+
+
+# ---------------------------------------------------------------- what the brief carries (the Master's checklist)
+def test_the_brief_lists_report_fields_names_and_needs_and_a_change_sends_limits_now():
+    core, clock = hosted()
+    text = brief(load_template("hosted"), core.cfg)
+    assert "Metronome (60 s, grade on_beat): " in text and "Reports: beats, on_beat, off_beat, share, delay_ms." in text
+    assert "Reports: longest_gap_s." in text and "Reports: error_s" in text
+    assert "pulls: pulls, target (pass: pulls within tolerance of target; needs B3/B4)" in text
+    assert "quiet: loud_s (pass: at most target seconds of sound, default 2; needs mic=confirmed)" in text
+    assert "Use only these names. A group is the part before the dash (estim = every estim-..." in text
+    assert "Levels go from 0 up to the ceiling; an output is either level or pulse." in text
+    # a listening game without a confirmed microphone is refused, built-in ones too
+    reply(core, "game:Quiet")
+    assert core.game is None and "game Quiet refused: microphone not confirmed (it listens)" in notes(core)
+    # Diara changes a limit: the next message carries the full current table, once
+    fresh = SessionConfig.from_settings({"outputs": [{"id": DG, "name": "estim-a", "role": "level", "ceiling": 20}],
+                                         "debt_threshold": 4})
+    core.handle(Event("settings", {"cfg": fresh}))
+    first = core.ask("update", "INFO update")[0].line
+    assert "Limits now (Diara changed them; these replace the brief's):" in first
+    assert "estim-a: level, ceiling 20 %" in first and "Debt threshold 4" in first
+    assert "Limits now" not in core.ask("update", "INFO update")[0].line

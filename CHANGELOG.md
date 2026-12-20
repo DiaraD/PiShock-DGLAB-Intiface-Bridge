@@ -9,6 +9,8 @@
 - **Games the Master invents:** `game:new ... measure=count|hold|rhythm|still|quiet|words|motion|pulls|judge save=ask|yes|no`. Kept games come back in later sessions; save=ask asks Diara after the game.
 - **Debt and good-boy points** with reasons, carried over between sessions, never below 0. A debt threshold makes punishment available (the Master opens it; it ends at 0); a points threshold opens a praise round where Diara picks a wish from a list built from his limits. Reset button on the Session page.
 - **Session page changes apply during a session** (ceilings, zap limits, thresholds, rules); a level above a lowered ceiling comes down at once.
+- **The brief carries everything on the Master's checklist:** the numbers each built-in game reports, what each custom measure needs (B3/B4, microphone), the names rule (a group is the part before the dash, no floor, level or pulse). After a mid-session change the Master's next message carries a "Limits now" table. Listening games (Quiet, Report, custom quiet/words) are refused while the microphone isn't confirmed.
+- **Build fixes (Diara's Windows build):** a voice line asked for while the audio was still starting on a busy PC failed with "audio not running"; it now waits for the start. A hub test that counted refreshes in a fixed 1.2 s now waits up to 6 s.
 
 ## Unreleased — after Diara's run on 2e0245c (2026-12-20)
 

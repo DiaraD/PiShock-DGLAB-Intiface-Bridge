@@ -589,6 +589,7 @@ def test_hearing_is_routed_by_state_and_game_and_red_always_stops():
 
 def test_quiet_game_uses_the_loudness_stream():
     core, clock, _ = opened_full()
+    core.mic_confirmed = True                     # a listening game needs the microphone confirmed
     core.apply(parse_reply("game:Quiet"))
     for _ in range(50):
         clock.t += 0.1
@@ -1012,6 +1013,7 @@ def test_every_game_word_in_a_sentence_counts_and_unsure_speech_is_ignored():
     # Found in a test session: "zero zero hold" counted nothing in Report, because only single-word
     # utterances were scored.
     core, clock, _ = opened_full()
+    core.mic_confirmed = True
     core.start_game("Report", "test")
     core.handle(Event("heard", {"text": "Zero, zero... hold.", "confidence": 0.76}))
     assert core.game_run.words and [w for _t, w in core.game_run.words] == ["zero", "zero", "hold"]

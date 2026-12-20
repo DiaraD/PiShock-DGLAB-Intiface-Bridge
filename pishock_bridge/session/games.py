@@ -272,6 +272,23 @@ class GameRun:
         return f"{result['game']} {result['grade'].upper()}" + (f" ({details})" if details else "")
 
 
+# What a finished game reports, by grade (the Master sizes a consequence to the numbers that exist). Every result
+# also has presses, and pulls / words / cuts when the game counts them.
+GRADE_FIELDS = {
+    "count": "presses, target",
+    "pulls": "pulls, target",
+    "on_beat": "beats, on_beat, off_beat, share, delay_ms",
+    "timing": "error_s (seconds off zero; none if no press)",
+    "race": "presses, best_before (the best earlier run)",
+    "gap": "longest_gap_s",
+    "quiet": "loud_s",
+    "cuts": "cuts, max_cuts",
+    "words": "words, target",
+    "hold": "longest_hold_s, target",
+    "still": "presses, allowed",
+    "motion": "pulls, allowed",
+}
+
 # ------------------------------------------------------------------ games the Master invents
 MEASURE_FIELDS = {
     "count": "presses, target (pass: presses within tolerance of target)",
@@ -279,10 +296,10 @@ MEASURE_FIELDS = {
     "rhythm": "beats, on_beat, off_beat, share, delay_ms (pass: share >= 0.7 and off_beat <= tolerance; "
               "target = beats per minute)",
     "still": "presses, allowed (pass: B2 pressed at most tolerance times, default 0)",
-    "quiet": "loud_s (pass: at most target seconds of sound, default 2)",
-    "words": "words, target (pass: the word said at least target times; needs word=\"...\")",
-    "motion": "pulls, allowed (pass: B3/B4 pulled at most tolerance times, default 0)",
-    "pulls": "pulls, target (pass: pulls within tolerance of target)",
+    "quiet": "loud_s (pass: at most target seconds of sound, default 2; needs mic=confirmed)",
+    "words": "words, target (pass: the word said at least target times; needs word=\"...\" and mic=confirmed)",
+    "motion": "pulls, allowed (pass: B3/B4 pulled at most tolerance times, default 0; needs B3/B4)",
+    "pulls": "pulls, target (pass: pulls within tolerance of target; needs B3/B4)",
     "judge": "nothing measured: you score it with judge:pass|miss after it ends",
 }
 

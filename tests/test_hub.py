@@ -369,7 +369,10 @@ async def test_api_token_permissions_set_pulse_and_release_on_disconnect(hub):
     await request(ws, type='output.set', output=VIB, level=30)
     count = lambda: sum(1 for t, lvl in hub.service.forwarded if lvl == 6)
     first = count()
-    await asyncio.sleep(1.2)
+    for _ in range(60):                    # at least two refreshes; a busy PC may take longer than 1.2 s
+        await asyncio.sleep(0.1)
+        if count() >= first + 2:
+            break
     assert count() >= first + 2
 
     unknown = await request(ws, type='nonsense')

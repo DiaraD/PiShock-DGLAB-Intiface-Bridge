@@ -153,15 +153,23 @@ class Player:
         self.thread.start()
         self._started.wait(5)
 
+    def _ready(self) -> bool:
+        """The audio loop is up. While it is still starting (a busy PC can take longer than start() waits:
+        loading the cues and the voice cache), wait for it instead of failing the line with "audio not
+        running" (Diara's build, 2026-12-20)."""
+        if self.loop is None and not self._closing and self.thread is not None and self.thread.is_alive():
+            self._started.wait(20)
+        return self.loop is not None and not self._closing
+
     def _call(self, fn, *args) -> bool:
         """Run fn(*args) on the audio loop; False if audio isn't running."""
-        if self.loop is None or self._closing:
+        if not self._ready():
             return False
         self.loop.call_soon_threadsafe(fn, *args)
         return True
 
     def _run(self, coro, timeout=5.0):
-        if self.loop is None or self._closing:
+        if not self._ready():
             coro.close()
             return None
         future = asyncio.run_coroutine_threadsafe(coro, self.loop)

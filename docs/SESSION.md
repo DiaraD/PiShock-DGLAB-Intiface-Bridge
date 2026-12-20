@@ -402,8 +402,19 @@ DECIDE wish. *Reset debt and points* on the Session page clears both.
 
 **Changes during a session.** Ceilings, zap limits, thresholds and the other
 rules on the Session page apply to a running session at once; a level above
-a lowered ceiling comes down, and the Master's log says what changed.
+a lowered ceiling comes down, and the Master's log says what changed. The
+Master's next message also carries a "Limits now" block: the full current
+outputs and zap table and the thresholds, which replace the brief's values.
 Outputs and buttons stay as the session started.
+
+**What the brief carries** (the Master's checklist): every output with its
+role, limits and connection, the names rule (a group is the part before the
+dash), the zap limits and defaults, the pattern library and your files, the
+debt and points with thresholds and reasons, every built-in game with the
+numbers its result reports, every custom-game measure with what it reports
+and needs (pulls/motion need B3/B4, quiet/words need the microphone
+confirmed; a listening game is refused otherwise), kept games, the button
+and resume rules, and the length.
 
 ## The Master's grammar
 

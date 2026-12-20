@@ -153,7 +153,13 @@ def outputs_text(cfg, connected: dict | None = None) -> str:
         if connected is not None:
             state = ", connected" if connected.get(o.id) else ", NOT CONNECTED"
         lines.append(f"  {o.name}: {role}" + (f" - {kind}" if kind else "") + state)
-    return "\n".join(lines) or "  (none)"
+    if not lines:
+        return "  (none)"
+    groups = sorted({o.name.split("-")[0] for o in cfg.outputs if "-" in o.name})
+    lines.append("  Use only these names. A group is the part before the dash"
+                 + (f" ({', '.join(f'{g} = every {g}-...' for g in groups)})" if groups else "")
+                 + ". Levels go from 0 up to the ceiling; an output is either level or pulse.")
+    return "\n".join(lines)
 
 
 def patterns_text(cfg) -> str:
@@ -200,8 +206,9 @@ def ledger_text(cfg, ledger) -> str:
 
 
 def games_text(template, saved=None) -> str:
-    from .games import MEASURE_FIELDS
+    from .games import GRADE_FIELDS, MEASURE_FIELDS
     games = "\n".join(f"  {name} ({spec.seconds:g} s, grade {spec.grade}): {spec.describe}"
+                      + (f" Reports: {GRADE_FIELDS[spec.grade]}." if spec.grade in GRADE_FIELDS else "")
                       for name, spec in template.games.items())
     kept = ""
     if saved is not None and saved.games:
@@ -209,7 +216,8 @@ def games_text(template, saved=None) -> str:
             f"  {name} ({f.get('measure', '?')}, {f.get('seconds', 60)} s): {f.get('rules', '')}"
             for name, f in saved.games.items())
     measures = "\n".join(f"    {m}: {fields}" for m, fields in MEASURE_FIELDS.items())
-    return f"""Games (game:Name):
+    return f"""Games (game:Name). Every result is PASS or MISS with the numbers listed; pulls games need B3/B4,
+quiet and spoken-word games need mic=confirmed (refused otherwise):
 {games}{kept}
 Your own games: game:new name="..." rules="..." measure=MEASURE target=N seconds=N save=ask
   in one reply; the game starts at once (title card first). rules is read and shown on the title card

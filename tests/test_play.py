@@ -281,6 +281,29 @@ def test_lines_are_spoken_in_order(make):
     assert all(not d["interrupted"] and "error" not in d for d in rec.data("play.spoken"))
 
 
+def test_a_line_asked_for_while_audio_is_still_starting_waits_for_it(tmp_path, stoppers, monkeypatch):
+    # Diara's build, 2026-12-20: on a busy PC start() gave up waiting after 5 s, and the first lines failed with
+    # "audio not running". A line now waits for a start that is still under way.
+    import pishock_bridge.play.player as player_module
+    started = threading.Event()
+
+    def slow_cues():
+        started.set()
+        time.sleep(0.8)
+        return {name: (np.ones(int(0.05 * RATE), dtype=np.float32), RATE) for name in CUES}
+    monkeypatch.setattr(player_module, "load_cues", slow_cues)
+    cfg = PlayConfig.from_dict({"enabled": True, "cache_dir": str(tmp_path / "cache"), "bank_on_start": False})
+    rec = Recorder()
+    player = Player(cfg, rec.publish, rec.log, backend=NullBackend(), spawn=None)
+    stoppers.append(player)
+    player.thread = threading.Thread(target=player._thread_main, daemon=True)
+    player.thread.start()                       # as if start() had already given up waiting
+    assert started.wait(3)
+    speech_id = player.speak("Good.", "praise")
+    assert not any(d.get("error") == "audio not running" for d in rec.data("play.spoken"))
+    assert player.loop is not None and speech_id
+
+
 def test_a_cue_interrupts_the_line_and_the_next_line_waits_for_it(make):
     backend = NullBackend()
     player, rec, _ = make(tts=tts(seconds=lambda r: 2.0 if r["text"] == "long" else 0.05), backend=backend)
