@@ -121,12 +121,12 @@ def test_stop_word_in_chat(text):
     assert core.state is State.STOPPED and isinstance(actions[0], StopAll)
 
 
-def test_b1_or_b2_silence_or_disconnect_stops_other_sensors_pause():
+def test_b1_or_b2_silence_or_disconnect_pauses():
     core, clock, _ = opened()
     clock.t += 3.2
     core.handle(Event("frame", {"label": "B2"}))
     actions = core.tick()
-    assert core.state is State.STOPPED and "B1 readings stopped" in core.stop_reason
+    assert core.state is State.PAUSED and any("PAUSE: B1 readings stopped" in n for n in notes(core))
     core, clock, _ = opened()                                  # a held B2 has no heartbeat for a while
     core.handle(Event("button", {"label": "B2", "pressed": True}))
     clock.t += 5
@@ -141,12 +141,12 @@ def test_b1_or_b2_silence_or_disconnect_stops_other_sensors_pause():
         clock.t += 1
         core.handle(Event("frame", {"label": "B1"}))
         core.tick()
-    assert core.state is State.PAUSED                          # B2 lost: a pause (B1 still stops)
+    assert core.state is State.PAUSED                          # B2 lost: a pause
     core, clock, _ = opened()
     core.handle(Event("sensor", {"label": "B2", "connected": False}))
     assert core.state is State.PAUSED
     core.handle(Event("sensor", {"label": "B1", "connected": False}))
-    assert core.state is State.STOPPED
+    assert core.state is State.PAUSED                          # B1 lost: a pause too (Diara, 2026-12-20)
     core, clock, _ = opened()
     core.handle(Event("sensor", {"sensor": "civet:CC", "connected": False}))
     assert core.state is State.PAUSED

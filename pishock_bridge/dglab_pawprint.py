@@ -21,7 +21,8 @@ Findings from the hardware tests that this module handles:
   (0x5A about 0.07 s later, 0x5B about 1 s later): ignored.
 * A 50 command arriving while the button is held makes it report a release
   and a new press within about 30 ms: the heartbeat skips held buttons, and a
-  release followed by a press within 60 ms is treated as one press.
+  release followed by a press within 60 ms, right after a ping, is treated
+  as one press (a quick double tap at any other time stays two presses).
 
 A 50 command must be sent right after connecting or the device may drop.
 """
@@ -136,6 +137,9 @@ DETECTIONS = ('trigger', 'raw')
 PHANTOM_WINDOW = 0.3   # s after a mode change: a 0x5A this soon is the mode-change phantom
 REARM_GAP = 0.06       # s: a release followed by a press this soon is one press (a 50 command while held)
 PING_INTERVAL = 1.0    # s between heartbeat pings in trigger mode
+PING_SPLIT_S = 0.25    # s: only a release this soon after a ping can be the ping's split (it reaches the device
+                       # within a connection interval or two). Before, every release within 1 s of a ping waited
+                       # for a re-press, and the second tap of a quick B1 double press was merged into the first.
 SILENT_AFTER = 3.5     # s without any reply while not held: the link is silent
 TICK = 0.1             # s: gesture timing and heartbeat resolution in trigger mode
 
@@ -323,7 +327,7 @@ class PawprintSession:
                     return
                 if not self.pressed:
                     return
-                if self._loop is not None and now - self._last_ping < 1.0:
+                if self._loop is not None and now - self._last_ping < PING_SPLIT_S:
                     # A ping may have split this press; wait briefly for the re-press.
                     self._release_at = time.perf_counter()
                     self._release_handle = self._loop.call_later(REARM_GAP, self._deferred_release)

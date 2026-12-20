@@ -628,3 +628,119 @@ def test_release_lets_go_and_stays_off_until_reconnect():
     finally:
         manager.shutdown()
         manager.thread.join(timeout=3)
+
+
+def _drain_until(events, seen, pred, timeout=6):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            seen.append(events.get(timeout=0.05))
+        except queue.Empty:
+            pass
+        if pred():
+            return True
+    return False
+
+
+def test_a_connect_that_windows_cancels_is_a_failed_attempt_not_a_dead_worker():
+    # Diara's log, 16:58: the Coyote dropped, "Reconnecting 47L121000 without pairing mode..." and then nothing
+    # for that device until the app was restarted. Reconnect and Reset Bluetooth went into a dead worker.
+    calls = []
+
+    async def connector(address, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise asyncio.CancelledError()               # what bleak's Windows backend can raise on its own
+        return BLE(limit=10_000), 'BLE'
+
+    device = RememberedDevice('AA:BB:CC:DD:EE:0E', COYOTE3, 'Coyote')
+    events = queue.Queue()
+    manager = DGConnectionManager(events, device, True, connector=connector, retry_seconds=0.2)
+    manager.start()
+    seen = []
+    try:
+        assert _drain_until(events, seen, lambda: (device.address, "Connected") in
+                            [d for k, d in seen if k == "device-status"])
+        assert any(k == "status" and "Reconnection unsuccessful" in d for k, d in seen)
+        assert manager.thread.is_alive()
+    finally:
+        manager.shutdown()
+        manager.thread.join(timeout=3)
+
+
+def test_a_worker_that_dies_anyway_starts_again_by_itself():
+    class Odd(BaseException):
+        pass
+    calls = []
+
+    async def connector(address, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise Odd("not an Exception")
+        return BLE(limit=10_000), 'BLE'
+
+    device = RememberedDevice('AA:BB:CC:DD:EE:0F', COYOTE3, 'Coyote')
+    events = queue.Queue()
+    manager = DGConnectionManager(events, device, True, connector=connector)
+    manager.start()
+    seen = []
+    try:
+        assert _drain_until(events, seen, lambda: (device.address, "Connected") in
+                            [d for k, d in seen if k == "device-status"])
+        assert any(k == "status" and "Bluetooth worker stopped (Odd" in d and "starting it again" in d
+                   for k, d in seen)
+    finally:
+        manager.shutdown()
+        manager.thread.join(timeout=3)
+
+
+def test_reconnect_restarts_a_worker_thread_that_is_gone():
+    links = []
+
+    async def connector(address, **kw):
+        links.append(BLE(limit=10_000))
+        return links[-1], 'BLE'
+
+    device = RememberedDevice('AA:BB:CC:DD:EE:10', COYOTE3, 'Coyote')
+    events = queue.Queue()
+    manager = DGConnectionManager(events, device, False, connector=connector)
+    manager.thread = threading.Thread(target=lambda: None)
+    manager.thread.start()
+    manager.thread.join()                                  # a worker that is gone
+    seen = []
+    try:
+        manager.reconnect()
+        assert _drain_until(events, seen, lambda: bool(links))
+        assert manager.thread.is_alive()
+    finally:
+        manager.shutdown()
+        manager.thread.join(timeout=3)
+
+
+def test_pair_on_a_device_that_is_already_connected_keeps_the_link():
+    # Diara's log, 17:06: the Coyote connected, Pair closed the link, and the Coyote then wasn't advertising.
+    links, paired = [], []
+
+    async def connector(address, **kw):
+        links.append(BLE(limit=10_000))
+        return links[-1], 'BLE'
+
+    async def pairer(address, **kw):
+        paired.append(address)
+        raise ConnectionError("Device not advertising")
+
+    device = RememberedDevice('AA:BB:CC:DD:EE:11', COYOTE3, 'Coyote')
+    events = queue.Queue()
+    manager = DGConnectionManager(events, device, True, connector=connector, pairer=pairer)
+    manager.start()
+    seen = []
+    try:
+        assert _drain_until(events, seen, lambda: (device.address, "Connected") in
+                            [d for k, d in seen if k == "device-status"])
+        manager.pair(device)
+        assert _drain_until(events, seen, lambda: any(k == "status" and "Pair is not needed" in d
+                                                      for k, d in seen))
+        assert not paired and len(links) == 1 and links[0].is_connected
+    finally:
+        manager.shutdown()
+        manager.thread.join(timeout=3)

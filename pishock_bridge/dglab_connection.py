@@ -167,7 +167,9 @@ async def connect_paired_windows(address: str):
         service = next((svc for want in wanted for svc in result.services if svc.uuid == want), None)
         if service is None:
             raise ConnectionError('Paired device does not expose a DG-LAB GATT service')
-        session = await GattSession.from_device_id_async(service.device_id)
+        # FromDeviceIdAsync takes a BluetoothDeviceId, not the service's id string ("expected a WinRT object,
+        # not 'str'" in Diara's log: this fallback never worked).
+        session = await GattSession.from_device_id_async(device.bluetooth_device_id)
         if session is None:
             raise ConnectionError("Windows could not maintain a GATT session")
         session.maintain_connection = True
@@ -193,6 +195,13 @@ def retry_delay(base: float, failures: int, longest: float = 120.0) -> float:
     if failures <= 2:
         return base
     return min(longest, base * 2 ** (failures - 2))
+
+
+def _cancelled_from_outside() -> bool:
+    """True when this task itself is being cancelled (shutdown). A CancelledError that comes out of a Bluetooth
+    call without that is the Windows stack giving up on a connect: a failed attempt, not a reason to stop."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 async def pair_initial(address: str, scanner=None, client_factory=None, *, bond: bool = True):
@@ -258,6 +267,10 @@ async def reconnect_remembered(address: str, *, client_factory=None, winrt_conne
                     pass
                 raise
             return client, "BLE"
+        except asyncio.CancelledError as exc:
+            if _cancelled_from_outside():
+                raise
+            failure_details.append(f"{method}: connect cancelled by Windows ({str(exc)[:70]})")
         except Exception as exc:
             failure_details.append(f"{method}: {type(exc).__name__} ({str(exc)[:85]})")
     raise ConnectionError("; ".join(failure_details))
@@ -333,9 +346,11 @@ class DGConnectionManager:
 
     def pair(self, candidate: RememberedDevice):
         self.actions.put(("pair", candidate))
+        self._ensure_running()
 
     def reconnect(self):
         self.actions.put(("reconnect", None))
+        self._ensure_running()
 
     def forget(self):
         self.actions.put(("forget", None))
@@ -344,6 +359,7 @@ class DGConnectionManager:
         """Let go of the Bluetooth link and stay off (still remembered) until reconnect(): frees the device's
         place on the adapter, and lets a PawPrint advertise again."""
         self.actions.put(("release", None))
+        self._ensure_running()
 
     def set_auto_connect(self, value: bool):
         self.actions.put(("auto", bool(value)))
@@ -367,10 +383,31 @@ class DGConnectionManager:
         self.actions.put(("quit", None))
 
     def _thread_main(self):
-        try:
-            asyncio.run(self._run())
-        except Exception as exc:
-            self.events.put(("status", f"Bluetooth worker stopped: {type(exc).__name__}"))
+        # The worker must never stay dead: on Diara's PC a Coyote's worker ended silently right after a drop
+        # (an error that isn't an Exception), and from then on Reconnect and Reset Bluetooth went nowhere until
+        # the app was restarted. Now it logs why and starts again.
+        while not self._stop.is_set():
+            try:
+                asyncio.run(self._run())
+                return
+            except BaseException as exc:      # noqa: BLE001 - CancelledError too
+                if self._stop.is_set():
+                    return
+                label = self.remembered.label if self.remembered else "DG-LAB device"
+                self.events.put(("status", f"{label}: Bluetooth worker stopped ({type(exc).__name__}: "
+                                           f"{str(exc)[:100]}); starting it again"))
+                if self.remembered is not None:
+                    self.events.put(("device-status", (self.remembered.address, "Disconnected")))
+                self._driver = None
+                self._sensor = None
+                self._loop = None
+                self._stop.wait(1.0)
+
+    def _ensure_running(self):
+        """Reconnect/Release/Pair on a worker that died anyway: start it again instead of queueing into nothing."""
+        if self.thread is not None and not self.thread.is_alive() and not self._stop.is_set():
+            self.thread = None
+            self.start()
 
     async def _run(self):
         current = None
@@ -436,7 +473,7 @@ class DGConnectionManager:
                 self.release_source('intiface')
 
         pending_request = None
-        if self.remembered and self.auto_connect:
+        if self.remembered and (self.auto_connect or self.once):
             pending_request = ("reconnect", None)
         self.events.put(("status", "Disconnected"))
         try:
@@ -477,6 +514,11 @@ class DGConnectionManager:
                             self.events.put(("status", f"{self.remembered.label}: Bluetooth released"))
                     elif cmd == "auto":
                         self.auto_connect = bool(arg)
+                    elif (cmd == "pair" and current is not None and current.is_connected
+                          and active is not None and arg.address.upper() == active.address.upper()):
+                        # Pair on a device that is already connected dropped a good link (Diara's log: the
+                        # Coyote connected, Pair closed it, and it then wasn't advertising any more).
+                        self.events.put(("status", f"{arg.label}: already connected; Pair is not needed"))
                     elif cmd == "pair":
                         failed_output_client = None
                         await stop_output('all')
@@ -501,7 +543,9 @@ class DGConnectionManager:
                             self.events.put(("remembered", arg))
                             self.events.put(("device-status", (arg.address, "Connected")))
                             self.events.put(("status", f"Connected and remembered: {arg.label}"))
-                        except Exception as exc:
+                        except (Exception, asyncio.CancelledError) as exc:
+                            if isinstance(exc, asyncio.CancelledError) and _cancelled_from_outside():
+                                raise
                             self.events.put(("device-status", (arg.address, "Connection failed")))
                             self.events.put(("status", f"{arg.label}: Initial connection failed: {type(exc).__name__}: {str(exc)[:165]}"))
                     elif cmd == "reconnect" and self.remembered:
@@ -548,7 +592,9 @@ class DGConnectionManager:
                         self.failures = 0
                         self.events.put(("device-status", (active.address, "Connected")))
                         self.events.put(("status", f"Connected: {active.label} using {method}"))
-                    except Exception as exc:
+                    except (Exception, asyncio.CancelledError) as exc:
+                        if isinstance(exc, asyncio.CancelledError) and _cancelled_from_outside():
+                            raise
                         current = None
                         self.once = False
                         self.failures += 1

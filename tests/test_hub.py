@@ -1157,6 +1157,42 @@ async def test_upright_position_and_scene_waits_for_tilt(hub):
     assert wait_until(lambda: not server.player.playing)
 
 
+def test_a_quick_double_tap_stays_two_presses_unless_a_ping_just_went_out():
+    """Diara's first fast B1 double tap became a stop: the bridge saw one 0.25 s press. Every release within
+    1 s of a heartbeat ping waited 60 ms for a re-press, and the second tap was merged into the first. Only a
+    release right after a ping can be the ping's split now."""
+    import pishock_bridge.dglab_pawprint as dp
+    events = []
+
+    async def scenario():
+        client, session = _trigger_session(events, long_press_ms=2000)
+        task = asyncio.create_task(session.run())
+        await asyncio.sleep(0.6)                            # past the mode-change phantom window
+        session._last_ping = session.clock() - 0.5          # a ping half a second ago: the old rule merged
+        client.handler(None, bytes((0x5A, 1, 1, 0)))       # tap 1
+        await asyncio.sleep(0.04)
+        client.handler(None, bytes((0x5B, 1, 1)))
+        await asyncio.sleep(0.03)                           # 30 ms later: tap 2
+        client.handler(None, bytes((0x5A, 1, 1, 0)))
+        await asyncio.sleep(0.04)
+        client.handler(None, bytes((0x5B, 1, 1)))
+        await asyncio.sleep(0.2)
+        assert _buttons(events) == [True, False, True, False]
+        events.clear()
+        session._last_ping = session.clock()                # a ping just went out: release + re-press is its split
+        client.handler(None, bytes((0x5A, 1, 1, 0)))
+        await asyncio.sleep(0.04)
+        client.handler(None, bytes((0x5B, 1, 1)))
+        await asyncio.sleep(0.03)
+        client.handler(None, bytes((0x5A, 1, 1, 0)))
+        await asyncio.sleep(dp.REARM_GAP + 0.1)
+        assert _buttons(events) == [True]
+        client.is_connected = False
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(scenario())
+
+
 def test_a_rearm_timer_that_fires_early_still_waits_the_full_gap(monkeypatch):
     """Windows: asyncio may run a timer up to one 15.6 ms clock tick early. The merge window must still
     be REARM_GAP long, measured with perf_counter."""

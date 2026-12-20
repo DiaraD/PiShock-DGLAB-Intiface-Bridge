@@ -156,8 +156,8 @@ The stop path doesn't depend on the session's game code or on the Master.
 **A stop before the session opens is a real stop.** B1 (or the safeword, or a
 stop word typed) while the bridge waits for B2 switches everything off, plays
 the stop sound and the bridge's stop line, and the session goes to STOPPED.
-B2 can't open it from there: the participant types a full sentence with
-"continue", and the session goes back to waiting for B2 (or "end" finishes).
+B2 can't open it from there: the participant types at least 3 words with
+"continue" ("I'm good, continue"), and the session goes back to waiting for B2 (or "end" finishes).
 
 **The bridge's own chat lines are never taken for the participant's.** A line
 starting with `[bridge]` is never treated as typed, even if Open WebUI shows it
@@ -175,9 +175,12 @@ under a new id.
   resume it. Everything is off either way.
 - **These also stop at once, without the Master:**
   - the spoken safeword (`red`, microphone on);
-  - a stop word typed in the chat (`stop`, `red`, `safeword`);
-  - B1 going silent or disconnecting (without B1 there is no stop button).
-- **B2 going silent or disconnecting pauses** (B1 still stops). A button that
+  - a stop word typed in the chat (`stop`, `red`, `safeword`).
+- **B1 or B2 going silent or disconnecting pauses** (Diara's decision,
+  2026-12-20: a stop for a quick B1 blip broke every game). Everything is off
+  either way, and nothing resumes until B1 is connected again: without B1
+  there is no stop button ("B1 isn't connected, so everything stays off").
+  A button that
   is held down sends nothing; that counts as silence only after 120 s
   (`held_grace_s`), so a long B2 hold doesn't pause the session.
 - **No check-ins** (Diara's decision, 2026-12-19): the bridge schedules none,

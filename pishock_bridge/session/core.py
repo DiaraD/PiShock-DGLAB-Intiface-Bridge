@@ -5,7 +5,7 @@ events and calls ``tick()`` every 50 ms, then executes the returned actions.
 
 Rules that never depend on the Master (the model):
 * Any B1 press, the spoken safeword, a stop word typed in the chat, a missed
-  check-in, B1/B2 going silent or disconnecting -> STOPPED: everything to zero
+  check-in -> STOPPED: everything to zero; B1/B2 going silent or disconnecting -> PAUSED
   at once, PiShock STOP, audio silenced, the stop cue, and the bridge's own
   out-of-character line.
 * Bursts (pulls, off-window B2), sustained tension, another sensor dropping,
@@ -61,7 +61,8 @@ class State(str, Enum):
 
 
 OOC_STOP = ("[bridge] OUT OF CHARACTER. The session is stopped ({reason}). Everything is off. "
-            "Are you okay? To go on, reply in a full sentence that includes the word \"{cont}\". "
+            "Are you okay? To go on, write at least {words} words, including \"{cont}\" "
+            "(for example \"I'm good, {cont}\"). "
             "To finish, type \"{end}\".")
 OOC_PAUSE = ("[bridge] OUT OF CHARACTER. Paused ({reason}). Everything is off. To go on: hold B2 for 2 seconds, "
              "or say \"{cont}\" and press B2, or press B2 and type a sentence with \"{cont}\". "
@@ -132,6 +133,7 @@ class StateCore:
         self.b2_off: deque[float] = deque()
         self.last_frame: dict[str, float] = {}
         self.reconnected_at: dict[str, float] = {}
+        self.link_down: set[str] = set()   # buttons reported disconnected and not back yet
         self.decisions: dict[int, tuple[str, float]] = {}
         self.expired: dict[int, str] = {}          # decisions whose default applied: id -> kind
         self._next_decision = 1
@@ -198,7 +200,8 @@ class StateCore:
             self.note(f'card "{card.short()}" withdrawn ({why})')
 
     def _fmt(self, template: str, reason: str) -> str:
-        return template.format(reason=reason, cont=self.cfg.continue_word, end=self.cfg.end_word)
+        return template.format(reason=reason, cont=self.cfg.continue_word, end=self.cfg.end_word,
+                               words=self.cfg.confirm_min_words)
 
     def _has_stop_word(self, text: str, stop_words=None) -> bool:
         words = set(re.findall(r"[a-zäöüß']+", text.lower()))
@@ -339,6 +342,11 @@ class StateCore:
         2 s or a spoken "continue" with B2 (Diara's choice). Everything starts from zero either way."""
         if self.opened_at is None or self.state not in (State.STOPPED, State.PAUSED):
             return []
+        if self._b1_missing():
+            # Never back to play without the stop button. The spoken safeword and typed stop words still work.
+            self.note("resume refused: B1 is not connected")
+            return [Post("[bridge] B1 isn't connected, so everything stays off. When B1 is back, go on the "
+                         "same way.")]
         self.state = State.RUNNING
         self.stopped_since = None
         self.pause_continue_at = None
@@ -350,6 +358,12 @@ class StateCore:
             self.note(f"resumed after the pause ({how})")
         return (self._beacon("off") + [Cue("resume"), Post("[bridge] Resuming. Everything starts from zero.")]
                 + self.ask("resume", "DECIDE resume"))
+
+    def _b1_missing(self) -> bool:
+        if "B1" in self.link_down:
+            return True
+        return (self.cfg.require_frames
+                and self.now() - self.last_frame.get("B1", -math.inf) > self.cfg.stale_frame_s)
 
     def end(self, reason: str = "ended") -> list:
         if self.state is State.ENDED:
@@ -616,14 +630,17 @@ class StateCore:
     def _checkin_answered(self, duration: float) -> list:
         took = self.now() - (self.checkin_opened_at or self.now())
         self.checkin_until = None
-        self.truth(f"check-in answered in {took:.1f}s")
         if self.state is State.PAUSED:
+            # Not a check-in (there are none during play): a B2 press on the way out of a pause. Before, every
+            # such press reached the Master as "check-in answered" on the truth line.
+            self.note("B2 pressed during the pause")
             self.pause_checkin_ok = True
             said = getattr(self, "pause_continue_at", None)
             if said is not None and self.now() - said <= self.cfg.pause_voice_window_s:
                 return self._resume_now('"continue" said, then B2')
             return [Post(f"[bridge] B2 pressed. To go on: say \"{self.cfg.continue_word}\", hold B2 for "
                          f"{self.cfg.pause_hold_s:g} s, or type a sentence with \"{self.cfg.continue_word}\".")]
+        self.truth(f"check-in answered in {took:.1f}s")
         self._schedule_checkin()
         return self._beacon("green" if self.game_run else "off") + self.ask("checkin_answered", "DECIDE tone")
 
@@ -640,9 +657,11 @@ class StateCore:
         self.log.write("sensor", sensor=sensor, label=label, connected=connected)
         if connected:
             self.reconnected_at[label] = self.now()
+            self.link_down.discard(label)
             return []
-        if label == "B1":
-            return self.stop("B1 disconnected")     # without B1 there is no stop button: everything stops
+        self.link_down.add(label)
+        # Diara, 2026-12-20: a quick B1 drop pauses, like B2. A stop broke every game for a blip. Everything is
+        # off either way, and nothing resumes until B1 is back (_resume_now).
         return self.pause(f"{label} disconnected")
 
     def _on_bridge(self, data: dict) -> list:
@@ -1199,9 +1218,7 @@ class StateCore:
                 # The bridge pauses a button's heartbeat while it is held (a ping would split the press).
                 allowed = self.cfg.held_grace_s if self.pressed.get(label) else self.cfg.stale_frame_s
                 if silence > allowed:
-                    if label == "B1":
-                        return self.stop("B1 readings stopped")
-                    actions += self.pause("B2 readings stopped")   # B1 still stops: a B2 blip pauses only
+                    actions += self.pause(f"{label} readings stopped")   # a blip pauses (Diara, 2026-12-20)
         if self.mic_confirmed and now - self.mic_level_at > self.cfg.mic_silent_s and self.state is not State.ENDED:
             self.mic_confirmed = False
             self.note("microphone not confirmed any more (no readings: off, muted in Windows or disconnected)")

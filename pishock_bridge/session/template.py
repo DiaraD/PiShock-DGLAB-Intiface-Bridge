@@ -210,8 +210,9 @@ Outputs (the bridge clamps everything to these ceilings):
 {outputs}
 {pulse_text(cfg)}
 Buttons: {buttons}. B1 is the participant's stop: it always stops everything, at once, without you.
-B1 twice within a second makes it a pause instead (everything off either way; resume: B2, then a typed
-sentence with "continue"). B2 is play: it never pauses. If B2 drops, the session pauses; if B1 drops, it stops.
+B1 twice within a second makes it a pause instead (everything off either way; the participant resumes a
+pause by holding B2 2 s, or "continue" spoken + B2, or B2 + a typed sentence with "continue"). B2 is play: it
+never pauses. If B1 or B2 drops, the session pauses; it can't resume until B1 is back.
 Whatever the position or prop, B1 stays in the participant's hand or within reach. If a task would make
 that hard, the task is wrong: change the task, never the rule.
 Microphone: "mic=confirmed" in your context line means the bridge has heard clear speech and is still

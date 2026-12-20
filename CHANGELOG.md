@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — after Diara's run on 2e0245c (2026-12-20)
+
+- **A quick B1 drop pauses instead of stopping** (Diara's decision: a stop for a blip broke every game). B1 or B2 going silent or disconnecting pauses; everything is off either way. Nothing resumes until B1 is back. A B1 *press* still stops at once.
+- **Fix: a fast B1 double tap became a stop.** The PawPrint code held every release that came within 1 s of a heartbeat ping (pings go out every second, so nearly every release) for 60 ms, waiting for a re-press, and merged a second tap that quick into the first: the bridge saw one 0.25 s press. Only a release within 0.25 s of a ping can be a ping's split now. The stop itself still fires on the first press; the second press turns it into a pause.
+- **Fix: a Coyote that dropped could only come back after restarting the app.** Its Bluetooth worker ended silently on a connect that Windows cancelled ("Reconnecting 47L121000 without pairing mode…" and then nothing, 16:58 and 17:07). Reconnect and Reset Bluetooth then went to a dead worker. A cancelled connect is now a failed attempt (retried as usual), a worker that ends anyway logs why and starts again, and Reconnect/Release restart a worker that is gone.
+- **Pair on a device that is already connected does nothing** ("already connected; Pair is not needed"). It used to drop the good link, and the Coyote then wasn't advertising.
+- **Fix: the Windows paired-device fallback never worked** ("expected a WinRT object, not 'str'").
+- **The stop message names the 3-word rule** (it still said "a full sentence"), and **B2 presses during a pause no longer reach the Master as "check-in answered"** on the truth line: they are notes now.
+- **The build's tests use a new temp folder every run**, so a folder Windows still holds can't fail the build ("Access is denied").
+
 ## Unreleased — typed resume: 3 words
 
 - **A typed resume needs 3 words, not 4** (Diara's decision): "everything good continue" now resumes. Fewer words are refused with a line that names the rule ("write at least 3 words, including "continue"").

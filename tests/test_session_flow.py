@@ -64,7 +64,7 @@ def test_the_default_game_waits_for_the_masters_reaction_to_an_answer():
     assert core.state is State.PAUSED
 
 
-def test_b2_lost_pauses_and_b1_lost_stops():
+def test_b2_lost_pauses_and_b1_lost_pauses_too():
     core, clock, _ = opened()
     core.handle(Event("sensor", {"label": "B2", "connected": False}))
     assert core.state is State.PAUSED and "PAUSE: B2 disconnected" in notes(core)
@@ -74,7 +74,25 @@ def test_b2_lost_pauses_and_b1_lost_stops():
     core.tick()
     assert core.state is State.PAUSED                              # a B2 blip (the 12:13 stop) now pauses
     core.handle(Event("sensor", {"label": "B1", "connected": False}))
-    assert core.state is State.STOPPED
+    assert core.state is State.PAUSED                              # still paused, not stopped
+
+
+def test_a_quick_b1_drop_pauses_and_nothing_resumes_until_b1_is_back():
+    # Diara, 2026-12-20: "B1 quick disconnect go into pause not stop mode, otherwise it breaks all games".
+    core, clock, _ = opened()
+    core.handle(Event("sensor", {"label": "B1", "connected": False}))
+    assert core.state is State.PAUSED and "PAUSE: B1 disconnected" in notes(core)
+    hold_b2_without_readings(core, clock, 2.5)
+    assert core.state is State.PAUSED and "resume refused: B1 is not connected" in notes(core)
+    core.handle(Event("chat_user", {"text": "I am fine, continue"}))
+    assert core.state is State.PAUSED
+    core.handle(Event("sensor", {"label": "B1", "connected": True}))
+    core.handle(Event("frame", {"label": "B1"}))
+    core.handle(Event("frame", {"label": "B2"}))
+    hold_b2_without_readings(core, clock, 2.5)
+    assert core.state is State.RUNNING
+    press(core, clock, "B1")
+    assert core.state is State.STOPPED                             # a B1 press still stops at once
 
 
 def test_the_microphone_state_is_said_out_loud():
@@ -175,3 +193,21 @@ def test_three_words_with_continue_resume_and_one_word_is_refused_with_the_rule(
     assert any(isinstance(a, Post) and "at least 3 words" in a.text and '"continue"' in a.text for a in out)
     core.handle(Event("chat_user", {"text": "everything good continue"}))
     assert core.state is State.RUNNING
+
+
+def test_the_stop_message_names_the_3_word_rule_and_pause_presses_are_not_check_ins():
+    # Diara's run 2026-12-20: the stop message still asked for "a full sentence", and B2 presses during a pause
+    # reached the Master as "check-in answered in 52.0s" although there are no check-ins.
+    core, clock, _ = opened()
+    out = press(core, clock, "B1")
+    stop = next(a.text for a in out if isinstance(a, Post) and "OUT OF CHARACTER" in a.text)
+    assert "at least 3 words" in stop and "full sentence" not in stop
+    clock.t += 0.3
+    core.handle(Event("button", {"label": "B1", "pressed": True}))          # B1 twice: pause
+    assert core.state is State.PAUSED
+    clock.t += 1
+    press(core, clock, "B2")
+    core.handle(Event("heard", {"text": "continue", "confidence": 0.8}))
+    assert core.state is State.RUNNING
+    assert not any("check-in" in t for t in truths(core))
+    assert "B2 pressed during the pause" in notes(core)
