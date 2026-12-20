@@ -13,11 +13,18 @@ python -m pip install --upgrade pip
 if errorlevel 1 goto fail
 python -m pip install -r requirements-build.txt
 if errorlevel 1 goto fail
-rem The tests keep their temporary files in build\pytest-tmp: the shared folder in %TEMP% can be
-rem left locked (Access is denied at the very end of an otherwise passing run).
+rem The tests keep their temporary files in a NEW folder under build\pytest-runs on every build.
+rem pytest deletes its temp folder before it starts, and a folder that Windows still holds open
+rem (an Explorer window, a virus scan, a process left over) stopped the whole build with
+rem "Access is denied". Old run folders are cleaned up quietly; one that is still locked is
+rem simply left for the next build.
+if exist "%~dp0build\pytest-tmp" rd /s /q "%~dp0build\pytest-tmp" >nul 2>&1
+if exist "%~dp0build\pytest-runs" for /d %%D in ("%~dp0build\pytest-runs\*") do rd /s /q "%%D" >nul 2>&1
+if not exist "%~dp0build\pytest-runs" mkdir "%~dp0build\pytest-runs"
+set "PYTEST_RUN=%~dp0build\pytest-runs\run-%RANDOM%%RANDOM%"
 rem -rfE: a short summary of every failure at the end. faulthandler_timeout: a test running over
 rem 3 minutes prints where it is stuck (and keeps running).
-python -m pytest -q -rfE -o faulthandler_timeout=180 --basetemp "%~dp0build\pytest-tmp"
+python -m pytest -q -rfE -o faulthandler_timeout=180 --basetemp "%PYTEST_RUN%"
 if errorlevel 1 goto fail
 python -m PyInstaller --clean --noconfirm --onefile --windowed --name PiShock-Intiface-Bridge --collect-submodules pishock_bridge --collect-submodules websockets --collect-submodules bleak --collect-submodules winrt --collect-all soundfile --add-data "pishock_bridge\play\worker.py;pishock_bridge\play" --add-data "pishock_bridge\play\cues;pishock_bridge\play\cues" --add-data "pishock_bridge\session\templates;pishock_bridge\session\templates" main.py
 if errorlevel 1 goto fail
