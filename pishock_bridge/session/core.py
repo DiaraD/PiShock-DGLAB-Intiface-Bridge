@@ -324,7 +324,8 @@ class StateCore:
         if self.cfg.continue_word.lower() not in text.lower():
             return []
         if len(words) < self.cfg.confirm_min_words:
-            return [Post("[bridge] Please answer in a full sentence.")]
+            return [Post(f"[bridge] To go on, write at least {self.cfg.confirm_min_words} words, including "
+                         f"\"{self.cfg.continue_word}\" (for example \"I'm good, {self.cfg.continue_word}\").")]
         if self.opened_at is None:          # stopped before it opened: back to waiting, not into the session
             self.state = State.SETUP
             self.stopped_since = None

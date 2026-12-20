@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — typed resume: 3 words
+
+- **A typed resume needs 3 words, not 4** (Diara's decision): "everything good continue" now resumes. Fewer words are refused with a line that names the rule ("write at least 3 words, including "continue"").
+
 ## Unreleased — after Diara's Bluetooth test (2026-12-19, 16:41)
 
 - **Fix: a long B2 hold paused the session when it was let go.** A held button sends no readings; the bridge allowed that while it was held, but at the release it judged the silence by the normal 3-second rule (12.8 s hold, paused 60 ms after). Every press and release now counts as a sign of life.

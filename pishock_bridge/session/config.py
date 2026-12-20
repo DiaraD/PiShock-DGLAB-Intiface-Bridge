@@ -97,7 +97,7 @@ class SessionConfig:
     stop_words: list[str] = field(default_factory=lambda: ["stop", "red", "safeword"])
     continue_word: str = "continue"
     end_word: str = "end"
-    confirm_min_words: int = 4
+    confirm_min_words: int = 3         # Diara, 2026-12-20: "everything good continue" must resume
 
     # Words spoken into the microphone (hear.text)
     spoken_stop_words: list[str] = field(default_factory=lambda: ["red"])   # stop, like B1; never resume

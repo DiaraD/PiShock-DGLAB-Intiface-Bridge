@@ -2,7 +2,7 @@
 reaction comes before the next game, the microphone said out loud, a dry-run Master that reacts."""
 import asyncio
 
-from pishock_bridge.session.actions import AskConductor, Event, Say
+from pishock_bridge.session.actions import AskConductor, Event, Post, Say
 from pishock_bridge.session.conductor import ScriptedConductor
 from pishock_bridge.session.core import State
 from pishock_bridge.session import wire
@@ -163,4 +163,15 @@ def test_after_a_stop_only_a_typed_sentence_resumes():
     core.handle(Event("heard", {"text": "continue", "confidence": 0.9}))
     assert core.state is State.STOPPED
     core.handle(Event("chat_user", {"text": "I am fine, continue please"}))
+    assert core.state is State.RUNNING
+
+
+def test_three_words_with_continue_resume_and_one_word_is_refused_with_the_rule():
+    # Diara: "everything good continue" was refused (4 words needed). Now 3.
+    core, clock, _ = opened()
+    press(core, clock, "B1")
+    out = core.handle(Event("chat_user", {"text": "continue"}))
+    assert core.state is State.STOPPED
+    assert any(isinstance(a, Post) and "at least 3 words" in a.text and '"continue"' in a.text for a in out)
+    core.handle(Event("chat_user", {"text": "everything good continue"}))
     assert core.state is State.RUNNING

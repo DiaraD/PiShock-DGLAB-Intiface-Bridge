@@ -233,7 +233,7 @@ def test_pause_needs_checkin_then_full_sentence():
     assert core.state is State.PAUSED and "B2 first" in r[0].text
     press(core, clock, "B2", 0.2)
     r = core.handle(Event("chat_user", {"text": "continue"}))
-    assert core.state is State.PAUSED and "full sentence" in r[0].text
+    assert core.state is State.PAUSED and "at least 3 words" in r[0].text
     core.handle(Event("chat_user", {"text": "I'm fine and I want to continue."}))
     assert core.state is State.RUNNING
 
