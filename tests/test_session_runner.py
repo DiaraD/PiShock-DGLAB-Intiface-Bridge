@@ -211,6 +211,10 @@ def test_stop_resume_and_end_through_the_session(shub):
         assert wait_until(lambda: any(c[1] == ("stop",) for c in shub.audio.names("sound")))
         assert wait_until(lambda: any(c[1][0] == runner.cfg.ooc_stop_line for c in shub.audio.names("speak")))
         fake.typed.append("I'm okay, let's continue with it")
+        assert wait_until(lambda: runner.core.state is State.PAUSED, timeout=4)   # a stop leads into a pause
+        press(shub, 2)
+        time.sleep(2.3)
+        press(shub, 2, False)                                          # B2 held 2 s: go on
         assert wait_until(lambda: runner.core.state is State.RUNNING, timeout=4)
         shub.release_all_external()                                   # the panic button stops the session too
         assert wait_until(lambda: runner.core.state is State.STOPPED)
@@ -276,7 +280,7 @@ def test_session_status_and_stop_through_the_api(shub):
         assert not reply["ok"]
         shub.start_session(conductor=FakeConductor({"*": None}))
         reply = await request(ws, type="session.status")
-        assert reply["ok"] and reply["state"] == "SETUP" and reply["template"] == "30-minute session"
+        assert reply["ok"] and reply["state"] == "SETUP" and reply["template"] == "Master-hosted session"
         reply = await request(ws, type="session.stop")
         assert reply["ok"]
         await ws.close()
@@ -320,6 +324,10 @@ def test_a_dry_run_runs_the_real_session_with_a_scripted_master(shub, monkeypatc
         press(shub, 1)
         assert wait_until(lambda: runner.core.state is State.STOPPED)
         shub.session_typed("I'm okay, let's continue from here")
+        assert wait_until(lambda: runner.core.state is State.PAUSED)     # a stop leads into a pause
+        press(shub, 2)
+        time.sleep(2.3)
+        press(shub, 2, False)
         assert wait_until(lambda: runner.core.state is State.RUNNING)
         screen = shub.session_status()["screen"]
         whos = {line["who"] for line in screen}
@@ -472,5 +480,27 @@ def test_a_level_to_a_dropped_output_is_reported_and_drops_and_returns_are_noted
         asyncio.run_coroutine_threadsafe(zap(), runner.loop).result(timeout=3)
         last = runner.snapshot()["pulse"]["last"]
         assert last["intensity"] == 10 and last["result"] == "failed: not connected"
+    finally:
+        beats.stop.set()
+
+
+def test_session_page_changes_reach_a_running_session_and_its_length_is_diaras(shub):
+    # Diara: "any changes in the settings mid game should carry over" (a ceiling he lowers, a zap limit).
+    configure(shub)
+    shub.settings.session["session_minutes"] = 0
+    beats = Heartbeats(shub)
+    try:
+        shub.start_session(conductor=FakeConductor({"*": None}))
+        runner = shub.session
+        assert runner.template.minutes == 0 and runner.snapshot()["minutes"] == 0
+        assert runner.cfg.kinds and runner.cfg.patterns.get("coyote")      # the pattern library is there
+        outputs = [dict(o) for o in shub.settings.session["outputs"]]
+        estim = next(o for o in outputs if o["name"] == "estim-a")
+        estim["ceiling"] = 15
+        shub.settings.session["outputs"] = outputs
+        shub.session_settings_changed()
+        assert wait_until(lambda: runner.cfg.output(estim["id"]).ceiling == 15)
+        assert wait_until(lambda: any("Diara changed the settings" in str(e.get("text", ""))
+                                      for e in runner.log.since(0, {"note"})))
     finally:
         beats.stop.set()

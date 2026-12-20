@@ -181,6 +181,8 @@ def test_after_a_stop_only_a_typed_sentence_resumes():
     core.handle(Event("heard", {"text": "continue", "confidence": 0.9}))
     assert core.state is State.STOPPED
     core.handle(Event("chat_user", {"text": "I am fine, continue please"}))
+    assert core.state is State.PAUSED                             # a stop leads into a pause (Diara, 2026-12-20)
+    hold_b2_without_readings(core, clock, 2.5)
     assert core.state is State.RUNNING
 
 
@@ -192,6 +194,8 @@ def test_three_words_with_continue_resume_and_one_word_is_refused_with_the_rule(
     assert core.state is State.STOPPED
     assert any(isinstance(a, Post) and "at least 3 words" in a.text and '"continue"' in a.text for a in out)
     core.handle(Event("chat_user", {"text": "everything good continue"}))
+    assert core.state is State.PAUSED
+    hold_b2_without_readings(core, clock, 2.5)
     assert core.state is State.RUNNING
 
 

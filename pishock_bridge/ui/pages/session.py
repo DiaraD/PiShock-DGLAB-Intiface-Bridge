@@ -6,7 +6,6 @@ import webbrowser
 from tkinter import ttk
 
 from ...session import setup
-from ...session.template import list_templates
 from ..session_display import SessionDisplay, screen_choices
 from ..theme import C, F, S
 from ..widgets import Card, Segmented, Stepper, Switch, section_label
@@ -36,13 +35,12 @@ class SessionPage(Page):
         run.pack(fill='x')
         top = ttk.Frame(run.body, style='Card.TFrame')
         top.pack(fill='x')
-        ttk.Label(top, text='Template', style='Card.TLabel').pack(side='left')
-        self.templates = list_templates()
-        self.template = tk.StringVar(value=self._template_title((app.settings.session or {}).get('template')))
-        combo = ttk.Combobox(top, textvariable=self.template, values=[t for _i, t in self.templates],
-                             state='readonly', width=26)
-        combo.pack(side='left', padx=(S(10), 0))
-        combo.bind('<<ComboboxSelected>>', lambda e: self._save(template=self._template_id(self.template.get())))
+        # The Master hosts every game (the 30-minute template is gone): only the length is chosen here.
+        ttk.Label(top, text='Length', style='Card.TLabel').pack(side='left')
+        self.minutes = tk.StringVar(value=f"{float((app.settings.session or {}).get('session_minutes', 30)):g}")
+        Stepper(top, self.minutes, 0, 1440, 5, unit='min', width=5,
+                onchange=lambda *_a: self._save_minutes()).pack(side='left', padx=(S(10), 0))
+        ttk.Label(top, text='(0 = no limit)', style='Faint.Card.TLabel').pack(side='left', padx=(S(4), 0))
         self.start_button = ttk.Button(top, text='Start', style='Accent.TButton', command=self.start)
         self.start_button.pack(side='left', padx=(S(16), 0))
         self.dry_button = ttk.Button(top, text='Dry run', command=self.dry_run)
@@ -153,8 +151,10 @@ class SessionPage(Page):
         grid.pack(fill='x')
         self.rule_vars = {}
         for row, (key, label, low, high, step, unit, default) in enumerate((
-                ('pulse_intensity', 'Pulse (default)', 0, 100, 5, '%', 10),
-                ('pulse_min_interval_s', 'Pulses at most every', 10, 120, 5, 's', 10),
+                ('pulse_intensity', 'Zap when the Master names no strength', 0, 100, 5, '%', 10),
+                ('pulse_seconds', 'Zap when the Master names no length', 0.1, 15, 0.1, 's', 0.3),
+                ('debt_threshold', 'Punishment available at debt', 1, 1000, 1, '', 5),
+                ('points_threshold', 'Praise round at points', 1, 1000, 1, '', 10),
                 ('truth_window_s', "Answer window for the Master's questions", 10, 120, 5, 's', 30),
                 ('update_every_s', 'Tell the Master at least every', 0, 300, 5, 's', 30),
                 ('master_max_tokens', 'The Master answers at most', 128, 16384, 128, 'tokens', 1500))):
@@ -163,6 +163,28 @@ class SessionPage(Page):
             self.rule_vars[key] = var
             Stepper(grid, var, low, high, step, unit=unit, width=5,
                     onchange=lambda *_a, k=key: self._save_rule(k)).grid(row=row, column=1, sticky='w')
+        row = ttk.Frame(rules.body, style='Card.TFrame')
+        row.pack(fill='x', pady=(S(8), 0))
+        ttk.Label(row, text='Debt and points', style='Card.TLabel', width=28).pack(side='left')
+        self.ledger_text = tk.StringVar(value='')
+        ttk.Label(row, textvariable=self.ledger_text, style='Card.TLabel').pack(side='left')
+        ttk.Button(row, text='Reset debt and points', style='Ghost.TButton',
+                   command=self.reset_ledger).pack(side='left', padx=(S(10), 0))
+        self._show_ledger()
+        row = ttk.Frame(rules.body, style='Card.TFrame')
+        row.pack(fill='x', pady=(S(8), 0))
+        ttk.Label(row, text='Your pattern files', style='Card.TLabel', width=28).pack(side='left')
+        from ...session.library import wav_folder_path
+        self.wav_folder = tk.StringVar(value=str(saved.get('wav_folder') or wav_folder_path('')))
+        folder_entry = ttk.Entry(row, textvariable=self.wav_folder, width=40)
+        folder_entry.pack(side='left')
+        folder_entry.bind('<FocusOut>', lambda e: self._save_folder())
+        folder_entry.bind('<Return>', lambda e: self._save_folder())
+        ttk.Button(row, text='Open folder', style='Ghost.TButton',
+                   command=self.open_folder).pack(side='left', padx=(S(8), 0))
+        wrap_label(rules.body, 'Audio files (WAV, MP3, FLAC, OGG) in this folder become e-stim patterns the Master '
+                               'can pick, by file name, next to the standard library.',
+                   style='Faint.Card.TLabel', fill='x', pady=(S(4), 0))
         row = ttk.Frame(rules.body, style='Card.TFrame')
         row.pack(fill='x', pady=(S(8), 0))
         ttk.Label(row, text='Bluetooth adapter holds', style='Card.TLabel', width=28).pack(side='left')
@@ -186,20 +208,24 @@ class SessionPage(Page):
         self.heard = tk.BooleanVar(value=saved.get('heard_to_master', True))
         Switch(row, self.heard, command=lambda: self._save(heard_to_master=self.heard.get())).pack(side='left')
         wrap_label(rules.body, 'Always on, whatever is set here: B1 stops everything at once (B1 twice: a pause '
-                               'instead); the spoken safeword, a stop word typed in the chat or losing B1 stop; '
-                               'losing B2 pauses. There are no check-ins: the Master asks yes/no questions '
-                               'instead. Only the participant\'s typed sentence with "continue" resumes.',
+                               'instead); the spoken safeword or a stop word typed in the chat stop; losing B1 or '
+                               'B2 pauses. After a stop, your typed sentence with "continue" leads into a pause; '
+                               'from a pause, hold B2 2 s (or say "continue" and press B2). The game that was '
+                               'broken off starts again. There are no check-ins: the Master asks yes/no questions '
+                               'instead. Changes here apply at once, during a session too.',
                    style='Faint.Card.TLabel', fill='x', pady=(S(10), 0))
 
         app.on('session', self.on_session)
         self.rescan()
 
     # ------------------------------------------------------------ helpers
-    def _template_title(self, template_id):
-        return next((t for i, t in self.templates if i == template_id), self.templates[0][1] if self.templates else '')
-
-    def _template_id(self, title):
-        return next((i for i, t in self.templates if t == title), 'thirty-minutes')
+    def _save_minutes(self):
+        try:
+            value = float(self.minutes.get())
+        except ValueError:
+            return
+        if 0 <= value <= 1440:
+            self._save(session_minutes=int(value) if value.is_integer() else value, template='hosted')
 
     def _save(self, **changes) -> bool:
         return self.app.apply_session_settings(**changes)
@@ -209,7 +235,40 @@ class SessionPage(Page):
             value = float(self.rule_vars[key].get())
         except ValueError:
             return
-        self._save(**{key: int(value) if value.is_integer() else value})
+        self._save(**{key: int(value) if value.is_integer() and key != 'pulse_seconds' else value})
+
+    def _save_folder(self):
+        from ...session.library import wav_folder_path
+        text = self.wav_folder.get().strip()
+        default = str(wav_folder_path(''))
+        self._save(wav_folder='' if text in ('', default) else text)
+
+    def open_folder(self):
+        import os
+        import subprocess
+        import sys
+        from ...session.library import wav_folder_path
+        folder = wav_folder_path(self.wav_folder.get().strip())
+        try:
+            if sys.platform == 'win32':
+                os.startfile(str(folder))          # noqa: S606 - opens Explorer on the user's own folder
+            else:
+                subprocess.Popen(['xdg-open', str(folder)])
+        except Exception as exc:
+            self.app.set_error(f'Could not open {folder}: {exc}')
+
+    def _show_ledger(self):
+        try:
+            ledger = self.app.hub.session_ledger()
+            saved = self.app.settings.session or {}
+            self.ledger_text.set(f"debt {ledger['debt']} of {saved.get('debt_threshold', 5)} · points "
+                                 f"{ledger['points']} of {saved.get('points_threshold', 10)}")
+        except Exception:
+            self.ledger_text.set('')
+
+    def reset_ledger(self):
+        self.app.hub.session_ledger_reset()
+        self._show_ledger()
 
     def _save_bluetooth_limit(self):
         try:
@@ -300,7 +359,8 @@ class SessionPage(Page):
             return
         header = ttk.Frame(self.output_rows, style='Card.TFrame')
         header.pack(fill='x')
-        for text, width in (('Use', 5), ('Name', 12), ('Device', 26), ('Role', 16), ('Ceiling', 14)):
+        for text, width in (('Use', 5), ('Name', 12), ('Device', 26), ('Role', 16), ('Max', 14),
+                            ('Zap length / gap', 30)):
             ttk.Label(header, text=text, style='Muted.Card.TLabel', width=width).pack(side='left')
         self.output_vars = []
         for index, output in enumerate(outputs):
@@ -320,25 +380,41 @@ class SessionPage(Page):
             tk.Label(row, text=f'{dot} {device}', bg=C.surface, fg=C.text if info.get('connected') else C.faint,
                      font=F.base, width=26, anchor='w').pack(side='left')
             Segmented(row, (('level', 'Level'), ('pulse', 'Pulse')), output.get('role', 'level'),
-                      lambda v, i=index: self._set_output(i, role=v), bg=C.surface).pack(side='left',
-                                                                                     padx=(0, S(8)))
+                      lambda v, i=index: self._set_output(i, role=v, rebuild=True),
+                      bg=C.surface).pack(side='left', padx=(0, S(8)))
             ceiling = tk.StringVar(value=str(output.get('ceiling', 0)))
             Stepper(row, ceiling, 0, 100, 5, unit='%', width=4,
                     onchange=lambda *_a, i=index, v=ceiling: self._set_output(i, ceiling=v.get())).pack(side='left')
+            if output.get('role') == 'pulse':
+                # Diara's limits for zaps: anything inside is the Master's to choose
+                length = tk.StringVar(value=f"{float(output.get('max_seconds', 1.0)):g}")
+                Stepper(row, length, 0.1, 15, 0.5, unit='s', width=4,
+                        onchange=lambda *_a, i=index, v=length: self._set_output(i, max_seconds=v.get())
+                        ).pack(side='left', padx=(S(10), 0))
+                gap = tk.StringVar(value=f"{float(output.get('gap_s', (self.app.settings.session or {}).get('pulse_min_interval_s', 10))):g}")
+                Stepper(row, gap, 0, 600, 1, unit='s gap', width=4,
+                        onchange=lambda *_a, i=index, v=gap: self._set_output(i, gap_s=v.get())
+                        ).pack(side='left', padx=(S(6), 0))
             self.output_vars.append((use, name, ceiling))
 
-    def _set_output(self, index, **changes):
+    def _set_output(self, index, rebuild=False, **changes):
         outputs = [dict(o) for o in (self.app.settings.session or {}).get('outputs', [])]
         if not 0 <= index < len(outputs):
             return
-        if 'ceiling' in changes:
-            try:
+        try:
+            if 'ceiling' in changes:
                 changes['ceiling'] = max(0, min(100, int(float(changes['ceiling']))))
-            except ValueError:
-                return
+            if 'max_seconds' in changes:
+                changes['max_seconds'] = max(0.1, min(15.0, float(changes['max_seconds'])))
+            if 'gap_s' in changes:
+                changes['gap_s'] = max(0.0, min(600.0, float(changes['gap_s'])))
+        except ValueError:
+            return
         outputs[index].update(changes)
         if self._save(outputs=outputs):
             self._fill_checklist()
+            if rebuild:
+                self._fill_outputs()
 
     def _fill_checklist(self):
         for child in self.check_rows.winfo_children():
@@ -489,7 +565,8 @@ class SessionPage(Page):
         minutes = snap.get('minutes') or 0
         names = {'SETUP': 'Waiting to open', 'RUNNING': 'Running', 'PAUSED': 'Paused', 'STOPPED': 'STOPPED',
                  'ENDED': 'Ended'}
-        headline = f"{names.get(state, state)} · {clock // 60:02d}:{clock % 60:02d} of {minutes:g} min"
+        headline = (f"{names.get(state, state)} · {clock // 60:02d}:{clock % 60:02d} "
+                    + (f"of {minutes:g} min" if minutes else "(no time limit)"))
         if snap.get('dry_run'):
             headline = 'DRY RUN · ' + headline
         if snap.get('phase_id'):
@@ -518,6 +595,11 @@ class SessionPage(Page):
         if snap.get('error'):
             parts.append(snap['error'])
         self.detail_text.set(' · '.join(parts))
+        ledger = snap.get('ledger')
+        if ledger:
+            self.ledger_text.set(f"debt {ledger['debt']} of {ledger['debt_threshold']} · points "
+                                 f"{ledger['points']} of {ledger['points_threshold']}"
+                                 + (f" · {snap['round']} round" if snap.get('round') else ''))
         results = snap.get('results') or []
         self.result_text.set('Last results: ' + ', '.join(result_label(r) for r in results) if results else '')
 

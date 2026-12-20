@@ -43,11 +43,13 @@ from typing import Callable
 
 from . import wire
 from .cards import NEEDS_MIC, Card, CheckRun, parse_check, short
-from .actions import (Alert, AskConductor, Countdown, Cue, Event, GameNote, Light, Metronome, Post, Prepare,
-                      Pulse, Say, SetLevel, StopAll, Voice)
+from .actions import (Alert, AskConductor, Countdown, Cue, Event, GameNote, Light, Metronome, Pattern, Post,
+                      Prepare, Pulse, Say, SetLevel, StopAll, Voice)
 from .commands import Command, parse_reply
 from .config import SessionConfig
-from .games import GameRun
+from .games import GameRun, GameSpec, custom_spec
+from .ledger import Ledger
+from .library import SavedGames, find_pattern
 from .sessionlog import SessionLog
 from .template import Template
 
@@ -73,7 +75,7 @@ DEFAULT_TONE_ON_TIMEOUT = {"checkin_answered": "cold"}
 class StateCore:
     def __init__(self, cfg: SessionConfig, log: SessionLog, clock: Callable[[], float] = time.perf_counter,
                  rng: random.Random | None = None, template: Template | None = None,
-                 history: dict | None = None):
+                 history: dict | None = None, ledger: Ledger | None = None, saved: SavedGames | None = None):
         self.cfg = cfg
         self.log = log
         self.clock = clock
@@ -143,6 +145,21 @@ class StateCore:
         self.stop_reason = ""
         self.alerted = False
         self.marker_t = self.clock()
+        # 2026-12-20 round (Diara's decisions and the Master's answers)
+        self.ledger = ledger if ledger is not None else Ledger()
+        self.saved = saved if saved is not None else SavedGames()
+        self.custom: dict[str, GameSpec] = {}           # games the Master invented this session
+        self.save_asked: set[str] = set()
+        self.save_question: str | None = None           # the open yes/no is "keep this game?"
+        self.judge_game: dict | None = None             # a judge-measured game waiting for judge:
+        self.interrupted: str | None = None             # the game a stop or pause broke off: it comes back
+        self.round: str | None = None                   # punishment | praise
+        self.praise_pending = False
+        self.truth_wish: list[str] | None = None        # the open question is a wish list (praise round)
+        self.pulse_last: dict[str, float] = {}          # output id -> last zap
+        self.patterns_now: dict[str, str] = {}          # output id -> the pattern the session set
+        self.last_reply_at = self.clock()
+        self.silent_noted_at = -math.inf
 
     # ------------------------------------------------------------ helpers
     def now(self) -> float:
@@ -189,6 +206,8 @@ class StateCore:
     def _close_truth(self) -> None:
         self.truth_question = self.truth_until = self.truth_opened_at = None
         self.truth_yesno = False
+        self.truth_wish = None
+        self.save_question = None
         self.yesno_presses = []
         self.yesno_retries = 0
 
@@ -234,9 +253,21 @@ class StateCore:
         return [AskConductor(decision_id, kind, line)]
 
     # ------------------------------------------------------------ transitions
+    def _remember_interrupted(self) -> None:
+        """The game a stop or pause breaks off (running, on its title card, or about to start) comes back with
+        a fresh clock after the pause (Diara: otherwise a pause skips the game)."""
+        if self.state is not State.RUNNING:
+            return
+        name = (self.game_run.spec.name if self.game_run is not None else
+                self.title["name"] if self.title is not None else
+                self.pending_game[0] if self.pending_game is not None else None)
+        if name:
+            self.interrupted = name
+
     def stop(self, reason: str) -> list:
         """Any state -> STOPPED (ENDED: outputs to zero only). Instant, no model. A stop before the session
         opened is a real stop too: B2 can't open it until the participant confirms in his own words."""
+        self._remember_interrupted()
         actions: list = [StopAll(reason)]
         self._zero_levels()
         self._end_game(silent=True)
@@ -248,6 +279,8 @@ class StateCore:
             return actions
         self._withdraw_truth("stopped")
         self._withdraw_card("stopped")
+        if self.round == "praise":
+            self.round = None                   # a wish open at a stop is dropped (the Master can open another)
         self.pending_game = None
         self.title = None
         self.state = State.STOPPED
@@ -280,7 +313,10 @@ class StateCore:
     def pause(self, reason: str) -> list:
         if self.state is not State.RUNNING:
             return []
+        self._remember_interrupted()
         self._withdraw_truth("paused")
+        if self.round == "praise":
+            self.round = None
         self._withdraw_card("paused")
         self.pending_game = None
         self.title = None
@@ -309,6 +345,7 @@ class StateCore:
                              "Check that the buttons are connected on the Dashboard.")]
         self.state = State.RUNNING
         self.opened_at = self.now()
+        self.last_reply_at = self.now()
         self.rest_until = self.now() + (self.template.rest_s if self.template else 0)
         self._schedule_checkin()
         self.note(f"session opened ({source})")
@@ -335,6 +372,23 @@ class StateCore:
             self.note("ready again after a stop before the start", confirmation=text[:200])
             return self._beacon("off") + [Post("[bridge] Ready again. Press B2 (or type here) when you are, "
                                                "and the session opens.")]
+        if self.state is State.STOPPED:
+            # Diara, 2026-12-20: a stop leads into a pause, so he can get back into position before anything
+            # starts. From the pause he goes on the usual way (hold B2, or "continue" and B2).
+            self.state = State.PAUSED
+            self.stopped_since = None
+            self.stop_reason = ""
+            self.pause_checkin_ok = False
+            self.pause_continue_at = None
+            self.checkin_until = None
+            self.checkin_opened_at = self.now()
+            self.note("stop confirmed by the participant: now paused", confirmation=text[:200])
+            self.show_line(self.cfg.ooc_pause_line, "ooc", True)
+            return (self._beacon("cyan", "off", "slow")
+                    + [Say(self.cfg.ooc_pause_line, "neutral", ooc=True),
+                       Post(f"[bridge] Thank you. Paused now, so you can get back into position. To go on: hold "
+                            f"B2 for {self.cfg.pause_hold_s:g} seconds, or say \"{self.cfg.continue_word}\" and "
+                            "press B2.")])
         return self._resume_now("typed", text)
 
     def _resume_now(self, how: str, text: str = "") -> list:
@@ -356,8 +410,12 @@ class StateCore:
             self.note("resumed after the participant's confirmation", confirmation=text[:200])
         else:
             self.note(f"resumed after the pause ({how})")
-        return (self._beacon("off") + [Cue("resume"), Post("[bridge] Resuming. Everything starts from zero.")]
-                + self.ask("resume", "DECIDE resume"))
+        actions = self._beacon("off") + [Cue("resume"), Post("[bridge] Resuming. Everything starts from zero.")]
+        name, self.interrupted = self.interrupted, None
+        if name and self._game_spec(name) is not None:
+            self.note(f"{name} restarted after the pause")
+            actions += self.start_game(name, "restarted after the pause")
+        return actions + self.ask("resume", "DECIDE resume")
 
     def _b1_missing(self) -> bool:
         if "B1" in self.link_down:
@@ -374,20 +432,44 @@ class StateCore:
         self.state = State.ENDED
         self.ended_at = self.now()
         self._end_game(silent=True)
+        self.interrupted = None
         self.decisions.clear()
         self._zero_levels()
         self.note(f"END: {reason}")
         return [StopAll(f"end: {reason}")] + self._beacon("off") + [Post("[bridge] Session ended. Everything is off.")]
 
     # ------------------------------------------------------------ games and schedule
+    def _game_spec(self, name: str) -> GameSpec | None:
+        """A game by name: the template's library, then the Master's games of this session, then saved ones."""
+        spec = self.template.game(name) if self.template is not None else None
+        if spec is not None:
+            return spec
+        low = str(name).lower()
+        spec = next((g for n, g in self.custom.items() if n.lower() == low), None)
+        if spec is not None:
+            return spec
+        fields = next((f for n, f in self.saved.games.items() if n.lower() == low), None)
+        if fields is not None:
+            spec, _why = custom_spec({**fields, "save": "no"})
+            if spec is not None:
+                self.custom[spec.name] = spec
+            return spec
+        return None
+
     def start_game(self, name: str, source: str) -> list:
         """With title cards (the default): first the game's rules, shown and spoken, then B2 starts its clock.
         Nobody is thrown into a game whose rules they haven't seen."""
-        if self.state is not State.RUNNING or self.template is None:
+        if self.state is not State.RUNNING:
             return []
-        spec = self.template.game(name)
+        spec = self._game_spec(name)
         if spec is None:
             self.note(f"unknown game {name!r} ({source})")
+            return []
+        if spec.grade in ("words", "quiet") and spec.custom and not self.mic_confirmed:
+            self.note(f"game {spec.name} refused: microphone not confirmed (it listens)")
+            return []
+        if spec.pulls and not (self.cfg.buttons.get("B3") or self.cfg.buttons.get("B4")):
+            self.note(f"game {spec.name} refused: no B3/B4 today")
             return []
         if not self.cfg.title_cards:
             return self._begin_game(spec.name, source)
@@ -399,7 +481,8 @@ class StateCore:
         self.title = {"name": spec.name, "source": source, "describe": spec.describe, "seconds": spec.seconds,
                       "shown_at": self.now()}
         self.note(f"game {spec.name} shown ({source}): waiting for B2 ready")
-        rules = f"Next: {spec.name}. {spec.describe}"
+        rules = (f"Next: {spec.name}. {spec.describe}" if len(spec.describe.split()) <= 30
+                 else f"Next: {spec.name}. The rules are on the screen.")
         return actions + [Say(rules, "neutral", ooc=True), Say(self.cfg.title_ready_line, "neutral", ooc=True),
                           Post(f"[bridge] Next game: {spec.name} ({spec.seconds:g} s). {spec.describe} "
                                "Press B2 when ready.")]
@@ -411,7 +494,7 @@ class StateCore:
         return self._begin_game(title["name"], f'{title["source"]}, ready {how}')
 
     def _begin_game(self, name: str, source: str) -> list:
-        spec = self.template.game(name)
+        spec = self._game_spec(name)
         actions = self._end_game(silent=True) if self.game_run else []
         if self.card is not None and not self.card.ended and self.card.game != spec.name:
             self._withdraw_card(f"game {spec.name} started")
@@ -453,17 +536,32 @@ class StateCore:
             return [Metronome(0, 0)] if run.spec.metronome_bpm else []
         result = run.result()
         self.results.append(result)
+        if result.get("grade") == "judge":
+            result["phase"] = self.phase_id
+            self.judge_game = result
         if card is not None:                # the game's grade is the card's measured result
             card.result, card.ended = {"what": "card", "card": card.short(), "by": "measured",
                                        "result": result.get("grade", "none")}, True
         if run.spec.grade == "race":
             self.history[run.spec.name] = max(self.history.get(run.spec.name, 0), len(run.presses))
-        self.note("result: " + GameRun.summary(result))
+        if result.get("grade") == "judge":
+            self.note(f"result: {run.spec.name} ended: not measured, score it with judge:pass|miss")
+        else:
+            self.note("result: " + GameRun.summary(result))
         self.rest_until = self.now() + (self.template.rest_s if self.template else 0)
         actions = self._beacon("off")
         if run.spec.metronome_bpm:
             actions.append(Metronome(0, 0))
-        return actions + self.ask("game_done", "DECIDE next")
+        actions += self.ask("game_done", "DECIDE next")
+        spec = run.spec
+        if (spec.custom and spec.save == "ask" and spec.name not in self.save_asked
+                and spec.name not in self.saved.games):
+            # Diara: ask after the game whether to keep it
+            self.save_asked.add(spec.name)
+            actions += self._ask_truth(f"Keep the game {spec.name} for later sessions?", yesno=True)
+            if self.truth_until is not None:
+                self.save_question = spec.name
+        return actions
 
     def _default_game(self) -> str | None:
         """The rule's default when the Master hasn't chosen: next: if set, else the phase's least-played game."""
@@ -480,8 +578,8 @@ class StateCore:
         if self.template is None or self.opened_at is None:
             return []
         minutes = self.session_time() / 60.0
-        if minutes >= self.template.minutes:
-            return self.end("the template's time is up")
+        if self.template.minutes and minutes >= self.template.minutes:
+            return self.end("the session's time is up")
         phase = self.template.phase_at(minutes)
         if phase.id == self.phase_id:
             return []
@@ -519,6 +617,42 @@ class StateCore:
         for name in data.get("back", []):
             self.note(f"{name} connected again")
         return []
+
+    LIVE_RULES = ("pulse_intensity", "pulse_seconds", "truth_window_s", "update_every_s", "debt_threshold",
+                  "points_threshold", "spoken_stop_words", "heard_to_master", "civet_cut", "session_minutes")
+
+    def _on_settings(self, data: dict) -> list:
+        """Diara changed something on the Session page during the session: limits and rules apply at once
+        (outputs and buttons stay as the session started). A level above a lowered ceiling comes down now."""
+        fresh = data.get("cfg")
+        if fresh is None:
+            return []
+        actions: list = []
+        changed = []
+        for role in self.cfg.outputs:
+            new = fresh.output(role.id)
+            if new is None:
+                continue
+            for attr, unit, label in (("ceiling", " %", "max"), ("max_seconds", " s", "max length"),
+                                      ("gap_s", " s", "gap")):
+                before, after = getattr(role, attr), getattr(new, attr)
+                if before != after:
+                    setattr(role, attr, after)
+                    changed.append(f"{role.name} {label} {before:g}{unit} -> {after:g}{unit}")
+            if role.id in self.levels and self.levels[role.id] > role.ceiling:
+                self.levels[role.id] = int(role.ceiling)
+                actions.append(SetLevel(role.id, int(role.ceiling)))
+        for attr in self.LIVE_RULES:
+            before, after = getattr(self.cfg, attr), getattr(fresh, attr)
+            if before != after:
+                setattr(self.cfg, attr, after)
+                changed.append(f"{attr} {before} -> {after}")
+        if "session_minutes" in " ".join(changed) and self.template is not None and getattr(self.template,
+                                                                                               "hosted", False):
+            self.template.minutes = float(self.cfg.session_minutes)
+        if changed:
+            self.note("Diara changed the settings: " + "; ".join(changed))
+        return actions
 
     def output_name(self, output_id: str) -> str:
         return next((o.name for o in self.cfg.outputs if o.id == output_id), output_id)
@@ -577,6 +711,8 @@ class StateCore:
         self.pressed[label] = False
         duration = now - self.press_t.get(label, now)
         valid = duration <= self.cfg.valid_press_max_s
+        if label == "B2" and self.game_run is not None and self.game_run.spec.b2 and self.state is State.RUNNING:
+            self.game_run.release(now)          # a hold game measures how long B2 stayed down
         if self.state is State.RUNNING:
             owned = self._card_owns(label)
             if owned is not None:
@@ -681,6 +817,14 @@ class StateCore:
         self.note(f"civet edge: cut #{self.cuts}")
         return actions
 
+    def _on_ledger_reset(self, data: dict) -> list:
+        """The Session page's debug button: debt and points back to 0."""
+        self.ledger.reset()
+        self.round = None if self.round == "punishment" else self.round
+        self.praise_pending = False
+        self.note("Diara reset the debt and the points to 0")
+        return []
+
     def _on_hotkey(self, data: dict) -> list:
         name = data.get("name")
         if name == "stop":
@@ -710,6 +854,12 @@ class StateCore:
                 return self.end("participant ended it")
             return self.resume(text)
         if self.state is State.RUNNING and self.truth_until is not None:
+            if self.truth_wish is not None:
+                pick = self._wish_pick(text)
+                if pick is not None:
+                    return self._wish_answer(pick, "typed")
+                self.note(f"participant typed: {text[:120]}")
+                return []
             if self.truth_yesno:
                 answer = self._yes_or_no(text)
                 if answer is not None:
@@ -747,6 +897,13 @@ class StateCore:
             if self.state is State.SETUP:
                 spoken = [Say(self.cfg.mic_ok_line, "neutral", ooc=True)]   # said only when it really is
         if self.state is State.RUNNING and self.truth_until is not None:
+            if self.truth_wish is not None:
+                pick = self._wish_pick(text)
+                if pick is None:
+                    heard["how"] = "not a wish number: press B2 that many times"
+                    return []
+                heard["how"] = f"wish {pick}"
+                return self._wish_answer(pick, "spoken")
             if self.truth_yesno:
                 answer = self._yes_or_no(text)
                 if answer is None:
@@ -825,6 +982,7 @@ class StateCore:
                 return []
             self.decisions.pop(decision_id)
         self.conductor_misses = 0
+        self.last_reply_at = self.now()
         cmd = parse_reply(text)
         self.log.write("reply", decision=decision_id, text=text[:1000], unknown=cmd.unknown)
         return self.apply(cmd, unsolicited=decision_id is None)
@@ -855,7 +1013,12 @@ class StateCore:
             self.note(f'prelude set: "{cmd.prelude}"' if cmd.prelude else "prelude cleared")
             if cmd.prelude:
                 actions.append(Prepare([("neutral", cmd.prelude)]))
+        # Bookkeeping, in any state: the Master decides what a miss costs and what good earns.
+        for kind, delta, reason in cmd.ledger:
+            actions += self._ledger(kind, delta, reason)
         if self.state is not State.RUNNING:
+            if cmd.patterns or cmd.new_game or cmd.round:
+                self.note(f"pattern/game/round refused (state {self.state.value})")
             if cmd.device == "pulse" or (cmd.level and cmd.level != "hold") or cmd.levels or cmd.game \
                     or cmd.metronome or cmd.countdown:
                 self.log.write("refused", why=f"state {self.state.value}", device=cmd.device, level=cmd.level)
@@ -875,7 +1038,26 @@ class StateCore:
         if cmd.tone:
             self.tone = cmd.tone
         if cmd.device == "pulse":
-            actions += self._pulse(cmd.pulse_intensity)
+            actions += self._pulse(cmd.pulse_intensity, cmd.pulse_seconds, cmd.pulse_target)
+        if cmd.patterns:
+            actions += self._patterns(cmd.patterns)
+        if cmd.round:
+            actions += self._round(cmd.round)
+        if cmd.new_game:
+            spec, why = custom_spec(cmd.new_game)
+            if spec is None:
+                self.note(f"game:new refused: {why}")
+            elif self.template is not None and self.template.game(spec.name) is not None:
+                self.note(f"game:new refused: {spec.name} is already a game in the library")
+            else:
+                self.custom[spec.name] = spec
+                if spec.save == "yes":
+                    replaced = self.saved.save(spec.name, spec.fields)
+                    self.note(f"game {spec.name} kept for later sessions" + (" (replaced the old one)"
+                                                                             if replaced else ""))
+                if len(spec.describe.split()) > 30:
+                    self.note(f"game {spec.name}: rules over 30 words are shown on the title card, not read out")
+                cmd.game = spec.name
         if cmd.level:
             actions += self._level({None: cmd.level})
         if cmd.levels:
@@ -898,7 +1080,7 @@ class StateCore:
         speaks = bool(cmd.text and "no grammar" not in cmd.unknown
                       and (cmd.force_tts or len(cmd.text.split()) <= self.cfg.speak_max_words))
         line_words = len(cmd.text.split()) if speaks else 0
-        game_card = bool(cmd.game and cmd.card and self.template is not None and self.template.game(cmd.game))
+        game_card = bool(cmd.game and cmd.card and self._game_spec(cmd.game))
         if cmd.game and cmd.check:
             self.note("check ignored: a game was started in the same reply (the game's grade is the result)")
         if cmd.game:
@@ -976,7 +1158,7 @@ class StateCore:
         """card: with game: in one reply - the card goes with the game's rules, and the game grades it."""
         if self._card_standing():
             self._withdraw_card("replaced")
-        card = Card(text, self.phase_id, self.now(), game=self.template.game(game).name)
+        card = Card(text, self.phase_id, self.now(), game=self._game_spec(game).name)
         self.card = card
         self.note(f'card "{card.short()}" shown with game {card.game}')
         return self._card_says(card, 0, rule=False) + [Post(f"[bridge] Card ({card.game}): {text}")]
@@ -1042,6 +1224,13 @@ class StateCore:
         """judge:pass|miss "reason": the running card, else the last card of THIS phase, else the latest answer
         in this phase. A measured result stands; nothing from an earlier phase is ever scored again."""
         now = self.now()
+        game = self.judge_game
+        if game is not None and game.get("phase") == self.phase_id:
+            self.judge_game = None
+            game["grade"] = verdict
+            game["why"] = reason
+            self.note(f'judged {verdict}: game {game["game"]}' + (f' "{reason}"' if reason else ""))
+            return
         card = self.card if (self.card is not None and self.card.phase == self.phase_id) else None
         answer = self.last_answer if (self.last_answer is not None and self.last_answer["phase"] == self.phase_id
                                       and not self.last_answer.get("judged")) else None
@@ -1134,6 +1323,7 @@ class StateCore:
     def _yesno_answer(self, answer: str, how: str) -> list:
         """yes / no / unclear. An answer also counts as a check-in: the participant was clearly there."""
         question = self.truth_question or ""
+        keep = self.save_question
         if answer == "unclear" and self.yesno_retries == 0:
             self.yesno_retries = 1
             self.yesno_presses = []
@@ -1149,6 +1339,14 @@ class StateCore:
                        how=how)
         self._remember_answer(question, answer)
         self._schedule_checkin()
+        if keep is not None and answer in ("yes", "no"):
+            spec = self.custom.get(keep)
+            if answer == "yes" and spec is not None:
+                replaced = self.saved.save(spec.name, spec.fields)
+                self.note(f"game {spec.name} kept for later sessions (Diara said yes)"
+                          + (" (replaced the old one)" if replaced else ""))
+            else:
+                self.note(f"game {keep} not kept (Diara said no)")
         return self.ask("truth", "DECIDE truth")
 
     def _speech(self, cmd: Command) -> list:
@@ -1156,25 +1354,217 @@ class StateCore:
         self.show_line(cmd.text, self.tone, spoken, "" if spoken else "too long to be spoken: shown here only")
         return [Say(cmd.text, self.tone)] if spoken else []
 
-    def _pulse(self, requested: int | None) -> list:
-        output = self.cfg.pulse_output
+    def _pulse(self, strength: int | None, seconds: float | None = None, target: str | None = None) -> list:
+        """A zap inside Diara's limits for that output: anything inside is the Master's to choose; more is capped
+        and said; too soon is refused with the time left."""
         now = self.now()
-        if not output:
+        if target:
+            outputs = self.cfg.pulse_named(target)
+            if not outputs:
+                self.note(f"pulse refused (no pulse output called {target!r})")
+                return []
+        else:
+            outputs = [self.cfg.pulse_output] if self.cfg.pulse_output else []
+        if not outputs:
             self.log.write("refused", why="no pulse output configured", device="pulse")
             self.note("pulse refused (no pulse output)")
             return []
-        if now - self.pulse_last_at < self.cfg.pulse_min_interval_s:
-            self.log.write("refused", why="pulse interval", device="pulse")
-            self.note("pulse refused (too soon)")
+        actions = []
+        for output_id in outputs:
+            role = self.cfg.output(output_id)
+            name = role.name
+            left = float(role.gap_s) - (now - self.pulse_last.get(output_id, -math.inf))
+            if left > 0:
+                self.log.write("refused", why="pulse gap", device="pulse", output=name)
+                self.note(f"pulse refused (too soon): {name} gap {math.ceil(left)} s remaining")
+                continue
+            want = int(strength if strength is not None else self.cfg.pulse_intensity)
+            length = float(seconds if seconds is not None else self.cfg.pulse_seconds)
+            capped = []
+            intensity = min(want, int(role.ceiling))
+            if want > intensity:
+                capped.append(f"strength capped to {intensity} % (asked {want} %)")
+            length_now = max(0.1, min(length, float(role.max_seconds)))
+            if length > length_now:
+                capped.append(f"length capped to {length_now:g} s (asked {length:g} s)")
+            if intensity <= 0:
+                self.log.write("refused", why="intensity 0", device="pulse")
+                continue
+            self.pulse_last[output_id] = now
+            self.pulse_last_at = now
+            self.note(f"pulse {name} {intensity}% {length_now:g}s" + (" - " + "; ".join(capped) if capped else ""))
+            actions.append(Pulse(output_id, intensity, length_now))
+        return actions
+
+    def pulse_wait(self) -> dict[str, int]:
+        """Pulse outputs still in their gap: name -> seconds left (the Master's context line)."""
+        now, out = self.now(), {}
+        for role in self.cfg.pulse_outputs:
+            left = float(role.gap_s) - (now - self.pulse_last.get(role.id, -math.inf))
+            if left > 0:
+                out[role.name] = math.ceil(left)
+        return out
+
+    # ------------------------------------------------------------ patterns
+    def _patterns(self, wanted: dict) -> list:
+        """pattern:estim=Tide - every DG-LAB output matching the name gets the pattern. A name not in the library
+        is refused and said, never silently kept."""
+        library = self.cfg.patterns or {}
+        actions = []
+        for name, pattern in wanted.items():
+            outputs = [o for o in self.cfg.any_named(name) if self.cfg.kinds.get(o, "coyote") in ("coyote",
+                                                                                                  "opossum")]
+            if not outputs:
+                self.note(f"pattern refused: no e-stim or vibe output called {name!r}")
+                continue
+            for output_id in outputs:
+                label = self.cfg.output_name(output_id)
+                current = self.patterns_now.get(output_id, "the saved one")
+                if str(pattern).lower() in ("off", "saved", "default", "none"):
+                    self.patterns_now.pop(output_id, None)
+                    self.note(f"pattern {label}: back to the saved one")
+                    actions.append(Pattern(output_id, None, None, "saved"))
+                    continue
+                family = self.cfg.kinds.get(output_id, "coyote")
+                found = find_pattern(library, family, pattern)
+                if found is None:
+                    self.note(f"pattern refused: {pattern!r} is not in the library for {label} "
+                              f"(still {current})")
+                    continue
+                shown, key, audio = found
+                self.patterns_now[output_id] = shown
+                self.note(f"pattern {label}: {shown}" + (" (your audio file)" if audio else ""))
+                actions.append(Pattern(output_id, key, audio, shown))
+        return actions
+
+    # ------------------------------------------------------------ debt, points, rounds
+    def _ledger(self, kind: str, delta: int, reason: str) -> list:
+        actions: list = []
+        if self.state is State.ENDED:
             return []
-        intensity = min(int(requested if requested is not None else self.cfg.pulse_intensity),
-                        int(self.cfg.ceilings[output]))
-        if intensity <= 0:
-            self.log.write("refused", why="intensity 0", device="pulse")
+        if not delta:
             return []
-        self.pulse_last_at = now
-        self.note(f"pulse {self.cfg.output_name(output)} {intensity}% {self.cfg.pulse_seconds:g}s")
-        return [Pulse(output, intensity, self.cfg.pulse_seconds)]
+        if not reason:
+            reason = "(no reason given)"
+            self.note(f"{kind} changed without a reason: give one with every change")
+        threshold = int(self.cfg.debt_threshold if kind == "debt" else self.cfg.points_threshold)
+        old, new, clamped = self.ledger.change(kind, delta, reason)
+        if clamped:
+            self.note(f"{kind} can't go below 0: clamped to 0 (asked {delta:+d} from {old})")
+        self.note(f'{kind} {new - old:+d} "{reason}": now {new} of {threshold}')
+        if kind == "debt":
+            if old < threshold <= new:
+                text = f"Debt is at {new}. That is the threshold Diara set. Punishment is available."
+                self.note(text + " (round:punishment opens it)")
+                actions.append(Post(f"[bridge] {text}"))
+            if self.round == "punishment" and new == 0:
+                self.round = None
+                self.note("punishment over: the debt is paid")
+                actions.append(Post("[bridge] Punishment over: the debt is paid."))
+        elif old < threshold <= new:
+            self.praise_pending = True          # opens as soon as nothing else is open (tick)
+        return actions
+
+    def _round(self, what: str) -> list:
+        if what == "end":
+            if self.round is None:
+                self.note("round:end ignored: no round is open")
+                return []
+            ended, self.round = self.round, None
+            if self.truth_wish is not None:
+                self._withdraw_truth("round ended")
+            self.note(f"{ended} round ended (the Master)")
+            return [Post(f"[bridge] {ended.capitalize()} round over.")]
+        if what == "punishment":
+            debt, threshold = self.ledger.debt, int(self.cfg.debt_threshold)
+            if debt < threshold:
+                self.note(f"punishment refused: debt {debt} is under the threshold {threshold}")
+                return []
+            self.round = "punishment"
+            self.note(f"punishment round open: debt {debt}")
+            return [Post(f"[bridge] Punishment round. Debt: {debt}.")]
+        return self._open_praise("the Master")
+
+    def wish_items(self) -> list[str]:
+        """The wishes Diara can pick, built from what he has and the limits he set: more or less of each level
+        output (never past its ceiling), a rest, and always "no wish"."""
+        items = []
+        for output_id, level in self.levels.items():
+            role = self.cfg.output(output_id)
+            if role is None or role.ceiling <= 0:
+                continue
+            if level < role.ceiling:
+                items.append(f"more {role.name}")
+            if level > 0:
+                items.append(f"less {role.name}")
+        items = items[:6]
+        items += ["a rest: everything off for a minute", "no wish"]
+        return items
+
+    def _open_praise(self, source: str) -> list:
+        if self.state is not State.RUNNING:
+            self.note("praise refused: not running")
+            return []
+        if self.truth_until is not None or self._card_busy() or self.title is not None or self.game_run is not None:
+            self.praise_pending = True          # opens when the game, question, card or title card is done
+            self.note("praise round opens when the current game or question is over")
+            return []
+        self.praise_pending = False
+        self.round = "praise"
+        items = self.wish_items()
+        self._close_truth()
+        now = self.now()
+        self.truth_question = "Make a wish"
+        self.truth_opened_at = now
+        self.truth_until = now + 2 * float(self.cfg.truth_window_s)
+        self.truth_yesno = True
+        self.truth_wish = items
+        self.truth(f"praise round ({source}): wish list " + "; ".join(f"{i + 1} {w}" for i, w in enumerate(items)),
+                   question="wish")
+        listed = ". ".join(f"{self._number_word(i + 1)}: {w}" for i, w in enumerate(items))
+        return [Say("Praise round. Make a wish.", "praise"),
+                Say(listed + ". Press two that many times, or say the number.", "neutral", ooc=True),
+                Post("[bridge] Praise round. Make a wish (press B2 that many times, say the number, or type it): "
+                     + "; ".join(f"{i + 1} = {w}" for i, w in enumerate(items)))]
+
+    @staticmethod
+    def _number_word(n: int) -> str:
+        return ("zero one two three four five six seven eight nine ten".split() + [str(n)] * 99)[n] if n <= 10 \
+            else str(n)
+
+    def _wish_pick(self, text: str) -> int | None:
+        """A wish chosen in words: a number ("3", "three") or the wish itself."""
+        items = self.truth_wish or []
+        low = text.lower()
+        words = re.findall(r"[a-z0-9]+", low)
+        names = {self._number_word(i): i for i in range(1, 11)}
+        for word in words:
+            if word.isdigit() and 1 <= int(word) <= len(items):
+                return int(word)
+            if word in names and names[word] <= len(items):
+                return names[word]
+        for index, item in enumerate(items, 1):
+            if item in low:
+                return index
+        return None
+
+    def _wish_answer(self, index: int | None, how: str) -> list:
+        items = self.truth_wish or []
+        if index is None and self.yesno_retries == 0:
+            self.yesno_retries = 1
+            self.yesno_presses = []
+            self.truth_until = self.now() + float(self.cfg.truth_window_s)
+            self.truth("wish unclear: asked again", question="wish")
+            return [Say("Unclear. Press two that many times, or say the number.", "neutral", ooc=True)]
+        self._close_truth()
+        self.round = None
+        if index is None:
+            self.truth("wish unclear: no wish taken", question="wish", answer="unclear", how=how)
+        else:
+            wish = items[index - 1]
+            self.truth(f'wish ({how}): {index} "{wish}"', question="wish", answer=wish, how=how)
+            self._remember_answer("wish", wish)
+        return self.ask("truth", "DECIDE wish")
 
     def _level(self, wanted: dict) -> list:
         """wanted: {None: value} for every level output, or {name or group: value}."""
@@ -1225,8 +1615,17 @@ class StateCore:
         if self.state is State.RUNNING:
             if self.truth_yesno and self.yesno_presses and now - self.yesno_presses[-1] >= self.cfg.yesno_gap_s:
                 n = len(self.yesno_presses)
-                actions += self._yesno_answer("yes" if n == 1 else "no" if n == 2 else "unclear", "B2")
-            if self.truth_until is not None and now > self.truth_until and not self.yesno_presses:
+                if self.truth_wish is not None:
+                    actions += self._wish_answer(n if 1 <= n <= len(self.truth_wish) else None, "B2")
+                else:
+                    actions += self._yesno_answer("yes" if n == 1 else "no" if n == 2 else "unclear", "B2")
+            if self.truth_until is not None and now > self.truth_until and not self.yesno_presses \
+                    and self.truth_wish is not None:
+                self.truth("no wish chosen in time", question="wish")
+                self._close_truth()
+                self.round = None
+                actions += self.ask("truth", "DECIDE wish")
+            elif self.truth_until is not None and now > self.truth_until and not self.yesno_presses:
                 if self.cfg.scheduled_checkins:
                     self.truth(f'no answer to "{short(self.truth_question or "")}" in '
                                f'{float(self.cfg.truth_window_s):g} s: check-in instead', question=self.truth_question)
@@ -1299,6 +1698,24 @@ class StateCore:
                 default = self._default_game()
                 if default:
                     actions += self.start_game(default, "bridge default")
+        if (self.state is State.RUNNING and self.praise_pending and self.truth_until is None
+                and not self._card_busy() and self.title is None and self.game_run is None):
+            # the points reached Diara's threshold: the praise round opens by itself and spends them
+            threshold = int(self.cfg.points_threshold)
+            if self.ledger.points >= threshold:
+                self.ledger.change("points", -threshold, "praise round opened (threshold reached)")
+                self.note(f"points reached {threshold}: praise round opens (points -{threshold}, now "
+                          f"{self.ledger.points})")
+                actions += self._open_praise("points threshold")
+            else:
+                actions += self._open_praise("the Master")
+        if (self.state is State.RUNNING and self.cfg.master_silent_note_s
+                and now - self.last_reply_at >= self.cfg.master_silent_note_s
+                and now - self.silent_noted_at >= self.cfg.master_silent_note_s):
+            self.silent_noted_at = now
+            minutes = (now - self.last_reply_at) / 60
+            self.note(f"no reply from you for {minutes:.0f} min: the session is waiting for you (nothing runs "
+                      "by itself)")
         if (self.cfg.update_every_s and self.state in (State.RUNNING, State.PAUSED, State.STOPPED)
                 and not self.decisions and now - self.last_ask_at >= self.cfg.update_every_s
                 and self.log.since(self.marker_t, {"note", "truth"})):

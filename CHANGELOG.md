@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — the Master hosts (Diara's decisions and the Master's answers, 2026-12-20)
+
+- **The 30-minute template is gone.** The Master hosts every game; nothing starts by itself, and a silent Master is noted after 5 minutes. Diara sets the length on the Session page (0 = no limit). The old games stay available by name.
+- **A stop leads into a pause, and a pause restarts the game.** The typed sentence after a stop puts the session into a pause (time to get back into position); from there hold B2 or "continue" + B2. The game that was broken off comes back with its title card and a fresh clock.
+- **Zaps inside Diara's range:** per pulse output a max strength, max length (up to 15 s) and gap (0 or more), on the Session page. `device:pulse:50:3`; caps and "gap N s remaining" are reported. The Powerbox can be a pulse output too.
+- **E-stim patterns:** `pattern:estim=Tide`, from the standard library, the official waveforms and Diara's own audio files (a folder on the Session page). Confirmed or refused by name. Follows Waveforms page changes live.
+- **Games the Master invents:** `game:new ... measure=count|hold|rhythm|still|quiet|words|motion|pulls|judge save=ask|yes|no`. Kept games come back in later sessions; save=ask asks Diara after the game.
+- **Debt and good-boy points** with reasons, carried over between sessions, never below 0. A debt threshold makes punishment available (the Master opens it; it ends at 0); a points threshold opens a praise round where Diara picks a wish from a list built from his limits. Reset button on the Session page.
+- **Session page changes apply during a session** (ceilings, zap limits, thresholds, rules); a level above a lowered ceiling comes down at once.
+
 ## Unreleased — after Diara's run on 2e0245c (2026-12-20)
 
 - **A quick B1 drop pauses instead of stopping** (Diara's decision: a stop for a blip broke every game). B1 or B2 going silent or disconnecting pauses; everything is off either way. Nothing resumes until B1 is back. A B1 *press* still stops at once.

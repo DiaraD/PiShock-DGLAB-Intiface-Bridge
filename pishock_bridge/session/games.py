@@ -15,14 +15,26 @@ Grade kinds:
 * gap      the longest time without a press must stay under ``max_gap_s``
 * quiet    seconds louder than ``quiet_db`` (from the microphone) must stay under ``max_loud_s``
 * cuts     civet cuts must stay at or under ``max_cuts``
-* words    the participant reports with close / zero / hold at least ``target`` times
+* words    the participant says one of the game's words at least ``target`` times
+* hold     B2 held down, without letting go, at least ``target`` seconds
+* still    B2 not pressed (at most ``tolerance`` presses)
+* motion   B3/B4 not pulled (at most ``tolerance`` pulls)
+* judge    not measured: the Master scores it with judge:pass|miss
 * none     no grade (free play)
+
+The Master can invent a game in one reply (``game:new``, see ``custom_spec``); a good one can be kept for later
+sessions (library.SavedGames).
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
-KINDS = ("count", "pulls", "on_beat", "timing", "race", "gap", "quiet", "cuts", "words", "none")
+KINDS = ("count", "pulls", "on_beat", "timing", "race", "gap", "quiet", "cuts", "words", "hold", "still", "motion",
+         "judge", "none")
+MEASURES = ("count", "hold", "rhythm", "still", "quiet", "words", "motion", "pulls", "judge")
+RULES_MAX_CHARS = 200      # what the title card shows
+RULES_MAX_WORDS = 30       # what is read out
 
 
 @dataclass
@@ -44,6 +56,9 @@ class GameSpec:
     quiet_db: float = -40.0
     max_loud_s: float = 2.0
     max_cuts: int = 0
+    custom: bool = False               # invented by the Master (game:new)
+    save: str = "no"                   # custom games: yes | no | ask (ask Diara after the game)
+    fields: dict = field(default_factory=dict)   # custom games: the game:new fields, to keep it
 
     @classmethod
     def from_dict(cls, name: str, data: dict) -> "GameSpec":
@@ -78,6 +93,8 @@ class GameRun:
         self.loud_s = 0.0
         self._last_level_t: float | None = None
         self._loud = False
+        self.held_since: float | None = None     # hold: B2 down since
+        self.longest_hold = 0.0
 
     # ------------------------------------------------------------ inputs
     @property
@@ -92,6 +109,17 @@ class GameRun:
             self.presses.append(now)          # the count-in is part of a timing game
         elif self.live(now):
             self.presses.append(now)
+            if self.held_since is None:
+                self.held_since = now
+
+    def release(self, now: float) -> None:
+        if self.held_since is not None:
+            self.longest_hold = max(self.longest_hold, min(now, self.ends_at) - self.held_since)
+            self.held_since = None
+
+    def hold_now(self, now: float) -> float:
+        held = (min(now, self.ends_at) - self.held_since) if self.held_since is not None else 0.0
+        return max(self.longest_hold, held)
 
     def pull(self, now: float) -> None:
         if self.live(now):
@@ -139,6 +167,12 @@ class GameRun:
             return f"loud {self.loud_s:.1f} s of {spec.max_loud_s:g} allowed"
         if kind == "cuts":
             return f"cuts {self.cuts} (allowed {spec.max_cuts})"
+        if kind == "hold":
+            return f"held {self.hold_now(now):.0f} s of {spec.target:g}"
+        if kind == "still":
+            return f"presses {len(self.presses)} (allowed {int(spec.tolerance)})"
+        if kind == "motion":
+            return f"pulls {self.pulls} (allowed {int(spec.tolerance)})"
         return ""
 
     # ------------------------------------------------------------ grading
@@ -218,6 +252,17 @@ class GameRun:
         elif kind == "words":
             out.update(target=int(spec.target),
                        grade="pass" if len(self.words) >= spec.target else "miss")
+        elif kind == "hold":
+            held = self.hold_now(self.ends_at)
+            out.update(longest_hold_s=round(held, 1), target=spec.target,
+                       grade="pass" if held >= spec.target else "miss")
+        elif kind == "still":
+            out.update(grade="pass" if len(self.presses) <= spec.tolerance else "miss", allowed=int(spec.tolerance))
+        elif kind == "motion":
+            out.update(pulls=self.pulls, grade="pass" if self.pulls <= spec.tolerance else "miss",
+                       allowed=int(spec.tolerance))
+        elif kind == "judge":
+            out.update(grade="judge")
         return out
 
     @staticmethod
@@ -225,3 +270,84 @@ class GameRun:
         skip = {"game", "grade"}
         details = ", ".join(f"{k} {v}" for k, v in result.items() if k not in skip and v is not None)
         return f"{result['game']} {result['grade'].upper()}" + (f" ({details})" if details else "")
+
+
+# ------------------------------------------------------------------ games the Master invents
+MEASURE_FIELDS = {
+    "count": "presses, target (pass: presses within tolerance of target)",
+    "hold": "longest_hold_s, target (pass: B2 held without letting go for target seconds)",
+    "rhythm": "beats, on_beat, off_beat, share, delay_ms (pass: share >= 0.7 and off_beat <= tolerance; "
+              "target = beats per minute)",
+    "still": "presses, allowed (pass: B2 pressed at most tolerance times, default 0)",
+    "quiet": "loud_s (pass: at most target seconds of sound, default 2)",
+    "words": "words, target (pass: the word said at least target times; needs word=\"...\")",
+    "motion": "pulls, allowed (pass: B3/B4 pulled at most tolerance times, default 0)",
+    "pulls": "pulls, target (pass: pulls within tolerance of target)",
+    "judge": "nothing measured: you score it with judge:pass|miss after it ends",
+}
+
+
+def custom_spec(fields: dict) -> tuple[GameSpec | None, str]:
+    """A game from the Master's game:new fields, or (None, why it was refused)."""
+    name = str(fields.get("name") or "").strip()
+    rules = str(fields.get("rules") or "").strip()
+    measure = str(fields.get("measure") or ("judge" if str(fields.get("judge", "")).lower() in ("yes", "true", "1")
+                                            else "")).lower()
+    if not name or len(name) > 40:
+        return None, "name=\"...\" is needed (at most 40 characters)"
+    if not rules:
+        return None, "rules=\"...\" is needed: it is what the title card shows"
+    if len(rules) > RULES_MAX_CHARS:
+        return None, f"rules too long for the title card ({len(rules)} characters, at most {RULES_MAX_CHARS})"
+    if measure not in MEASURES:
+        return None, f"measure must be one of {', '.join(MEASURES)}"
+    try:
+        seconds = float(fields.get("seconds", 60))
+        target = float(fields.get("target", 0) or 0)
+        tolerance = float(fields.get("tolerance", 0) or 0)
+        countdown = int(float(fields.get("countdown", 0) or 0))
+    except (TypeError, ValueError):
+        return None, "seconds, target, tolerance and countdown are numbers"
+    if not 5 <= seconds <= 900:
+        return None, "seconds must be 5..900"
+    if not 0 <= countdown <= 10:
+        return None, "countdown must be 0..10"
+    save = str(fields.get("save", "ask")).lower()
+    if save not in ("yes", "no", "ask"):
+        return None, "save must be yes, no or ask"
+    spec = GameSpec(name=name, seconds=seconds, describe=rules, countdown=countdown, custom=True, save=save,
+                    fields={k: v for k, v in fields.items()})
+    if measure == "count":
+        if target < 1:
+            return None, "count needs target=N presses"
+        spec.grade, spec.target, spec.tolerance = "count", target, tolerance
+    elif measure == "hold":
+        if not 1 <= target <= seconds:
+            return None, "hold needs target=N seconds (at most the game's seconds)"
+        spec.grade, spec.target = "hold", target
+    elif measure == "rhythm":
+        bpm = target or 60
+        if not 20 <= bpm <= 300:
+            return None, "rhythm: target is the beats per minute, 20..300"
+        spec.grade, spec.metronome_bpm, spec.target = "on_beat", bpm, float(fields.get("share", 0.7) or 0.7)
+        spec.tolerance = tolerance if "tolerance" in fields else 3
+    elif measure == "still":
+        spec.grade, spec.tolerance = "still", tolerance
+    elif measure == "quiet":
+        spec.grade, spec.b2, spec.max_loud_s = "quiet", False, target or 2.0
+    elif measure == "words":
+        word = str(fields.get("word") or "").strip().lower()
+        if not re.fullmatch(r"[a-z']{2,20}", word):
+            return None, "words needs word=\"...\" (one word)"
+        if target < 1:
+            return None, "words needs target=N times"
+        spec.grade, spec.b2, spec.words, spec.target = "words", False, [word], target
+    elif measure == "motion":
+        spec.grade, spec.b2, spec.pulls, spec.tolerance = "motion", False, True, tolerance
+    elif measure == "pulls":
+        if target < 1:
+            return None, "pulls needs target=N pulls"
+        spec.grade, spec.b2, spec.pulls, spec.target, spec.tolerance = "pulls", False, True, target, tolerance
+    else:
+        spec.grade, spec.b2 = "judge", False
+    return spec, ""

@@ -39,6 +39,14 @@ def context_line(core, kind: str, request: str | None) -> str:
         parts.append(f"next_checkin={max(0, round(core.checkin_due - core.now()))}s")
     if core.next_game:
         parts.append(f"next={core.next_game}")
+    ledger = getattr(core, "ledger", None)
+    if ledger is not None:
+        parts.append(f"debt={ledger.debt}/{core.cfg.debt_threshold} points={ledger.points}/{core.cfg.points_threshold}")
+    if getattr(core, "round", None):
+        parts.append(f"round={core.round}")
+    waits = core.pulse_wait() if hasattr(core, "pulse_wait") else {}
+    if waits:
+        parts.append("pulse_wait=" + ",".join(f"{n}:{s}s" for n, s in waits.items()))
     if core.truth_until is not None:
         parts.append(f"question_open={max(0, round(core.truth_until - core.now()))}s"
                      + ("-yesno" if getattr(core, "truth_yesno", False) else ""))

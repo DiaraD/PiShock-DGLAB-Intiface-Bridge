@@ -1,5 +1,6 @@
 """Session StateCore: every safety rule (carried over from the relay), with a fake clock and no I/O."""
 import random
+from pathlib import Path
 
 import pytest
 
@@ -8,6 +9,8 @@ from pishock_bridge.session.commands import parse_reply
 from pishock_bridge.session.config import OutputRole, SessionConfig
 from pishock_bridge.session.core import State, StateCore
 from pishock_bridge.session.sessionlog import SessionLog
+
+CLASSIC = Path(__file__).parent / "fixtures" / "templates"   # the old 30-minute template, for the rules it tests
 
 B = {"B1": "pawprint:AA:00:00:00:00:01", "B2": "pawprint:AA:00:00:00:00:02",
      "B3": "pawprint:AA:00:00:00:00:03", "B4": "pawprint:AA:00:00:00:00:04"}
@@ -406,7 +409,7 @@ def make_full(template=None, **overrides):
                         **{"update_every_s": 0, "pulse_intensity": 10, "title_cards": False, **overrides}).validate()
     clock = Clock()
     core = StateCore(cfg, SessionLog(None, clock), clock, random.Random(1),
-                     template or load_template("thirty-minutes"), {})
+                     template or load_template("thirty-minutes", CLASSIC), {})
     return core, clock
 
 
@@ -478,7 +481,7 @@ def test_schedule_runs_phases_default_games_and_ends_without_the_master():
     advance(core, clock, 13 * 60, step=0.5)
     assert core.phase_id == "CLOSE"
     advance(core, clock, 2 * 60 + 2, step=0.5)
-    assert core.state is State.ENDED and any("template's time is up" in n for n in notes(core))
+    assert core.state is State.ENDED and any("session's time is up" in n for n in notes(core))
 
 
 def test_the_master_picks_games_and_results_come_back_on_its_next_turn():
@@ -614,23 +617,28 @@ def test_update_turns_send_what_happened_when_the_master_was_quiet():
     assert updates and 'heard: "it\'s getting intense"' in updates[0].line and "request=INFO update" in updates[0].line
 
 
-def test_stop_ends_the_game_without_a_grade_and_resume_rests_first():
+def test_stop_ends_the_game_without_a_grade_and_the_game_restarts_after_the_pause():
+    # Diara, 2026-12-20: the typed sentence after a stop leads into a pause (to get back into position), and the
+    # game the stop broke off comes back with a fresh clock; the broken attempt is not graded.
     core, clock, _ = opened_full()
     core.apply(parse_reply("game:Count"))
     core.handle(Event("button", {"label": "B1", "pressed": True}))
     assert core.game is None and not core.results
     core.handle(Event("chat_user", {"text": "I'm okay, let's continue please"}))
-    assert core.state is State.RUNNING and core.game is None
+    assert core.state is State.PAUSED and core.game is None
+    press(core, clock, "B2", hold=2.5)
+    assert core.state is State.RUNNING and core.game == "Count" and not core.results
+    assert "Count restarted after the pause" in notes(core)
 
 
 def test_templates_load_and_the_brief_tells_the_master_everything():
-    assert ("thirty-minutes", "30-minute session") in list_templates()
-    template = load_template("thirty-minutes")
+    assert list_templates() == [("hosted", "Master-hosted session")]     # the 30-minute template is gone
+    template = load_template("thirty-minutes", CLASSIC)
     assert [p.id for p in template.phases] == ["OPEN", "P1", "BREAK", "P2", "CLOSE"]
     assert len(template.phases[1].games) == 6 and len(template.phases[3].games) == 5
     core, _ = make_full()
     text = brief(template, core.cfg, ["blend", "warm"])
-    for needle in ("estim-a: level, ceiling 40", "shock: pulse, ceiling 15", "level:estim=30,vibe=+10",
+    for needle in ("estim-a: level, ceiling 40", "shock: pulse (zaps up to 15 %", "level:estim=30,vibe=+10",
                    'prepare:TONE "line"', "OddBeats", "Voices: blend, warm", "can never"):
         assert needle in text
     with pytest.raises(ValueError):
@@ -651,20 +659,21 @@ def test_context_line_has_levels_by_name_and_the_next_checkin():
 
 # ---------------------------------------------------------------- the Master's wiring (requirements memo R1-R5)
 def test_brief_states_the_pulse_from_the_real_settings():
-    core, _ = make_full(pulse_min_interval_s=20, pulse_intensity=25)
-    text = brief(load_template("thirty-minutes"), core.cfg)
-    assert ("Pulse: device:pulse sends one 0.3 s pulse to shock at 15 % (device:pulse:N sets the intensity; "
-            "anything above the ceiling of 15 % is capped). At most one pulse every 20 s") in text
-    assert 'pulse refused (too soon)' in text and "0.3 s, at most every 10 s" not in text
+    core, _ = make_full(pulse_intensity=25)
+    core.cfg.outputs[-1].max_seconds, core.cfg.outputs[-1].gap_s = 5.0, 20.0
+    text = brief(load_template("thirty-minutes", CLASSIC), core.cfg)
+    assert "shock: up to 15 % and 5 s, at least 20 s between zaps. Anything inside them is yours to choose." in text
+    assert "device:pulse:50:3" in text and "device:pulse alone gives 15 % for 0.3 s" in text
+    assert 'pulse refused (too soon): NAME gap N s remaining' in text and "capped to" in text
     core, _ = make_full()
     core.cfg.outputs = [o for o in core.cfg.outputs if o.role != "pulse"]
-    assert "Pulse: no pulse output is configured; device:pulse is refused." in brief(load_template("thirty-minutes"),
-                                                                                    core.cfg)
+    assert "Pulse: no pulse output is configured; device:pulse is refused." in brief(
+        load_template("thirty-minutes", CLASSIC), core.cfg)
 
 
 def test_brief_documents_every_tone_tts_hold_and_the_answer_deadline():
     core, _ = make_full()
-    text = brief(load_template("thirty-minutes"), core.cfg)
+    text = brief(load_template("thirty-minutes", CLASSIC), core.cfg)
     for tone in ("praise", "scold", "tease", "command", "neutral", "cold", "flat", "playful"):
         assert tone in text
     from pishock_bridge.session.commands import TONES
@@ -717,7 +726,7 @@ def test_the_brief_survives_markdown_and_its_examples_parse():
     once in review). No placeholder may use angle brackets, and the examples must do what they say."""
     import re as _re
     core, _ = make_full()
-    text = brief(load_template("thirty-minutes"), core.cfg)
+    text = brief(load_template("thirty-minutes", CLASSIC), core.cfg)
     assert not _re.search(r"<[A-Za-z/][^>]*>", text)
     example = _re.search(r"e\.g\. (prepare:\S+ \"[^\"]+\")", text).group(1)
     cmd = parse_reply(example)
@@ -842,7 +851,9 @@ def test_safety_is_unchanged_while_a_question_is_open():
     reply(core, 'ask:"Are you okay?"')
     core.handle(Event("chat_user", {"text": "stop"}))
     assert core.state is State.STOPPED
-    core.handle(Event("chat_user", {"text": "I am fine, please continue now"}))     # resumes, as always
+    core.handle(Event("chat_user", {"text": "I am fine, please continue now"}))     # a pause first
+    assert core.state is State.PAUSED
+    press(core, clock, "B2", hold=2.5)
     assert core.state is State.RUNNING
     reply(core, 'ask:"Are you okay?"')
     press(core, clock, "B1")
@@ -921,7 +932,7 @@ def test_prepare_is_capped_per_reply_and_says_so():
 
 
 def test_games_the_hardware_cannot_play_are_left_out():
-    template = load_template("thirty-minutes")
+    template = load_template("thirty-minutes", CLASSIC)
     same, none = template.playable(pulls=True, civet=True, mic=True)
     assert same is template and none == {}
     today, left_out = template.playable(pulls=False, civet=False, mic=False)

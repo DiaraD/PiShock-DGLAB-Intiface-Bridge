@@ -57,15 +57,18 @@ address.
 
 ## Running one
 
-1. Pick a template (the 30-minute session is the first) and press
-   **Start**.
+1. Set the **Length** (minutes; 0 = no limit) and press **Start**. The
+   Master hosts every game: there is no schedule and nothing starts by
+   itself.
 2. The bridge opens a new chat. It goes in a **sessions** folder in Open
    WebUI and is named with the start date, e.g. `2026-12-17 19:30`. This
    chat is the participant's screen; *Open the chat* opens it in the
    browser.
 3. The Master gets the brief:
-   - the outputs and their ceilings;
-   - the schedule and the games;
+   - every output with its role, its limits and whether it is connected;
+   - the zap limits, the pattern library (with your own audio files), the
+     debt and points with their reasons, and the games (the library and the
+     ones kept from earlier sessions);
    - the rules and the command grammar.
 
    It answers with lines to prepare for the voice.
@@ -336,22 +339,71 @@ then `game Count started (Master, ready on B2)`; its context line has
 `waiting_for_ready=Count`. During the game the rules stay on the display with
 the live count. (`title_cards` off: games start at once, as before.)
 
-## The 30-minute template
+## The Master hosts (2026-12-20)
 
-| Minutes | Phase | Games |
-|---|---|---|
-| 0–1 | Opening | none |
-| 1–13 | Phase 1: bound, seated, voice open | Count, Metronome, Zero, Pulls, Report, Edge |
-| 13–15 | Break | none; the Master prepares lines for phase 2 |
-| 15–28 | Phase 2: muted and still (only B2 and stop are live) | Quiet, OddBeats, Race, KeepAlive, TightCount |
-| 28–30 | Close | Final |
+The 30-minute template is gone (Diara: no fun, and it didn't respect his
+time). The session template is `hosted`: one phase, no default games. The
+Master starts every game. If it is silent, nothing happens; after 5 minutes
+its log says so ("no reply from you for 5 min: the session is waiting for
+you"). The old games stay available by name (Count, Metronome, Zero, Pulls,
+Report, Edge, Quiet, OddBeats, Race, KeepAlive, TightCount, Final).
 
-Each game ends with a grade from machine events only: presses, pulls,
-metronome timing, the count-in, the longest gap, loudness, civet cuts, and
-the three words. The Master decides what a miss costs, within the ceilings.
+**A stop leads into a pause, and a pause restarts the game.** After a stop,
+the participant's typed sentence (3+ words with "continue") puts the
+session into PAUSED, so he can get back into position. From the pause:
+hold B2 2 s, or "continue" and B2. The game the stop or pause broke off
+comes back with its title card and a fresh clock; the broken attempt isn't
+graded. The Master's log: "Count restarted after the pause".
 
-The template is `pishock_bridge/session/templates/thirty-minutes.json`. It
-is plain JSON: copy it under a new `id` to make your own.
+**Zaps inside Diara's range.** Each pulse output (the PiShock shock, or a
+DG-LAB channel set to *Pulse*) has a max strength (its ceiling), a max
+length (up to 15 s) and a gap between zaps (0 = none), set on the Session
+page. `device:pulse:50:3` is 50 % for 3 s; `device:pulse:NAME:50:3` names
+the output. More than a limit is capped ("strength capped to 60 % (asked
+90 %)"); too soon is refused ("pulse refused (too soon): shock gap 4 s
+remaining"); the context line carries `pulse_wait=shock:4s`. A DG-LAB zap
+holds the channel at that strength, on its current pattern, for that long.
+*Zap when the Master names no strength/length* (Rules) is the plain
+`device:pulse`.
+
+**Patterns.** `pattern:estim=Tide`, `pattern:estim-a="Air Waves"`,
+`pattern:vibe=Sine`, `pattern:estim=wav:rain` (an audio file), and
+`pattern:estim=off` (back to the saved one). The library is the standard
+patterns plus the official DG-LAB waveforms for that device, plus every
+WAV/MP3/FLAC/OGG file in *Your pattern files* (Session page; default
+`%APPDATA%\PiShockIntifaceBridge\patterns`). Names ignore case, spaces and
+dashes. The log confirms each change or says the name isn't in the library.
+A session pattern is built from the saved profile every time, so a change on
+the Waveforms page (strength, frequency) applies at once; it ends with the
+session.
+
+**Games the Master invents.** `game:new name="..." rules="..." measure=...
+target=N seconds=N save=ask` starts at once. Measures: count, hold, rhythm
+(target = beats per minute), still, quiet, words (`word="..."`), motion
+(B3/B4 not pulled), pulls, judge (scored with `judge:pass|miss`). Rules over
+200 characters are refused; over 30 words they are shown, not read.
+`save=ask` (default) asks Diara with a yes/no after the game; `save=yes`
+keeps it now; `save=no` plays it once. Kept games are in
+`session_games.json` and in every later brief; `game:NAME` starts one.
+
+**Debt and good-boy points.** `debt:+2 "missed the count"`,
+`points:+3 "perfect hold"` (or `-N`). The Master decides the amounts; the
+bridge keeps the count with the reasons, across sessions
+(`session_ledger.json`), never below 0 (clamped, and said). At the debt
+threshold (Session page) the bridge announces that punishment is
+available; `round:punishment` opens it (only at or over the threshold) and
+it ends when the debt is 0 or on `round:end`. At the points threshold a
+praise round opens by itself and spends those points; `round:praise` opens
+one at the Master's discretion and spends nothing. In a praise round Diara
+picks a wish from a list built from his outputs and limits (more/less of
+each, a rest, or "no wish") by pressing B2 that many times, saying the
+number, or typing it; the pick reaches the Master as `wish (...)` with a
+DECIDE wish. *Reset debt and points* on the Session page clears both.
+
+**Changes during a session.** Ceilings, zap limits, thresholds and the other
+rules on the Session page apply to a running session at once; a level above
+a lowered ceiling comes down, and the Master's log says what changed.
+Outputs and buttons stay as the session started.
 
 ## The Master's grammar
 
@@ -364,7 +416,11 @@ tts "line"                            always spoken, whatever its length (up to 
 level:30 | level:up | level:down | level:+5 | level:-5   every level output (5 % steps, clamped)
 level:estim=30,vibe=+10               per output or group (estim = estim-a and estim-b)
 level:hold                            explicitly no change (same as leaving level out)
-device:pulse | device:pulse:N         the pulse output: intensity capped at its ceiling
+device:pulse:50:3 | device:pulse:NAME:50:3 | device:pulse   a zap inside Diara's limits
+pattern:estim=Tide | pattern:estim=wav:NAME | pattern:estim=off
+game:new name="..." rules="..." measure=... target=N seconds=N save=ask|yes|no
+debt:+N "reason" | points:+N "reason"
+round:punishment | round:praise | round:end
 device:cut                            every level output to zero
 game:Name | next:Name | phase:Name | hint:text | escalate:text
 metronome:90 | metronome:off | countdown:5
@@ -383,13 +439,12 @@ stop:confirm | stop:now
 
 - **Unknown parts** are ignored and logged. A reply without commands is only shown on screen.
 - **Tones.** The voice has five deliveries: praise, scold, tease, command and neutral. `cold` and `flat` are spoken like neutral, `playful` like tease.
-- **Pulses.** One pulse of `pulse_seconds` (0.3 s), at most one every `pulse_min_interval_s` (10 s by default). A pulse sooner is refused and logged as "pulse refused (too soon)". The brief states the real values and the pulse output's name, so the Master knows them before its first pulse.
+- **Pulses.** See *The Master hosts*: strength, length and gap are each output's limits; the brief states them.
 - **Late answers.** Answers count within `decision_timeout_s` (10 s). After that the default has already applied, the late answer is not carried out, and the Master's next log says "your reply to … came too late".
-- **Future.** If a second pulse output is ever added, the grammar would grow `device:pulse:NAME:N`. With one pulse output it isn't needed.
 
 ## Dry run
 
-*Dry run* on the Session page runs everything for real except the Master. Buttons, outputs, voice, timers, games, check-ins and stops all behave as in a session. The Master's answers come from a script (`session/conductor.py`, `DRY_RUN_SCRIPT`) after 3 s of pretend thinking, and Open WebUI isn't needed. The script exercises named levels, a pulse, a countdown, the metronome, every tone, `speak`, `tts`, `prepare` and `prelude`; the newest parts come first: a yes/no question at the opening, a "still" card after the first game, a "hold" card after the third, another yes/no question after the fifth.
+*Dry run* on the Session page runs everything for real except the Master. Buttons, outputs, voice, timers, games, check-ins and stops all behave as in a session. The Master's answers come from a script (`session/conductor.py`, `DRY_RUN_SCRIPT`) after 3 s of pretend thinking, and Open WebUI isn't needed. The script exercises named levels, a pulse, a countdown, the metronome, every tone, `speak`, `tts`, `prepare` and `prelude`; the newest parts come first: a yes/no question at the opening, a "still" card after the first game, a "hold" card after the third, another yes/no question after the fifth, then a game of its own with a pattern change. It hosts every game itself, adds points for a pass and debt (and a zap) for a miss.
 
 With *some answers late* ticked, every 4th scripted answer comes after the 10 s deadline, so the default and the "too late" note can be seen.
 

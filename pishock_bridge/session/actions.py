@@ -38,6 +38,15 @@ class Pulse:
 
 
 @dataclass
+class Pattern:
+    """An e-stim (DG-LAB) channel's pattern: a library key, an audio file, or both None (back to saved)."""
+    output: str
+    key: str | None = None
+    audio: str | None = None
+    label: str = ""
+
+
+@dataclass
 class Light:
     sensor: str
     color: str

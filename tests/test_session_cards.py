@@ -1,9 +1,12 @@
+from pathlib import Path
 """Step 2: cards, checks, judge:, ask:yesno on B2, and the microphone confirmation."""
 from pishock_bridge.session.actions import AskConductor, Event, Post, Say
 from pishock_bridge.session.cards import parse_check
 from pishock_bridge.session.commands import parse_reply
 from pishock_bridge.session.core import State
 from pishock_bridge.session import wire
+
+CLASSIC = Path(__file__).parent / "fixtures" / "templates"   # the old 30-minute template, for the rules it tests
 
 from test_session_core import advance, frames, make, mic_on, notes, opened, opened_full, press, reply, says, truths
 
@@ -285,6 +288,6 @@ def test_the_microphone_is_confirmed_by_clear_speech_and_lost_when_readings_stop
 def test_the_brief_carries_the_reach_rule_and_the_microphone_rule():
     from pishock_bridge.session.template import brief, load_template
     core, _ = make()
-    text = brief(load_template("thirty-minutes"), core.cfg)
+    text = brief(load_template("thirty-minutes", CLASSIC), core.cfg)
     assert "B1 stays in the participant's hand or within reach" in text
     assert "mic=unconfirmed" in text and "ask:yesno" in text and "judge:pass" in text and "check:still" in text

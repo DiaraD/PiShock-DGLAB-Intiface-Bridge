@@ -88,8 +88,10 @@ class Hub:
         self.dg_frame_time: dict[str, float] = {}
         self.dg_intiface: dict[tuple[str, str], str] = {}
         self.sensors: dict[str, dict] = {}
-        # Temporary waveform choices from API/scenes: (address, channel) -> (source, profile)
-        self.pattern_overrides: dict[tuple[str, str], tuple[str, ChannelProfile]] = {}
+        # Temporary waveform choices from API/scenes/sessions: (address, channel) -> (source, build), where
+        # build(saved profile) -> the profile to play. Built from the saved profile every time, so a change on the
+        # Waveforms page (strength, frequency) applies at once, even while a temporary pattern plays.
+        self.pattern_overrides: dict[tuple[str, str], tuple[str, object]] = {}
         self.server = None   # ExternalServer, created by start()
         # Civet: clench detection per sensor, and a running calibration / test per sensor
         self.civet_detectors: dict[str, Detector] = {}
@@ -166,7 +168,8 @@ class Hub:
         if self.server is not None:
             for source in list(self.server.held):
                 self.server.held[source].levels.clear()
-        for source in ['session', 'scene', 'osc', 'http', *(self.server.clients if self.server else ())]:
+        for source in ['session', 'session-pulse', 'scene', 'osc', 'http',
+                       *(self.server.clients if self.server else ())]:
             self.release(source)
             self.clear_patterns(source)
         with self.lock:
@@ -288,6 +291,16 @@ class Hub:
             raise RuntimeError('A session is already running')
         cfg = self.session_config()
         template = template or load_template(cfg.template)
+        if template.hosted:                      # the Master hosts; Diara sets the length (0 = no limit)
+            import dataclasses
+            template = dataclasses.replace(template, minutes=float(cfg.session_minutes))
+        cfg.kinds = {o.id: self._output_family(o.id) for o in cfg.outputs}
+        try:
+            cfg.patterns = self.session_pattern_library(cfg.wav_folder)
+        except Exception as exc:
+            cfg.patterns = {}
+            self.log(f'Session: pattern library unavailable ({type(exc).__name__}: {exc})', source='session',
+                     level='warn')
         play = self.settings.play or {}
         template, left_out = template.playable(
             pulls=bool(cfg.buttons.get('B3') or cfg.buttons.get('B4')), civet=bool(cfg.civet),
@@ -327,6 +340,15 @@ class Hub:
             if output.family == 'dglab':
                 out.setdefault(output.device.upper(), set()).add(output.channel)
         return out
+
+    def _output_family(self, output_id: str) -> str:
+        output = OutputId.parse(output_id)
+        if output.family == 'pishock':
+            return 'pishock'
+        device = self.ble_manager.devices.get(output.device.upper())
+        if device is not None and device.kind in COYOTES:
+            return 'coyote'
+        return 'opossum' if device is not None else 'dglab'
 
     def output_connected(self, output_id: str) -> bool:
         """Is the device behind a session output connected right now? (checklist, display, brief)"""
@@ -375,10 +397,107 @@ class Hub:
         return self._apply_level(output, 'session', percent)
 
     def session_pulse(self, output_text: str, intensity, seconds):
+        """A zap from a session. PiShock: one command. DG-LAB (an e-stim or vibe channel in the pulse role): the
+        channel at that strength for that long, on its current pattern, then back to its level."""
         output = OutputId.parse(output_text)
-        if output.family != 'pishock':
-            raise ValueError('Pulses go to PiShock outputs')
-        return self.pishock_pulse(output, intensity, seconds)
+        if output.family == 'pishock':
+            return self.pishock_pulse(output, intensity, seconds)
+        if output not in self.all_outputs():
+            raise LookupError(f'No such output: {output.public}')
+        if self.dg_status.get(output.device.upper()) != 'Connected':
+            raise ConnectionError('not connected')
+        self._apply_level(output, 'session-pulse', intensity)
+        seconds = max(0.1, min(15.0, float(seconds)))
+        timer = threading.Timer(seconds, lambda: self._release_output(output, only='session-pulse'))
+        timer.daemon = True
+        timer.start()
+        return None
+
+    def session_pattern(self, output_text: str, pattern: str | None = None, audio_path: str | None = None) -> dict:
+        """A session's pattern on a DG-LAB channel: a library pattern, an audio file, or None (back to saved).
+        The session's own outputs need no *Allow external control*, like its levels."""
+        output = OutputId.parse(output_text)
+        if output not in self.all_outputs():
+            raise LookupError(f'No such output: {output.public}')
+        if output.family != 'dglab':
+            raise ValueError('Waveforms apply to DG-LAB outputs only')
+        key = (output.device, output.channel)
+        if pattern is None and audio_path is None:
+            with self.lock:
+                if self.pattern_overrides.get(key, ('',))[0] == 'session':
+                    self.pattern_overrides.pop(key, None)
+                self.push()
+            return {'output': output.public, 'pattern': self.saved_profile(*key).pattern}
+        if audio_path is not None:
+            from ..dglab_audio import import_audio_file
+            clip = import_audio_file(audio_path)          # raises with the reason (format, silence, length)
+            name = clip.audio_name
+
+            def build(saved, clip=clip):
+                return replace(saved, pattern='Audio Clip', audio_data=clip.audio_data, audio_name=clip.audio_name)
+        else:
+            name = pattern
+
+            def build(saved, pattern=pattern):
+                return replace_pattern(saved, pattern)
+        build(self.saved_profile(*key)).validate()
+        with self.lock:
+            self.pattern_overrides[key] = ('session', build)
+            self.push()
+        self.bus.publish('dglab.pattern', {'output': output.public, 'pattern': name, 'source': 'session'})
+        return {'output': output.public, 'pattern': name}
+
+    def session_pattern_library(self, wav_folder: str = '') -> dict:
+        """What a session may pick: the standard patterns plus the official waveforms for each device family,
+        and every audio file in the folder Diara fills. {"coyote": [(label, key)], "opossum": [...],
+        "audio": {name: path}, "folder": path}"""
+        from ..dglab_patterns import BASIC_PATTERNS, official_for
+        from ..session.library import audio_files, wav_folder_path
+        folder = wav_folder_path(wav_folder)
+        library = {'folder': str(folder), 'audio': audio_files(folder)}
+        for family in ('coyote', 'opossum'):
+            basic = [(name, name) for name in BASIC_PATTERNS]
+            labels = {name.lower() for name in BASIC_PATTERNS}
+            official = []
+            for wave in official_for(family):
+                label = wave.name if wave.name.lower() not in labels else f'DG {wave.name}'
+                labels.add(label.lower())
+                official.append((label, wave.key))
+            library[family] = basic + official
+        return library
+
+    def session_ledger_reset(self) -> None:
+        """Debt and points back to 0 (the Session page's debug button), in a running session or between them."""
+        session = self.session
+        if session is not None and session.running and session.core.state.value != 'ENDED':
+            from ..session.actions import Event
+            session.feed_threadsafe(Event('ledger_reset', {}))
+        else:
+            from ..session.ledger import Ledger
+            from ..session.runner import ledger_path
+            Ledger.load(ledger_path()).reset()
+        self.log('Session: debt and points reset to 0', source='session')
+
+    def session_ledger(self) -> dict:
+        from ..session.ledger import Ledger
+        from ..session.runner import ledger_path
+        session = self.session
+        ledger = (session.ledger if session is not None and session.running
+                  else Ledger.load(ledger_path()))
+        return {'debt': ledger.debt, 'points': ledger.points}
+
+    def session_settings_changed(self) -> None:
+        """Session page changes during a session (a ceiling, a zap limit, a rule) apply at once."""
+        session = self.session
+        if session is None or not session.running or session.core.state.value == 'ENDED':
+            return
+        from ..session.actions import Event
+        from ..session.config import SessionConfig
+        try:
+            fresh = SessionConfig.from_settings(self.settings.session)
+        except (ValueError, TypeError, KeyError):
+            return
+        session.feed_threadsafe(Event('settings', {'cfg': fresh}))
 
     def _session_b1(self, sensor: str, pressed: bool) -> None:
         """B1 stops the session here, on the main thread, before the event reaches the session: no game,
@@ -400,7 +519,8 @@ class Hub:
         stalled = session.running and not ended and now - session.alive_at > 1.0
         if (dead or stalled) and not self._session_watchdog:
             self._session_watchdog = True
-            for step in (lambda: self.release('session'), lambda: self.pishock_stop(reason='session stalled'),
+            for step in (lambda: self.release('session'), lambda: self.release('session-pulse'),
+                         lambda: self.pishock_stop(reason='session stalled'),
                          self.play_stop):
                 try:
                     step()
@@ -593,8 +713,14 @@ class Hub:
         return ChannelProfile()
 
     def active_profile(self, address: str, channel: str) -> ChannelProfile:
+        saved = self.saved_profile(address, channel)
         override = self.pattern_overrides.get((address, channel))
-        return override[1] if override else self.saved_profile(address, channel)
+        if not override:
+            return saved
+        try:
+            return override[1](saved)
+        except (ValueError, TypeError):
+            return saved
 
     def dglab_options(self) -> dict:
         options = {}
@@ -938,11 +1064,13 @@ class Hub:
             if pattern is None:
                 self.pattern_overrides.pop(key, None)
             else:
-                profile = replace_pattern(self.saved_profile(*key), pattern)
-                if amplitude is not None:
-                    profile = replace(profile, amplitude=max(0, min(100, int(round(float(amplitude))))))
-                profile.validate()
-                self.pattern_overrides[key] = (source, profile)
+                amp = None if amplitude is None else max(0, min(100, int(round(float(amplitude)))))
+
+                def build(saved, pattern=pattern, amp=amp):
+                    profile = replace_pattern(saved, pattern)
+                    return replace(profile, amplitude=amp) if amp is not None else profile
+                build(self.saved_profile(*key)).validate()      # refuse a bad pattern now, not at play time
+                self.pattern_overrides[key] = (source, build)
             self.push()
         self.bus.publish('dglab.pattern', {'output': output.public, 'pattern': pattern, 'source': source})
         return {'output': output.public, 'pattern': self.active_profile(*key).pattern}

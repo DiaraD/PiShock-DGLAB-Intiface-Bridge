@@ -17,6 +17,13 @@ Grammar (one or more lines; a leading ">" is optional):
     card:"Hands flat. Don't move."   the Master's own task, shown and spoken (see cards.py)
     check:still=B2,30                how the bridge measures it (still/hold/count/quiet/words/motion)
     judge:pass "reason" | judge:miss "reason"   score an unmeasured card or the last answer
+    device:pulse:50:3                strength 50 %, 3 s (device:pulse:shock:50:3 names the output)
+    pattern:estim=Tide               an e-stim pattern (pattern:estim="Air Waves", pattern:estim-a=wav:rain,
+                                     pattern:estim=off back to the saved one)
+    game:new name="..." rules="..." measure=count target=12 seconds=60 save=ask
+                                     a game the Master invents (see games.custom_spec)
+    debt:+2 "missed the count"       debt and good-boy points, with the reason (points:+3 "perfect hold")
+    round:punishment | round:praise | round:end
 
 Segments are separated by "|". A segment is ``key:value``, ``verb "text"``,
 or ``key:value "text"``. Unknown keys and values are kept in ``unknown`` and
@@ -31,7 +38,10 @@ from dataclasses import dataclass, field
 TONES = {"praise", "scold", "tease", "cold", "flat", "command", "playful", "neutral"}
 DEVICE = {"pulse", "cut", "none"}
 SPEECH_VERBS = {"tts", "speak", "say"}
-TEXT_KEYS = {"ask", "prelude", "card", "judge"}   # key:"text" whose text is their own, not a line to speak
+TEXT_KEYS = {"ask", "prelude", "card", "judge", "debt", "points"}   # key:"text" whose text is their own
+ROUNDS = {"punishment", "praise", "end"}
+_FIELD = re.compile(r'([a-z_]+)\s*=\s*(?:"([^"]*)"|“([^”]*)”|([^\s"“]+))', re.I)
+_NUMBER = re.compile(r"^\d+(\.\d+)?$")
 ASK_MAX_CHARS = 300
 CARD_MAX_CHARS = 300
 _QUOTED = re.compile(r'"([^"]*)"|“([^”]*)”')
@@ -44,6 +54,12 @@ class Command:
     tone: str | None = None
     device: str | None = None            # pulse | cut | none
     pulse_intensity: int | None = None   # device:pulse:40
+    pulse_seconds: float | None = None   # device:pulse:40:3
+    pulse_target: str | None = None      # device:pulse:shock:40:3
+    patterns: dict = field(default_factory=dict)   # pattern:estim=Tide -> {"estim": "Tide"}
+    new_game: dict | None = None         # game:new name="..." ... (the fields)
+    ledger: list = field(default_factory=list)     # [("debt"|"points", delta, reason)]
+    round: str | None = None             # punishment | praise | end
     level: str | None = None             # hold | up | down | +5 | -5 | 40  (all level outputs)
     levels: dict = field(default_factory=dict)   # per output or group: {"estim": "30", "vibe": "+10"}
     game: str | None = None              # start now
@@ -71,7 +87,7 @@ class Command:
         return not any((self.tone, self.device, self.level, self.levels, self.next_game, self.hint, self.phase,
                         self.escalate, self.stop, self.text, self.game, self.metronome, self.countdown,
                         self.prepare, self.voice, self.ask, self.prelude is not None, self.card, self.check,
-                        self.judge))
+                        self.judge, self.patterns, self.new_game, self.ledger, self.round))
 
 
 def _quoted(segment: str) -> tuple[str, str | None]:
@@ -92,6 +108,25 @@ def parse_line(line: str, cmd: Command) -> bool:
     segments = [s.strip() for s in body.split("|")]
     grammar = False
     for segment in segments:
+        if re.match(r"^game\s*:\s*new\b", segment, re.I):
+            # several quoted fields: name="..." rules="..."
+            fields = {m.group(1).lower(): next(g for g in m.groups()[1:] if g is not None)
+                      for m in _FIELD.finditer(segment)}
+            cmd.new_game = fields
+            grammar = True
+            continue
+        if re.match(r"^pattern\s*:", segment, re.I):
+            # pattern:estim=Tide,vibe=Sine | pattern:estim="Air Waves"
+            body_p = segment.split(":", 1)[1]
+            pairs = {m.group(1).lower(): next(g for g in m.groups()[1:] if g is not None)
+                     for m in re.finditer(r'([a-z][a-z0-9-]*)\s*=\s*(?:"([^"]*)"|“([^”]*)”|([^,\s"“]+(?::[^,\s"“]+)?))',
+                                          body_p, re.I)}
+            if pairs:
+                cmd.patterns.update(pairs)
+                grammar = True
+            else:
+                cmd.unknown.append(segment)
+            continue
         rest, text = _quoted(segment)
         rest = re.sub(r"\s*([=,])\s*", r"\1", rest)        # "level: estim = 30, vibe=+5"
         lowered = rest.lower()
@@ -124,8 +159,16 @@ def parse_line(line: str, cmd: Command) -> bool:
             head, _, amount = low.partition(":")
             if head in DEVICE:
                 cmd.device = head
-                if head == "pulse" and amount.rstrip("%").isdigit():
-                    cmd.pulse_intensity = int(amount.rstrip("%"))
+                if head == "pulse" and amount:
+                    parts = [p for p in amount.split(":") if p]
+                    if parts and not _NUMBER.match(parts[0].rstrip("%")):
+                        cmd.pulse_target = parts.pop(0)
+                    if parts and parts[0].rstrip("%").isdigit():
+                        cmd.pulse_intensity = int(parts.pop(0).rstrip("%"))
+                    if parts and _NUMBER.match(parts[0].rstrip("s")):
+                        cmd.pulse_seconds = float(parts.pop(0).rstrip("s"))
+                    if parts:
+                        cmd.unknown.append(segment)
             else:
                 cmd.unknown.append(segment)
         elif key == "level":
@@ -186,6 +229,16 @@ def parse_line(line: str, cmd: Command) -> bool:
                 cmd.prelude = text[:120]
             elif low in ("off", "none") and text is None:
                 cmd.prelude = ""
+            else:
+                cmd.unknown.append(segment)
+        elif key in ("debt", "points"):
+            if re.fullmatch(r"[+-]\d{1,3}", low):
+                cmd.ledger.append((key, int(low), (text or "").strip()[:120]))
+            else:
+                cmd.unknown.append(segment)
+        elif key == "round":
+            if low in ROUNDS:
+                cmd.round = low
             else:
                 cmd.unknown.append(segment)
         elif key == "next":

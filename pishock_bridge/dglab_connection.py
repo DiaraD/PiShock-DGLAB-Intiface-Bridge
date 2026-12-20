@@ -618,7 +618,8 @@ class DGConnectionManager:
                 external = (permitted | for_session) if supported and writable else set()
                 for ch in ('A', 'B'):
                     if ch not in permitted:   # permission off: drop API/OSC/scene levels (kept while reconnecting)
-                        self._clear_sources(keep=('intiface', 'session') if ch in for_session else 'intiface',
+                        self._clear_sources(keep=('intiface', 'session', 'session-pulse') if ch in for_session
+                                            else 'intiface',
                                             channel=ch)
                 writer_wanted = wanted | external
                 if (active is not None and active.kind in (PAWPRINT, CIVET) and writable and current.is_connected

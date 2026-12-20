@@ -1,0 +1,117 @@
+{
+  "id": "hosted",
+  "title": "Master-hosted session",
+  "hosted": true,
+  "minutes": 30,
+  "rest_s": 5,
+  "summary": "You host every game. Nothing runs by itself: no schedule and no default games. Diara set the length on the Session page.",
+  "notes_for_master": [
+    "You host: start every game yourself (game:Name from the library below, a game you kept earlier, or a new one with game:new). If you say nothing, nothing starts: the bridge waits for you.",
+    "Every game ends with a grade from the machine. Decide what a miss costs (debt:+N \"reason\", a zap, a level step, a scold) within Diara's limits, and what good earns (points:+N \"reason\").",
+    "A pause or a stop restarts the game it broke off, with a fresh clock; the interrupted attempt doesn't count."
+  ],
+  "phases": [
+    {
+      "id": "PLAY",
+      "start_min": 0,
+      "title": "Play: the Master hosts",
+      "games": []
+    }
+  ],
+  "games": {
+    "Count": {
+      "seconds": 60,
+      "grade": "count",
+      "target": 12,
+      "tolerance": 1,
+      "describe": "Press B2 exactly 12 times within the minute, at any pace. Counted, not timed."
+    },
+    "Metronome": {
+      "seconds": 60,
+      "metronome_bpm": 60,
+      "grade": "on_beat",
+      "target": 0.7,
+      "tolerance": 3,
+      "describe": "Press B2 on every tick of the metronome (60 per minute). 70 % on the beat and at most 3 presses off it to pass."
+    },
+    "Zero": {
+      "seconds": 5,
+      "countdown": 10,
+      "grade": "timing",
+      "tolerance": 0.3,
+      "describe": "A count from ten; press B2 once, exactly at zero (within 0.3 s)."
+    },
+    "Pulls": {
+      "seconds": 90,
+      "b2": false,
+      "pulls": true,
+      "grade": "pulls",
+      "target": 6,
+      "tolerance": 1,
+      "describe": "Six slow pulls against B3/B4 within 90 s, each released fully before the next. Pulls are allowed during this game only."
+    },
+    "Report": {
+      "seconds": 120,
+      "b2": false,
+      "words": [
+        "close",
+        "zero",
+        "hold"
+      ],
+      "grade": "words",
+      "target": 4,
+      "describe": "Report out loud with one word: 'close' when near the edge, 'hold' while holding, 'zero' when backed off. At least four reports in two minutes."
+    },
+    "Edge": {
+      "seconds": 120,
+      "b2": false,
+      "grade": "cuts",
+      "max_cuts": 0,
+      "describe": "Hold still under the level for two minutes without crossing the edge (a civet squeeze cuts everything and counts as a miss)."
+    },
+    "Quiet": {
+      "seconds": 90,
+      "b2": false,
+      "grade": "quiet",
+      "quiet_db": -40,
+      "max_loud_s": 2,
+      "describe": "Silence for 90 s. More than 2 s of sound above the room's quiet level is a miss."
+    },
+    "OddBeats": {
+      "seconds": 60,
+      "metronome_bpm": 60,
+      "every": 2,
+      "grade": "on_beat",
+      "target": 0.7,
+      "tolerance": 1,
+      "describe": "Metronome at 60: press B2 on every second tick only. A press on the wrong tick costs (at most 1 allowed)."
+    },
+    "Race": {
+      "seconds": 10,
+      "countdown": 5,
+      "grade": "race",
+      "describe": "After the count from five, as many B2 presses as possible in 10 s. Must match or beat the best earlier run."
+    },
+    "KeepAlive": {
+      "seconds": 90,
+      "grade": "gap",
+      "max_gap_s": 8,
+      "describe": "Press B2 at least every 8 seconds for 90 s. Silence costs: a gap over 8 s is a miss."
+    },
+    "TightCount": {
+      "seconds": 45,
+      "grade": "count",
+      "target": 15,
+      "tolerance": 0,
+      "describe": "Exactly 15 B2 presses in 45 s. No tolerance."
+    },
+    "Final": {
+      "seconds": 60,
+      "countdown": 10,
+      "grade": "count",
+      "target": 10,
+      "tolerance": 0,
+      "describe": "A count from ten, then ten presses of B2 within the last minute: one for each second counted."
+    }
+  }
+}

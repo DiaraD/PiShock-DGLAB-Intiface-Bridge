@@ -17,14 +17,17 @@ from dataclasses import dataclass, field
 BUTTON_LABELS = ("B1", "B2", "B3", "B4")
 ROLES = ("level", "pulse")
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
+MAX_PULSE_S = 15.0         # PiShock's longest single command
 
 
 @dataclass
 class OutputRole:
     id: str                    # bridge output id, e.g. "dglab:AA:..:A" or "pishock:12:34:shock"
     name: str                  # what the Master calls it, e.g. "estim-a", "vibe-a", "shock"
-    role: str = "level"        # level: held at a level; pulse: short pulses only
-    ceiling: int = 0           # percent; the session never goes above it
+    role: str = "level"        # level: held at a level; pulse: zaps only
+    ceiling: int = 0           # percent; the session never goes above it (for a pulse output: the max strength)
+    max_seconds: float = 1.0   # pulse outputs: the longest zap the Master may give (Diara sets it)
+    gap_s: float = 10.0        # pulse outputs: at least this long between two zaps (0 = no gap)
 
     def validate(self) -> list[str]:
         problems = []
@@ -34,6 +37,10 @@ class OutputRole:
             problems.append(f"{self.name}: role must be level or pulse")
         if not 0 <= int(self.ceiling) <= 100:
             problems.append(f"{self.name}: ceiling must be 0..100")
+        if not 0.1 <= float(self.max_seconds) <= MAX_PULSE_S:
+            problems.append(f"{self.name}: max length must be 0.1..{MAX_PULSE_S:g} s")
+        if not 0 <= float(self.gap_s) <= 600:
+            problems.append(f"{self.name}: gap must be 0..600 s")
         return problems
 
 
@@ -46,7 +53,8 @@ class SessionConfig:
     chat_title: str = "Session"       # set to the start date when a session starts
     folder: str = "sessions"          # the Open WebUI folder every session chat goes into
     chat_poll_s: float = 1.0          # how often new chat messages are read (a typed stop word lands within this)
-    template: str = "thirty-minutes"
+    template: str = "hosted"          # the Master hosts every game (the 30-minute template is gone)
+    session_minutes: float = 30.0     # Diara's choice per session; 0 = no time limit
 
     # Devices
     buttons: dict[str, str] = field(default_factory=dict)      # B1..B4 -> sensor id
@@ -54,10 +62,18 @@ class SessionConfig:
     civet: str = ""
     outputs: list[OutputRole] = field(default_factory=list)
 
-    # Pulse (the Master decides when; the session enforces how much and how often)
-    pulse_intensity: int = 10         # default intensity, percent (capped by the ceiling)
-    pulse_seconds: float = 0.3        # the stop test showed 300 ms is honoured
-    pulse_min_interval_s: float = 10.0
+    # Pulse (the Master decides when, how strong and how long; each pulse output has Diara's limits)
+    pulse_intensity: int = 10         # strength when the Master names none (capped by the output's max)
+    pulse_seconds: float = 0.3        # length when the Master names none (capped by the output's max length)
+    pulse_min_interval_s: float = 10.0   # the gap a pulse output starts with (each output has its own after)
+
+    # Debt and good-boy points (the Master decides how much; the bridge keeps the count across sessions)
+    debt_threshold: int = 5           # debt at or above this: punishment is available (the Master opens it)
+    points_threshold: int = 10        # points at or above this: a praise round opens by itself
+    master_silent_note_s: float = 300.0   # no reply from the Master this long: say so in the log (no default acts)
+
+    # E-stim patterns: the standard library plus every audio file in this folder ("" = the bridge's own folder)
+    wav_folder: str = ""
 
     # Rules
     checkin_min_s: float = 90.0
@@ -122,6 +138,10 @@ class SessionConfig:
     pause_hold_s: float = 2.0          # B2 held this long while paused: resume (Diara, 2026-12-19)
     pause_voice_window_s: float = 30.0  # a spoken "continue" and a B2 press within this of each other: resume
 
+    # Filled in when a session starts (never saved)
+    kinds: dict = field(default_factory=dict)        # output id -> "coyote" | "opossum" | "pishock"
+    patterns: dict = field(default_factory=dict)     # "coyote"/"opossum" -> [names]; "audio" -> {name: path}
+
     # Unused inside the bridge (kept so the state machine stays the same)
     alert_url: str = ""
     alert_after_s: float = 120.0
@@ -135,6 +155,25 @@ class SessionConfig:
     @property
     def pulse_output(self) -> str:
         return next((o.id for o in self.outputs if o.role == "pulse" and o.ceiling > 0), "")
+
+    @property
+    def pulse_outputs(self) -> list["OutputRole"]:
+        return [o for o in self.outputs if o.role == "pulse" and o.ceiling > 0]
+
+    def output(self, output_id: str) -> "OutputRole | None":
+        return next((o for o in self.outputs if o.id == output_id), None)
+
+    def pulse_named(self, name: str) -> list[str]:
+        """Pulse outputs matching a name the Master used: exact ("shock") or a group ("estim")."""
+        name = name.lower()
+        exact = [o.id for o in self.pulse_outputs if o.name == name]
+        return exact or [o.id for o in self.pulse_outputs if o.name.split("-")[0] == name]
+
+    def any_named(self, name: str) -> list[str]:
+        """Any output (level or pulse) matching a name or group."""
+        name = name.lower()
+        exact = [o.id for o in self.outputs if o.name == name]
+        return exact or [o.id for o in self.outputs if o.name.split("-")[0] == name]
 
     @property
     def ceilings(self) -> dict[str, int]:
@@ -169,6 +208,10 @@ class SessionConfig:
             problems.append("pulse_intensity must be 0..100")
         if not 0.1 <= self.pulse_seconds <= 15:
             problems.append("pulse_seconds must be 0.1..15")
+        if not 0 <= float(self.session_minutes) <= 1440:
+            problems.append("session_minutes must be 0..1440 (0 = no limit)")
+        if not 1 <= int(self.debt_threshold) <= 1000 or not 1 <= int(self.points_threshold) <= 1000:
+            problems.append("the debt and points thresholds must be 1..1000")
         if not 0 < self.checkin_min_s <= self.checkin_max_s:
             problems.append("check-in interval must satisfy 0 < min <= max")
         if not (self.display in ("auto", "window", "off") or (str(self.display).isdigit() and 1 <= int(self.display) <= 9)):
@@ -193,7 +236,8 @@ class SessionConfig:
 
     # ------------------------------------------------------------ settings.json
     SAVED = ("openwebui_url", "master_model_id", "folder", "template", "buttons", "beacon", "civet",
-             "pulse_intensity", "pulse_min_interval_s", "checkin_min_s", "checkin_max_s", "update_every_s",
+             "pulse_intensity", "pulse_min_interval_s", "pulse_seconds", "session_minutes", "debt_threshold",
+             "points_threshold", "wav_folder", "checkin_min_s", "checkin_max_s", "update_every_s",
              "truth_window_s", "spoken_stop_words", "heard_to_master", "civet_cut", "master_max_tokens", "master_thinking", "display",
              "default_prelude")
 
@@ -205,13 +249,19 @@ class SessionConfig:
             if key in data:
                 setattr(cfg, key, data[key])
         cfg.buttons = {k: v for k, v in dict(cfg.buttons or {}).items() if v}
+        if cfg.template == "thirty-minutes":   # gone (Diara, 2026-12-20): the Master hosts every game
+            cfg.template = "hosted"
+        gap = float(data.get("pulse_min_interval_s", cls.pulse_min_interval_s))
         cfg.outputs = [OutputRole(id=o["id"], name=o["name"], role=o.get("role", "level"),
-                                  ceiling=int(o.get("ceiling", 0)))
+                                  ceiling=int(o.get("ceiling", 0)),
+                                  max_seconds=float(o.get("max_seconds", 1.0)),
+                                  gap_s=float(o.get("gap_s", gap)))
                        for o in data.get("outputs", []) if o.get("use", True)]
         return cfg
 
     def to_settings(self) -> dict:
         data = {key: getattr(self, key) for key in self.SAVED}
-        data["outputs"] = [{"id": o.id, "name": o.name, "role": o.role, "ceiling": o.ceiling, "use": True}
+        data["outputs"] = [{"id": o.id, "name": o.name, "role": o.role, "ceiling": o.ceiling,
+                            "max_seconds": o.max_seconds, "gap_s": o.gap_s, "use": True}
                            for o in self.outputs]
         return data

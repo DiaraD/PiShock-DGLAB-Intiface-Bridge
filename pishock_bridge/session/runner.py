@@ -26,10 +26,12 @@ from pathlib import Path
 from typing import Callable
 
 from ..models import config_directory
-from .actions import (AskConductor, Countdown, Cue, Event, GameNote, Light, Metronome, Post, Prepare, Pulse,
-                      Say, SetLevel, StopAll, Voice)
+from .actions import (AskConductor, Countdown, Cue, Event, GameNote, Light, Metronome, Pattern, Post, Prepare,
+                      Pulse, Say, SetLevel, StopAll, Voice)
 from .config import SessionConfig
 from .core import State, StateCore
+from .ledger import Ledger
+from .library import SavedGames, games_path
 from .sessionlog import SessionLog
 from .template import Template, brief
 
@@ -46,6 +48,10 @@ def sessions_dir() -> Path:
 
 def history_path() -> Path:
     return config_directory() / "session_history.json"
+
+
+def ledger_path() -> Path:
+    return config_directory() / "session_ledger.json"
 
 
 def failure_reason(exc: BaseException) -> str:
@@ -72,7 +78,7 @@ def refusal_reason(text: str) -> str:
 class SessionRunner:
     def __init__(self, hub, cfg: SessionConfig, template: Template, conductor=None,
                  clock: Callable[[], float] = time.perf_counter, rng=None, log_path: Path | None = None,
-                 history: dict | None = None):
+                 history: dict | None = None, ledger: Ledger | None = None, saved: SavedGames | None = None):
         self.hub = hub
         self.cfg = cfg
         self.template = template
@@ -84,7 +90,9 @@ class SessionRunner:
             log_path = sessions_dir() / f"{started.strftime('%Y-%m-%d_%H-%M-%S')}.jsonl"
         self.log = SessionLog(log_path, clock)
         self.history = history if history is not None else self._load_history()
-        self.core = StateCore(cfg, self.log, clock, rng, template, self.history)
+        self.ledger = ledger if ledger is not None else Ledger.load(ledger_path())
+        self.saved = saved if saved is not None else SavedGames(games_path())
+        self.core = StateCore(cfg, self.log, clock, rng, template, self.history, self.ledger, self.saved)
         if conductor is None:
             from .chat import OpenWebUIConductor
             conductor = OpenWebUIConductor(cfg)
@@ -102,6 +110,8 @@ class SessionRunner:
         # Sound and voice calls run here, one after the other, never on the session's own loop: a busy voice
         # engine (a model loading) once held the whole session, and Stop/End from the page waited behind it.
         self._audio = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="SessionAudio")
+        # Patterns too (an audio file is read and converted first): never on the session's loop.
+        self._patterns = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="SessionPatterns")
         self.dirty = False                         # something happened since the last published snapshot
         self._offline: set | None = None            # outputs not connected at the last look
         self._outputs_checked_at = 0.0
@@ -172,6 +182,11 @@ class SessionRunner:
             "heard": ({"text": core.heard_last["text"], "how": core.heard_last["how"]}
                       if core.heard_last and now - core.heard_last["at"] < 15 else None),
             "buttons": self._buttons(), "display": list(getattr(self.template, "display", []) or []),
+            "ledger": {"debt": self.ledger.debt, "points": self.ledger.points,
+                       "debt_threshold": self.cfg.debt_threshold, "points_threshold": self.cfg.points_threshold},
+            "round": core.round,
+            "wish": list(core.truth_wish) if core.truth_wish is not None and core.truth_until is not None else None,
+            "patterns": {self.cfg.output_name(o): p for o, p in core.patterns_now.items()},
             "screen": [{"who": who, "text": text} for _t, who, text in list(self.transcript)[-12:]],
         }
 
@@ -231,13 +246,15 @@ class SessionRunner:
             address = sensor.split(":", 1)[1]                    # "pawprint:AA:BB:..." / "civet:AA:BB:..."
             device = devices.get(address.upper())
             if label == "B1":
-                role = "STOP. Always."
+                role = "STOP. Always. (twice: pause)"
             elif label == "B2":
                 card = core._card_owns("B2") if state is State.RUNNING else None
                 if core.checkin_until is not None:
                     role = "PRESS NOW: check-in"
                 elif core.title is not None and state is State.RUNNING:
                     role = f"PRESS NOW: ready for {core.title['name']}"
+                elif core.truth_wish is not None and core.truth_until is not None:
+                    role = "PRESS NOW: your wish's number"
                 elif core.truth_yesno and core.truth_until is not None:
                     role = "PRESS NOW: once = yes, twice = no"
                 elif card is not None and card.ready_until is not None:
@@ -248,7 +265,7 @@ class SessionRunner:
                 elif state is State.SETUP:
                     role = "press to open the session"
                 elif state is State.PAUSED:
-                    role = "press if you're okay"
+                    role = "hold 2 s to go on"
                 elif run is not None and run.spec.b2:
                     role = f"press: {run.spec.name}"
                 else:
@@ -280,6 +297,7 @@ class SessionRunner:
     def hard_stop(self, reason: str) -> None:
         """Every session level to zero, PiShock STOP, audio silenced. Each step on its own; never raises."""
         steps = (("release", lambda: self.hub.release(SOURCE)),
+                 ("release zaps", lambda: self.hub.release(SOURCE + "-pulse")),
                  ("pishock stop", lambda: self.hub.pishock_stop(reason=f"session: {reason}")),
                  ("audio", lambda: self.hub.play_stop()))
         for name, step in steps:
@@ -332,6 +350,8 @@ class SessionRunner:
             future = hub.session_pulse(action.output, action.intensity, action.seconds)
             if future is not None and hasattr(future, "add_done_callback"):
                 future.add_done_callback(lambda f, a=action: self._pulse_done(a, f))
+        elif isinstance(action, Pattern):
+            self._pattern(action)
         elif isinstance(action, Light):
             hub.sensor_light(action.sensor, action.color, action.blink, action.speed or "slow")
         elif isinstance(action, (Cue, Say, Metronome, Countdown, Prepare, Voice)):
@@ -345,6 +365,19 @@ class SessionRunner:
             self._spawn(self._safe("post", self.conductor.post(action.text)))
         elif isinstance(action, AskConductor):
             self._spawn(self._ask(action))
+
+    def _pattern(self, action: Pattern) -> None:
+        def run():
+            try:
+                self.hub.session_pattern(action.output, action.key, action.audio)
+            except Exception as exc:
+                self._safe_log("error", where="Pattern", error=f"{type(exc).__name__}: {str(exc)[:300]}")
+                self.feed_threadsafe(Event("action_failed", {"what": "pattern", "output": self.core.output_name(
+                    action.output), "why": f"{action.label}: {failure_reason(exc)}"}))
+        try:
+            self._patterns.submit(run)
+        except RuntimeError:
+            pass
 
     def _audio_call(self, action) -> None:
         """Hand a sound or voice action to the audio thread; errors are logged there, never raised here."""
@@ -478,6 +511,11 @@ class SessionRunner:
             self.loop = None
             self._started.set()
             self._audio.shutdown(wait=False)
+            self._patterns.shutdown(wait=False)
+            try:
+                self.hub.clear_patterns(SOURCE)     # the saved patterns come back when the session ends
+            except Exception:
+                pass
             self._save_history()
             try:
                 self.log.close()
@@ -534,7 +572,8 @@ class SessionRunner:
         except Exception:
             pass                        # no voice list (voice off or busy): the brief goes without it
         self.phase_note = "waiting for the Master's opening"
-        text = brief(self.template, self.cfg, voices)
+        text = brief(self.template, self.cfg, voices, self.ledger, self.saved,
+                     {o.id: self._connected(o.id) for o in self.cfg.outputs})
         self._spawn(self._opening(text))
 
     async def _opening(self, text: str) -> None:

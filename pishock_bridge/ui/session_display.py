@@ -209,6 +209,14 @@ class SessionDisplay:
             last = snap["results"][-1]
             extras.append("last: " + (f"{last.get('game')} {last.get('grade', '')}" if last.get("game")
                                       else f"{last.get('what', '')} {last.get('result', '')}"))
+        ledger = snap.get("ledger")
+        if ledger:
+            extras.append(f"Debt {ledger['debt']}/{ledger['debt_threshold']}   ·   Points "
+                          f"{ledger['points']}/{ledger['points_threshold']}")
+        if snap.get("round"):
+            extras.append(f"{str(snap['round']).upper()} ROUND")
+        if snap.get("patterns"):
+            extras.append("Pattern: " + ", ".join(f"{k} {v}" for k, v in snap["patterns"].items()))
         self.extra.configure(text="   ·   ".join(extras))
         todo = self._what_to_do(snap)
         # three or more lines (game, instruction, counter) in the smaller size, so the rest still fits
@@ -245,10 +253,10 @@ class SessionDisplay:
         state = snap.get("state")
         if state == "STOPPED":
             why = snap.get("stop_reason") or "stopped"
-            return (f"STOPPED ({why}). Everything is off.\nTo go on: type a full sentence with \"continue\".\n"
-                    f"To finish: type \"end\".")
+            return (f"STOPPED ({why}). Everything is off.\nTo go on: type 3 words or more with \"continue\"\n"
+                    f"(you get a pause first). To finish: type \"end\".")
         if state == "PAUSED":
-            return "PAUSED. Everything is off.\nPress B2 if you're okay, then type a sentence with \"continue\"."
+            return ("PAUSED. Everything is off.\nTo go on: hold B2 for 2 seconds,\nor say \"continue\" and press B2.")
         if state == "ENDED":
             return "Session ended. Everything is off."
         if state == "SETUP":
@@ -258,6 +266,11 @@ class SessionDisplay:
                     "Press B2 when you are ready, and the session opens.")
         if snap.get("checkin_open"):
             return "CHECK-IN\nPress B2 now."
+        if snap.get("wish"):
+            pressed = snap.get("yesno_presses") or 0
+            items = "\n".join(f"{i}. {w}" for i, w in enumerate(snap["wish"], 1))
+            return ("PRAISE ROUND: MAKE A WISH\n" + items + "\nPress B2 that many times, or say the number"
+                    + (f"   (pressed {pressed})" if pressed else ""))
         if snap.get("yesno"):
             pressed = snap.get("yesno_presses") or 0
             return (f"QUESTION: {snap['question_open']}\nB2 once = YES, twice = NO"

@@ -60,25 +60,31 @@ class FakeConductor:
 # ------------------------------------------------------------------ dry run: a scripted Master
 DRY_RUN_SCRIPT = {
     "brief": ['prelude:"Truth now."\nprepare:command "Begin."\nprepare:praise "Good. That\'s the one."\nprepare:scold "That\'s a miss."\n'
-              'prepare:tease "Almost."\nprepare:neutral "Check-in. Press two."'],
-    # The newest parts come first, so a dry run reaches them within a few minutes: a yes/no question at the
-    # opening, a "still" card after the first game, a "hold" card after the third, a question after the fifth.
-    # Every other result gets praise for a pass and a zap for a miss, like a Master would give.
+              'prepare:tease "Almost."'],
+    # The Master hosts every game: each reply that ends something starts the next one. The newest parts come
+    # first, so a dry run reaches them within a few minutes: a yes/no question at the opening, a "still" card
+    # after the first game, a "hold" card after the third, a question after the fifth, then a game of the
+    # Master's own (kept if Diara says yes). A pass earns points, a miss earns debt and a zap.
     "phase": ['tone:command | level:estim=10 | speak "Welcome. First a question." | ask:yesno "Are you ready to begin?"',
-              'tone:command | speak "Phase one. Every game shows its rules first."'],
+              'tone:command | speak "Every game shows its rules first."'],
     "game_done_special": {
         0: 'tone:command | card:"Hands flat on your thighs. Stay still." | check:still=B2,20',
         2: 'tone:command | card:"Hold the button down for me." | check:hold=B2,10',
-        4: 'tone:neutral | ask:yesno "Are you having fun?"'},
-    "game_done_pass": ['tone:praise | level:vibe=+5 | speak "Good. That\'s the one."',
-                       'tone:tease | speak "Clean. Let\'s see you do it again."'],
-    "game_done_miss": ['tone:scold | device:pulse | level:estim=+5 | speak "That\'s a miss. Feel it."',
-                       'tone:scold | device:pulse | speak "Missed. That costs you."'],
-    "game_done": ['tone:neutral | speak "Next one."'],
-    "card_done_pass": ['tone:praise | speak "Good. You held the card."'],
-    "card_done_miss": ['tone:scold | device:pulse | speak "You broke the card. That costs."'],
-    "card_done": ['tone:neutral | level:hold | speak "That card is over."'],
-    "truth": ['judge:pass "You said so." | tone:praise | speak "Thank you for telling me."'],
+        4: 'tone:neutral | ask:yesno "Are you having fun?"',
+        5: 'tone:command | pattern:estim=Tide | speak "One of mine." | game:new name="Hold Ten" '
+           'rules="Hold B2 down for 10 seconds without letting go." measure=hold target=10 seconds=30 save=ask'},
+    "game_done_pass": ['tone:praise | points:+2 "clean pass" | level:vibe=+5 | speak "Good. That\'s the one." | game:Zero',
+                       'tone:tease | points:+1 "pass" | speak "Clean. Let\'s see you do it again." | game:KeepAlive'],
+    "game_done_miss": ['tone:scold | debt:+1 "missed it" | device:pulse:30:1 | level:estim=+5 | '
+                       'speak "That\'s a miss. Feel it." | game:Metronome',
+                       'tone:scold | debt:+1 "missed again" | device:pulse | speak "Missed. That costs you." | game:Count'],
+    "game_done": ['tone:neutral | speak "Next one." | game:Count'],
+    "card_done_pass": ['tone:praise | points:+1 "held the card" | speak "Good. You held the card." | game:Count'],
+    "card_done_miss": ['tone:scold | debt:+1 "broke the card" | device:pulse | speak "You broke the card. That costs." '
+                       '| game:Count'],
+    "card_done": ['tone:neutral | level:hold | speak "That card is over." | game:Count'],
+    "truth": ['judge:pass "You said so." | tone:praise | speak "Thank you for telling me." | game:Count',
+              'tone:praise | speak "Good." | game:Metronome'],
     "truth_no": ['tone:neutral | stop:confirm | speak "Okay. Everything stops. Tell me what you need."'],
     "checkin_answered": ['tone:neutral | speak "Thank you. Carry on."'],
     "stop": ['tone:neutral | speak "I am here. Take your time."'],

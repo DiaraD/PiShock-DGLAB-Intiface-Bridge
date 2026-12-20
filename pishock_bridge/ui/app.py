@@ -730,7 +730,12 @@ class MainWindow:
             return False
         self.settings.session = candidate
         self.clear_error()
-        return self.persist(push=False)
+        saved = self.persist(push=False)
+        try:
+            self.hub.session_settings_changed()     # a running session takes the new limits at once
+        except Exception:
+            pass
+        return saved
 
     def session_key(self) -> str:
         try:

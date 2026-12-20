@@ -34,6 +34,7 @@ class Template:
     rest_s: float = 15.0
     notes_for_master: list[str] = field(default_factory=list)
     display: list[str] = field(default_factory=list)   # extra Session Display panels: phase, grade
+    hosted: bool = False        # the Master hosts every game; the length is Diara's (0 = no limit)
 
     @classmethod
     def from_dict(cls, data: dict) -> "Template":
@@ -42,7 +43,7 @@ class Template:
                         bool(p.get("break", False))) for p in data["phases"]]
         template = cls(data["id"], data.get("title", data["id"]), float(data["minutes"]), data.get("summary", ""),
                        phases, games, float(data.get("rest_s", 15)), list(data.get("notes_for_master", [])),
-                       [str(x) for x in data.get("display", [])])
+                       [str(x) for x in data.get("display", [])], bool(data.get("hosted", False)))
         template.validate()
         return template
 
@@ -50,7 +51,7 @@ class Template:
         starts = [p.start_min for p in self.phases]
         if starts != sorted(starts) or not starts or starts[0] != 0:
             raise ValueError(f"template {self.id}: phases must start at 0 and be in order")
-        if starts[-1] >= self.minutes:
+        if self.minutes and starts[-1] >= self.minutes:
             raise ValueError(f"template {self.id}: the last phase starts after the end")
         for phase in self.phases:
             missing = [g for g in phase.games if g not in self.games]
@@ -76,7 +77,7 @@ class Template:
         note = ("Left out today (the hardware isn't there): "
                 + ", ".join(f"{n} ({why})" for n, why in missing.items()) + ". Don't ask for them.")
         return Template(self.id, self.title, self.minutes, self.summary, phases, games, self.rest_s,
-                        self.notes_for_master + [note], list(self.display)), missing
+                        self.notes_for_master + [note], list(self.display), self.hosted), missing
 
     def phase_at(self, minutes: float) -> Phase:
         current = self.phases[0]
@@ -103,11 +104,13 @@ def list_templates() -> list[tuple[str, str]]:
     return found
 
 
-def load_template(template_id: str) -> Template:
-    for path in template_dir().glob("*.json"):
+def load_template(template_id: str, folder: Path | None = None) -> Template:
+    for path in (folder or template_dir()).glob("*.json"):
         data = json.loads(path.read_text(encoding="utf-8"))
         if data.get("id") == template_id:
             return Template.from_dict(data)
+    if folder is None and template_id != "hosted":
+        return load_template("hosted")          # an old choice (the 30-minute template is gone)
     raise LookupError(f"No session template {template_id!r}")
 
 
@@ -117,15 +120,104 @@ TONES_TEXT = ("praise, scold, tease, command, neutral; also cold and flat (spoke
 
 
 def pulse_text(cfg) -> str:
-    """R1: everything the Master needs to pulse without being surprised by a refusal."""
-    output = next((o for o in cfg.outputs if o.role == "pulse" and o.ceiling > 0), None)
-    if output is None:
+    """Every pulse output with Diara's limits, so the Master never guesses why a zap did less."""
+    outputs = [o for o in cfg.outputs if o.role == "pulse" and o.ceiling > 0]
+    if not outputs:
         return "Pulse: no pulse output is configured; device:pulse is refused."
-    default = min(int(cfg.pulse_intensity), int(output.ceiling))
-    return (f"Pulse: device:pulse sends one {cfg.pulse_seconds:g} s pulse to {output.name} at {default} % "
-            f"(device:pulse:N sets the intensity; anything above the ceiling of {output.ceiling} % is capped). "
-            f"At most one pulse every {cfg.pulse_min_interval_s:g} s, counted from the last pulse given: a pulse "
-            "sooner is refused and your next log says \"pulse refused (too soon)\". Pulses only while RUNNING.")
+    first = outputs[0]
+    default = min(int(cfg.pulse_intensity), int(first.ceiling))
+    length = min(float(cfg.pulse_seconds), float(first.max_seconds))
+    limits = "; ".join(f"{o.name}: up to {o.ceiling} % and {o.max_seconds:g} s, at least {o.gap_s:g} s between zaps"
+                       for o in outputs)
+    return (f"Pulse (zaps), Diara's limits: {limits}. Anything inside them is yours to choose.\n"
+            "  device:pulse:STRENGTH:SECONDS, e.g. device:pulse:50:3 (50 %, 3 s) to "
+            f"{first.name}; device:pulse:NAME:STRENGTH:SECONDS for another pulse output. device:pulse alone gives "
+            f"{default} % for {length:g} s.\n"
+            "  More than a limit is capped and your log says \"capped to ...\". A zap inside the gap is refused: "
+            "\"pulse refused (too soon): NAME gap N s remaining\", and your context line shows pulse_wait=NAME:Ns "
+            "while a gap runs. Zaps only while RUNNING.")
+
+
+def outputs_text(cfg, connected: dict | None = None) -> str:
+    """Every output: its name, what it is, its role, its limits, and whether it is connected right now."""
+    kinds = {"coyote": "e-stim (DG-LAB Coyote/Powerbox)", "opossum": "vibe (DG-LAB Opossum)",
+             "pishock": "PiShock"}
+    lines = []
+    for o in cfg.outputs:
+        kind = kinds.get(cfg.kinds.get(o.id, ""), "")
+        if cfg.kinds.get(o.id) == "pishock":
+            kind = "PiShock " + ("shock" if o.id.endswith(":shock") else "vibration")
+        role = (f"pulse (zaps up to {o.ceiling} %, {o.max_seconds:g} s, gap {o.gap_s:g} s)" if o.role == "pulse"
+                else f"level, ceiling {o.ceiling} %")
+        state = ""
+        if connected is not None:
+            state = ", connected" if connected.get(o.id) else ", NOT CONNECTED"
+        lines.append(f"  {o.name}: {role}" + (f" - {kind}" if kind else "") + state)
+    return "\n".join(lines) or "  (none)"
+
+
+def patterns_text(cfg) -> str:
+    library = cfg.patterns or {}
+    families = sorted({cfg.kinds.get(o.id) for o in cfg.outputs if cfg.kinds.get(o.id) in ("coyote", "opossum")})
+    if not families or not library:
+        return ""
+    lines = ["Patterns (how e-stim and vibe feel; change them any time, mid-game too):",
+             "  pattern:estim=Tide | pattern:estim-a=\"Air Waves\" | pattern:vibe=Sine | pattern:estim=wav:NAME "
+             "(Diara's own file) | pattern:estim=off (back to his saved one). Spaces may be written as dashes.",
+             "  Your log confirms the pattern that took effect, or says the name isn't in the library (the old "
+             "pattern stays)."]
+    for family in families:
+        names = ", ".join(label for label, _key in library.get(family, []))
+        who = "e-stim" if family == "coyote" else "vibe"
+        lines.append(f"  For {who}: {names}.")
+    audio = library.get("audio") or {}
+    lines.append(f"  Diara's own files (folder {library.get('folder', '?')}): "
+                 + (", ".join(f"wav:{n}" for n in audio) if audio else "none yet") + ".")
+    return "\n".join(lines)
+
+
+def ledger_text(cfg, ledger) -> str:
+    if ledger is None:
+        return ""
+    lines = [f"Debt {ledger.debt} of {cfg.debt_threshold} (the threshold Diara set), good-boy points "
+             f"{ledger.points} of {cfg.points_threshold}. Both carry over between sessions."]
+    for kind in ("debt", "points"):
+        reasons = ledger.reasons(kind, 6)
+        if reasons:
+            lines.append(f"  Latest {kind}: " + "; ".join(reasons) + ".")
+    lines += [
+        "  debt:+N \"reason\" and points:+N \"reason\" (or -N): you decide what a miss costs and what good earns; "
+        "always give the reason. Nothing goes below 0 (clamped, and your log says so).",
+        f"  At debt {cfg.debt_threshold} the bridge announces that punishment is available; round:punishment "
+        "opens it (only at or over the threshold), or you let it go. In a punishment round you repay the debt "
+        "with the outputs you judge right, inside Diara's limits, and take off what each repayment is worth "
+        "(debt:-N \"paid: ...\"). It ends when the debt is 0 (or round:end).",
+        f"  At {cfg.points_threshold} points a praise round opens by itself (it spends those points). "
+        "round:praise opens one at your discretion (it spends nothing). In a praise round Diara picks a wish "
+        "from a list built from his limits and devices (or \"no wish\"); his pick comes on your truth: line "
+        "with a DECIDE wish, and you grant it inside his limits."]
+    return "\n".join(lines)
+
+
+def games_text(template, saved=None) -> str:
+    from .games import MEASURE_FIELDS
+    games = "\n".join(f"  {name} ({spec.seconds:g} s, grade {spec.grade}): {spec.describe}"
+                      for name, spec in template.games.items())
+    kept = ""
+    if saved is not None and saved.games:
+        kept = "\nGames you kept from earlier sessions (game:NAME):\n" + "\n".join(
+            f"  {name} ({f.get('measure', '?')}, {f.get('seconds', 60)} s): {f.get('rules', '')}"
+            for name, f in saved.games.items())
+    measures = "\n".join(f"    {m}: {fields}" for m, fields in MEASURE_FIELDS.items())
+    return f"""Games (game:Name):
+{games}{kept}
+Your own games: game:new name="..." rules="..." measure=MEASURE target=N seconds=N save=ask
+  in one reply; the game starts at once (title card first). rules is read and shown on the title card
+  as you wrote it: say what to do ("12 presses, any pace"); more than 200 characters is refused, over 30
+  words is shown but not read. save=ask (default) asks Diara after the game whether to keep it; save=yes
+  keeps it now; save=no plays it once. Optional: tolerance=N, countdown=N, word="..." (words).
+  measure=judge is not measured: score it with judge:pass|miss after it ends. What each measure reports:
+{measures}"""
 
 
 def grammar(cfg) -> str:
@@ -140,9 +232,13 @@ placeholders for a real value:
                                                     every level output (5 % steps, each clamped to its ceiling)
   level:estim=30,vibe=+10                           per output or group name (estim = estim-a and estim-b)
   level:hold                                        explicitly no change (the same as leaving level out)
-  device:pulse | device:pulse:N                     see Pulse above (e.g. device:pulse:40)
+  device:pulse:STRENGTH:SECONDS | device:pulse     a zap, see Pulse above (e.g. device:pulse:50:3)
   device:cut                                        every level output to zero at once
-  game:Name (start now) | next:Name (after the current game) | phase:Name | hint:text | escalate:text
+  pattern:estim=Tide                                an e-stim or vibe pattern, see Patterns above
+  game:Name (start now) | next:Name (after the current game) | phase:Name (a label only)
+  game:new name="..." rules="..." measure=... target=N seconds=N save=ask    your own game, see Games
+  debt:+N "reason" | points:+N "reason"             bookkeeping, see Debt above (-N takes off)
+  round:punishment | round:praise | round:end
   metronome:90 | metronome:off | countdown:5
   prepare:TONE "line"                               make a line now, silently, so it plays at once later,
                                                     e.g. prepare:scold "There's the pull." It plays only when a
@@ -183,43 +279,52 @@ is not applied; your next log then says "your reply to ... came too late"."""
 GRAMMAR = grammar  # kept for callers that import the name
 
 
-def brief(template: Template, cfg, voices: list[str] | None = None) -> str:
+def brief(template: Template, cfg, voices: list[str] | None = None, ledger=None, saved=None,
+          connected: dict | None = None) -> str:
     """The first message of a session chat: what the Master works with, in one place."""
-    outputs = "\n".join(f"  {o.name}: {o.role}, ceiling {o.ceiling} %" for o in cfg.outputs) or "  (none)"
     buttons = ", ".join(f"{label}" for label in ("B1", "B2", "B3", "B4") if cfg.buttons.get(label))
     phases = "\n".join(f"  {p.start_min:>4g} min  {p.id}: {p.title}" + (f"  games: {', '.join(p.games)}"
                                                                          if p.games else "")
                        for p in template.phases)
-    games = "\n".join(f"  {name} ({spec.seconds:g} s, grade {spec.grade}): {spec.describe}"
-                      for name, spec in template.games.items())
     notes = "\n".join(f"  - {n}" for n in template.notes_for_master)
     voice_line = f"Voices: {', '.join(voices)}.\n" if voices else ""
     checkin_text = ("Check-ins are the bridge's own: it times them and a missed one stops everything."
                     if cfg.scheduled_checkins else
                     "There are no check-ins from the bridge and nothing stops for silence: your ask:yesno questions\n"
                     "(\"Are you having fun?\", \"Do you need something different?\") are how you check on the participant.")
-    return f"""[bridge] SESSION BRIEF: {template.title} ({template.minutes:g} min)
+    length = (f"{template.minutes:g} min" if template.minutes else "no time limit")
+    hosting = ("You host every game: nothing starts by itself, and if you are silent the bridge waits for you\n"
+               "(after 5 minutes your log says you missed your turns; nothing else happens)."
+               if getattr(template, "hosted", False) else
+               "If you are silent, the bridge applies its default and carries on.")
+    schedule = "" if getattr(template, "hosted", False) else f"\nSchedule:\n{phases}\n"
+    extra = "\n".join(x for x in (patterns_text(cfg), ledger_text(cfg, ledger)) if x)
+    return f"""[bridge] SESSION BRIEF: {template.title} ({length})
 {template.summary}
 
 You are the conductor. The bridge runs everything in real time and never waits for you: it sends you what
 happened since your last turn whenever there is a decision to make (and at least every {cfg.update_every_s:g} s
-while things happen), you answer with commands and one short line. If you are silent, the bridge applies
-its default and carries on.
+while things happen), you answer with commands and one short line. {hosting}
 
-Outputs (the bridge clamps everything to these ceilings):
-{outputs}
+Outputs (trust this list, not memory; the bridge clamps everything to Diara's limits, and he may change them
+during the session: your log then says so):
+{outputs_text(cfg, connected)}
 {pulse_text(cfg)}
+{extra}
 Buttons: {buttons}. B1 is the participant's stop: it always stops everything, at once, without you.
-B1 twice within a second makes it a pause instead (everything off either way; the participant resumes a
-pause by holding B2 2 s, or "continue" spoken + B2, or B2 + a typed sentence with "continue"). B2 is play: it
-never pauses. If B1 or B2 drops, the session pauses; it can't resume until B1 is back.
+B1 twice within a second makes it a pause instead (everything off either way). The participant resumes a
+pause by holding B2 2 s, or "continue" spoken + B2, or B2 + a typed sentence with "continue". After a stop his
+typed sentence leads into a pause first, so he can get back into position. B2 is play: it never pauses. If B1
+or B2 drops, the session pauses; it can't resume until B1 is back. A stop or pause restarts the game it broke
+off (title card, fresh clock); the interrupted attempt doesn't count.
 Whatever the position or prop, B1 stays in the participant's hand or within reach. If a task would make
 that hard, the task is wrong: change the task, never the rule.
 Microphone: "mic=confirmed" in your context line means the bridge has heard clear speech and is still
 getting readings (silence still counts as readings). While it says "mic=unconfirmed": check:quiet,
-check:words and open ask:"..." are refused, and spoken answers can't come; use ask:yesno, answered on B2.
-The spoken safeword still stops whenever it is heard, but while unconfirmed it may not be heard: B1 is the
-stop to count on. Say plainly when voice isn't available rather than asking the participant to speak.
+check:words, quiet/words games and open ask:"..." are refused, and spoken answers can't come; use ask:yesno,
+answered on B2. The spoken safeword still stops whenever it is heard, but while unconfirmed it may not be
+heard: B1 is the stop to count on. Say plainly when voice isn't available rather than asking the participant
+to speak.
 Safety is not yours to run and never part of a game: B1, the spoken safeword and a stop word typed here
 stop everything. You can stop or pause; you can never resume. Only the participant resumes, in his own words.
 {checkin_text}
@@ -233,18 +338,13 @@ Every game first shows its rules on the participant's screen and the bridge read
 RULES" and "{cfg.title_ready_line}"); its clock starts only when B2 is pressed. Your log says "game NAME shown:
 waiting for B2 ready", then "game NAME started (..., ready on B2)". Add flavour if you like; the rules are
 already said.
-
-Schedule:
-{phases}
-
-Games:
-{games}
+{schedule}
+{games_text(template, saved)}
 
 Rules for you:
 {notes}
 {voice_line}
 {grammar(cfg)}
 
-Now: send your prelude:"phrase" if you use one, and prepare:TONE "line" lines for the opening and
-phase 1 (up to {cfg.prepare_max}), then wait. The session opens when the
-participant presses B2 or types here."""
+Now: send your prelude:"phrase" if you use one, and prepare:TONE "line" lines for the opening
+(up to {cfg.prepare_max}), then wait. The session opens when the participant presses B2 or types here."""

@@ -593,6 +593,19 @@ def test_session_page_fills_itself_from_the_bridge_and_runs_a_session(window, tm
                                                     "ceiling": 10}])
     page._set_output(0, ceiling="45")
     assert load_settings().session["outputs"][0]["ceiling"] == 45
+    # a pulse output gets Diara's zap limits (length and gap), and the length of the session is his
+    page._set_output(1, role="pulse", rebuild=True)
+    page._set_output(1, max_seconds="5", gap_s="0")
+    saved_out = load_settings().session["outputs"][1]
+    assert saved_out["role"] == "pulse" and saved_out["max_seconds"] == 5 and saved_out["gap_s"] == 0
+    page._set_output(1, role="level", rebuild=True)
+    page.minutes.set("0")
+    page._save_minutes()
+    assert load_settings().session["session_minutes"] == 0
+    page.minutes.set("30")
+    page._save_minutes()
+    page.reset_ledger()
+    assert "debt 0 of 5" in page.ledger_text.get()
     # start (with a scripted Master), watch, stop
     real_start = hub.start_session
     monkeypatch.setattr(hub, "start_session", lambda **kw: real_start(conductor=FakeConductor({"*": None})))
