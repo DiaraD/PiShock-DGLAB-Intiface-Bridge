@@ -46,10 +46,13 @@ def test_a_line_is_read_the_ways_a_writer_types_it():
     ("title: T\n[start]\nwait 5: press -> start, time -> x\n[x]\nend", "what to do"),
     ("title: T\n[start]\ntask: Do it.\nwait 5: left -> x, time -> x\n[x]\nend", "isn't in position"),
     # after lowering a hand the position is gone until the next ready
-    (HEAD + "wait 5: left -> b, time -> c\n[b]\ntask: Hold.\nwait 5: moved -> c, time -> c\n[c]\nend", "isn't in position"),
+    (HEAD.replace("press", "lower your left hand or press") + "wait 5: left -> b, time -> c\n[b]\ntask: Hold.\nwait 5: moved -> c, time -> c\n[c]\nend", "isn't in position"),
     (HEAD + "dance\nend", "unknown command"),
     (HEAD + "say cold: x\nend", "unknown tone"),
     (HEAD + "ask: Really? | yes -> start\nend", "both yes"),
+    (HEAD + "wait 5: tug -> x, time -> x\n[x]\nend", "doesn't tell him to pull"),
+    ("title: T\n[start]\ntask: Lie down.\nready hands-up\nend", "doesn't say to press"),
+    (HEAD + "say: {Good.} Boy.\nend", "braces"),
     ("[start]\nend", "no title"),
 ])
 def test_mistakes_are_named_with_their_line(text, expected):
@@ -75,7 +78,7 @@ def test_gear_that_is_missing_or_clashes_is_named(shub):  # noqa: F811
 
 
 def test_a_pasted_story_is_kept_and_listed(shub):  # noqa: F811
-    story.keep("```\ntitle: My Night\n[start]\nsay: Hello.\nend\n```")
+    story.keep("Here it is:\n**MY NIGHT**\n```\ntitle: My Night\n[start]\nsay: Hello.\nend\n```")
     assert "My Night" in story.shelf() and (story.folder() / "my-night.txt").exists()
     with pytest.raises(ValueError):
         story.keep("just some words")

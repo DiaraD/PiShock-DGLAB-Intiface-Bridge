@@ -79,6 +79,8 @@ or have him press when it is done.
 
 - Every scene can be reached and left, and every circle has a `max`, so a story always ends.
 - Before he has to do something, a `task:` in that scene says it. Teasing comes after the instruction.
+- The task names what it waits for: "left hand", "right hand", "press" or "pull".
+- `wait 20: ... time -> scene` leaves the scene, so it is its last line. In between, write only `wait 20`.
 - `moved`, `left`, `right` and `fidget` need a `ready` position first. After `moved`, `left` or `right` he is out of
   position: give a `task:` and `ready` again before using them.
 - One line is at most 340 characters. Use as many lines as you like.

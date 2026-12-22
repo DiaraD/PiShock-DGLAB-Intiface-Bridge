@@ -24,6 +24,7 @@ EVENTS = {  # what a story can wait for -> positions it needs (None: always ther
     "left": ("hands-up",), "right": ("hands-up",), "moved": tuple(POSITIONS), "fidget": ("hands-up", "kneel", "flat"),
 }
 HEADERS = ("title", "about", "needs", "refusal", "refused", "minutes")
+SAID = {"left": r"\bleft\b", "right": r"\bright\b", "tug": r"\b(pull|tug)", "press": r"\bpress"}   # what a task must name
 WORDS_S = 0.42              # seconds a spoken word takes, for the estimated length
 MAX_CHARS = 340
 ZAP_MARK = re.compile(r"\{\s*zap(?:\s+(\d+))?\s*\}", re.I)
@@ -140,7 +141,9 @@ def parse(text: str) -> Story:
         story.problems.append((number, what))
     for number, raw in enumerate(text.replace("\r", "").replace("→", "->").split("\n"), 1):
         line = raw.strip()
-        if not line or line.startswith(("#", "```", "//")):
+        if not line or line.startswith(("#", "```", "//", "**", "---")):
+            continue
+        if not story.headers and scene is None and line[0] != "[" and line.partition(":")[0].strip().lower() not in HEADERS:
             continue
         head = re.fullmatch(r"\[\s*(" + NAME + r")\s*\]", line, re.I)
         if head:
@@ -173,7 +176,7 @@ def parse(text: str) -> Story:
 
 def _targets(text: str, allowed) -> dict:
     out = {}
-    for part in text.split(","):
+    for part in re.split(r"[,|]", text):
         found = re.fullmatch(r"\s*([a-z]+)\s*->\s*(" + NAME + r")\s*", part, re.I)
         if not found or found.group(1).lower() not in allowed:
             raise ValueError(f"expected \"{'|'.join(allowed)} -> scene\", got \"{part.strip()[:40]}\"")
@@ -195,6 +198,8 @@ def _line_text(text: str, verb: str) -> str:
     text = clean(text)
     if not text:
         raise ValueError(f"{verb} has no text")
+    if re.search(r"[{}]", ZAP_MARK.sub("", text)):
+        raise ValueError("only {zap} or {zap 60} can stand in braces")
     if len(text) > MAX_CHARS:
         raise ValueError(f"{verb} is too long to say in one go ({len(text)} characters, at most {MAX_CHARS}): "
                          "split it into two lines")
@@ -384,7 +389,8 @@ def _walk(story: Story, problems: list, hints: list) -> set:
         name, position, live = todo.pop()
         scene = story.scenes[name]
         told, armed = False, {}
-        tasked = any(s.verb == "task" for s in scene.steps)
+        tasks = " ".join(s.text for s in scene.steps if s.verb == "task").lower()
+        tasked = bool(tasks)
 
         def leave(event, target, pos, on):
             go(target, "" if event in ("moved", "left", "right") else pos, on)
@@ -398,6 +404,8 @@ def _walk(story: Story, problems: list, hints: list) -> set:
             elif step.verb == "ready":
                 if not told:
                     problems.append(f"{where} waits for button two, but no task: line before it says what to do")
+                elif not re.search(SAID["press"], tasks):
+                    problems.append(f"{where} waits for button two, but the task: line doesn't say to press it")
                 position = position if step.name == "press" else step.name
             elif step.verb in ("level", "climb"):
                 on = step.number if step.verb == "level" else max(step.number, step.number2)
@@ -407,6 +415,9 @@ def _walk(story: Story, problems: list, hints: list) -> set:
             for event, target in events.items():
                 if not (told or (step.verb == "on" and tasked)):
                     problems.append(f"{where} waits for \"{event}\", but no task: line before it says what to do")
+                elif event in SAID and not re.search(SAID[event], tasks):
+                    problems.append(f"{where} waits for \"{event}\", but the task: line doesn't tell him to "
+                                    f"{ {'tug': 'pull', 'press': 'press button two'}.get(event, f'lower his {event} hand') }")
                 needs = EVENTS[event]
                 if needs and position not in needs:
                     problems.append(f"{where} uses \"{event}\", but on one way here Diara isn't in position "
