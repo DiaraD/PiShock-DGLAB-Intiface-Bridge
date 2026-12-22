@@ -16,7 +16,7 @@ from . import toys as toybox
 from .ledger import Ledger
 from .library import find_pattern
 from .live import LiveRun, Stopped, angle_gap, load_json, middle, save_json
-from .ready import POSITIONS, results_path
+from .ready import POSITIONS, results_path, swings
 
 REFUSE_S = 2.0
 CONFIRM_S = 0.6             # a hand must stay away this long: a quick swing is free
@@ -27,6 +27,8 @@ ROUGH_LIMIT = 45            # angle units, until the position has been measured
 ROUGH_FIDGET = 12
 LOUD_DB = 10
 BURST_S = 1.5
+ROUGH_LEGS = 15
+IDLE_S = 180.0              # breath: this long without a hold and nobody seems to be there
 VERDICTS = {1: "keep", 2: "change", 3: "remove"}
 
 
@@ -42,6 +44,30 @@ def notes_path():
 
 def last_run_path():
     return book.folder() / "last_run.json"
+
+
+def ideas_path():
+    return book.folder() / "ideas.json"
+
+
+def ideas() -> dict:
+    """story title -> scene -> {"idea", "played", "again": "yes" | "no" | "", "when"}: what stuck so far."""
+    return load_json(ideas_path())
+
+
+def note_idea(title: str, scene: str, **changes) -> None:
+    data = ideas()
+    entry = data.setdefault(title, {}).setdefault(scene, {"idea": "", "played": 0, "again": ""})
+    entry.update(changes, when=time.strftime("%Y-%m-%d %H:%M"))
+    save_json(ideas_path(), data)
+
+
+def pick_idea(story, dice, but=()) -> str:
+    """The experiment for now: the least played first, never one Diara didn't want again."""
+    known = ideas().get(story.title, {})
+    left = [(known.get(s, {}).get("played", 0), dice.random(), s) for s in story.ideas()
+            if s not in but and known.get(s, {}).get("again") != "no"]
+    return min(left)[2] if left else ""
 
 
 def notes() -> dict:
@@ -79,6 +105,8 @@ class StoryRun(LiveRun):
         if not (hub.play_status() or {}).get("tts"):
             raise RuntimeError("the voice isn't ready (Voice page)")
         labels = {"B1", "B2"} | {b for p in self.story.positions() if p != "press" for b in POSITIONS[p][1]}
+        if self.story.uses_legs():
+            labels.add("B4")
         self.raw_labels = tuple(sorted(labels))
         super().__init__(hub, cfg, pace)
         self.dice = dice or random.Random()
@@ -108,7 +136,13 @@ class StoryRun(LiveRun):
         self.began = time.monotonic()
         self.log_lines: list = []
         self.verdict = ""
+        self.mixed: list[str] = []                      # the experiments of this evening
         self.chosen: dict[str, tuple] = {}              # output id -> the pattern the story picked
+        self.no_refusing = False                        # B2 means something else in this scene
+        self.breath: dict[str, float] = {}              # scene -> seconds held so far
+        self.breath_left = 0.0
+        self.holding = False
+        self._loud_now, self._listened = False, 0.0
         self._published = 0.0
         self.lost_label = ""
 
@@ -116,10 +150,32 @@ class StoryRun(LiveRun):
     def snapshot(self) -> dict:
         return {"running": self.running, "state": self.state if self.running else "over", "title": self.story.title,
                 "scene": self.scene, "task": self.task, "line": dict(self.line), "say": self.say_text,
-                "error": self.error, "left_s": max(0, round(self.left_until - time.monotonic())) if self.counting else None,
+                "error": self.error, "left_s": self._left(), "holding": self.holding,
                 "counting": self.counting, "levels": {self.cfg.output_name(o): v for o, v in self.levels.items() if v},
                 "debt": self.ledger.debt, "position": self.position, "zaps": dict(self.zap_count),
                 "verdict": self.verdict}
+
+    def _left(self) -> int | None:
+        if self.counting == "breath":
+            return max(0, int(self.breath_left + 0.99))
+        return max(0, round(self.left_until - time.monotonic())) if self.counting else None
+
+    def _event(self, topic: str, data: dict) -> None:
+        super()._event(topic, data)
+        # A pull on B3 that the scene isn't waiting for means "I like this": only noted, nothing happens.
+        if topic == "pawprint.button" and data.get("pressed") and self.state == "playing" \
+                and self._label(data.get("sensor")) == "B3" and "tug" not in self.watch and self.position != "hook":
+            self.note("liked", levels={self.cfg.output_name(o): v for o, v in self.levels.items() if v})
+
+    def _listen(self, now: float) -> None:
+        """Note when Diara gets louder: how loud, never what."""
+        if now - self._listened < 0.3:
+            return
+        self._listened = now
+        loud = self._loud(0.0, now)
+        if loud and not self._loud_now:
+            self.note("loud", levels={self.cfg.output_name(o): v for o, v in self.levels.items() if v})
+        self._loud_now = loud
 
     def _publish(self) -> None:
         self._published = time.monotonic()
@@ -181,6 +237,7 @@ class StoryRun(LiveRun):
     def _prepare_voice(self) -> None:
         """Make every line first, so nothing in the story has to wait for the voice."""
         lines = [{"text": t, "tone": tone} for t, tone in self.story.lines()]
+        lines += [{"text": self._idea_question(i), "tone": "neutral"} for i in self.story.ideas().values()]
         for start in range(0, len(lines), 100):
             self.hub.play_prepare(lines[start:start + 100], takes=1)
 
@@ -200,6 +257,7 @@ class StoryRun(LiveRun):
 
     def _play_scene(self, scene) -> str:
         self.watch = {}
+        self.no_refusing = any(s.verb == "breath" for s in scene.steps)
         for step in scene.steps:
             self.free = True
             answer = getattr(self, f"_do_{step.verb}")(step, scene)
@@ -214,6 +272,8 @@ class StoryRun(LiveRun):
         self._move_zaps(now)
         if now - self._published >= 0.4:
             self._publish()
+        if self.state == "playing":
+            self._listen(now)
         if not self.free:
             return
         lost = self._lost(now)
@@ -222,7 +282,7 @@ class StoryRun(LiveRun):
             self.lost_label = lost
             raise Jump(self.scene, "lost")
         scene = self.story.scenes.get(self.scene)
-        held = self._down.get("B2")
+        held = None if self.no_refusing else self._down.get("B2")
         if self.skip or (held is not None and now - held >= REFUSE_S * max(self.pace, 0.2)):
             why = "skipped" if self.skip else "refused"
             self.skip, self.free = False, False
@@ -248,9 +308,11 @@ class StoryRun(LiveRun):
             return bool(self.pressed("B2", since))
         if event == "tug":
             busy = POSITIONS[self.position][1] if self.position else ()
-            return any(b in ("B3", "B4") and b not in busy and began >= since for b, began, _h in self.presses)
+            return any(b == "B3" and b not in busy and began >= since for b, began, _h in self.presses)
         if event == "loud":
             return self._loud(since, now)
+        if event == "legs":
+            return self._squirms(since, now)
         if not self.position or now < self.settled:
             return False
         if event == "fidget":
@@ -261,7 +323,7 @@ class StoryRun(LiveRun):
                     return True
             return False
         if self.position == "hook":
-            down = "B4" in self._down
+            down = "B3" in self._down
             return event == "moved" and self._steady("hook", not down, now)
         off = {label: self._off(label, now) for label in POSITIONS[self.position][1]}
         if event == "moved":
@@ -282,6 +344,11 @@ class StoryRun(LiveRun):
             self.away.pop(key, None)
             return False
         return now - self.away.setdefault(key, now) >= CONFIRM_S * max(self.pace, 0.2)
+
+    def _squirms(self, since: float, now: float) -> bool:
+        limit = self.ready_data.get("legs", {}).get("numbers", {}).get("limit") or ROUGH_LEGS
+        rows = [r for r in self.readings.get("B4", ()) if r[0] >= max(since, now - 1.2)][-7:]
+        return len(rows) >= 7 and swings(rows)[0] > limit
 
     def _loud(self, since: float, now: float) -> bool:
         recent = [db for t, db, muted in self._level if t >= now - 30 and not muted]
@@ -346,8 +413,8 @@ class StoryRun(LiveRun):
         found = toybox.outputs_at(self.toys, self.cfg, "all", "pulse")
         return next((o for o in found if o.id.startswith("pishock:")), found[0] if found else None)
 
-    def _order_zap(self, strength: float, due: float) -> dict:
-        zap = {"due": due, "strength": strength, "tries": 0, "future": None, "done": "", "why": ""}
+    def _order_zap(self, strength: float, due: float, how: str = "alone") -> dict:
+        zap = {"due": due, "strength": strength, "tries": 0, "future": None, "done": "", "why": "", "how": how}
         self.zaps.append(zap)
         return zap
 
@@ -362,6 +429,9 @@ class StoryRun(LiveRun):
                     ok, text = False, f"{type(exc).__name__}: {exc}"
                 zap["future"] = None
                 self._zap_answer(zap, ok, str(text), now)
+                continue
+            if zap.get("held") and not self.holding:
+                self.zaps.remove(zap)                    # he breathes: this one doesn't come any more
                 continue
             output = self._zapper()
             if now < zap["due"] or output is None:
@@ -384,7 +454,7 @@ class StoryRun(LiveRun):
         if ok:
             zap["done"] = "sent"
             self.zap_count["sent"] += 1
-            self.note("zap", percent=zap.get("percent"), tries=zap["tries"])
+            self.note("zap", percent=zap.get("percent"), tries=zap["tries"], how=zap.get("how", ""))
         elif zap["tries"] >= 3:
             zap["done"], zap["why"] = "failed", text[:80]
             self.zap_count["failed"] += 1
@@ -412,7 +482,7 @@ class StoryRun(LiveRun):
             self.pump(lambda: speech in self._speaking or speech in self._spoken, 45.0)
             length = self._length(text, tone)
             for part, strength in marks:
-                self._order_zap(strength, time.monotonic() + part * length * self.pace)
+                self._order_zap(strength, time.monotonic() + part * length * self.pace, "in a line")
         outcome = self.outcome(speech)
         if outcome != "played":
             self.note("line", outcome=outcome)
@@ -483,7 +553,7 @@ class StoryRun(LiveRun):
         """Always arrives: tried three times, then as e-stim, then as debt."""
         self.free = False
         self._down.pop("B2", None)                       # a hold that began before can't refuse it
-        zap = self._order_zap(step.number, time.monotonic())
+        zap = self._order_zap(step.number, time.monotonic(), "punishment")
         self.pump(lambda: bool(zap["done"]), 45.0)
         if zap["done"] == "sent":
             return
@@ -530,6 +600,76 @@ class StoryRun(LiveRun):
             self.watch.pop(event, None)
         return step.targets.get("time", "")
 
+    def _do_breath(self, step, scene) -> None:
+        """Pay with held breath: button two is held as long as the breath is. The clock, the climb and the zaps run
+        only then; between holds the strength stays. Letting go is never answered with anything."""
+        more, now = step.more, time.monotonic()
+        total = min(more["cap"], step.number + step.number2 * self.ledger.debt)
+        held = min(self.breath.get(scene.name, 0.0), total)
+        outs = self._outputs(step.name)
+        for output in outs:
+            self.climbs.pop(output.id, None)
+            self._set(output, more["from"] + (more["to"] - more["from"]) * held / total)
+        points = sorted(p for p in (self.dice.uniform(0.06, 0.97) * total for _ in range(more["zaps"])) if p > held)
+        calls = {k: self.dice.sample(v, len(v)) for k, v in scene.calls.items()}
+        said = {k: 0 for k in calls}
+        speech, quiet_since, last, rest_since, squirmed, began = None, now, now, now, -1e9, 0.0
+        self.counting, self.breath_left = "breath", total - held
+        self.note("breath owed", seconds=round(total), debt=self.ledger.debt)
+        try:
+            while held < total:
+                self.pump(None, 0.05)
+                now, passed, last = time.monotonic(), time.monotonic() - last, time.monotonic()
+                down, rows = self._down.get("B2"), self.readings["B2"]
+                holding = down is not None and now - down >= 0.25 * self.pace and bool(rows) and now - rows[-1][0] < 1.0
+                if holding != self.holding:
+                    self.holding, quiet_since = holding, now
+                    if holding:
+                        began = held
+                    else:
+                        rest_since = now
+                        self.note("held", seconds=round(held - began, 1))
+                    self._publish()
+                if holding:
+                    held = min(total, held + passed / self.pace)
+                    self.breath_left = total - held
+                    self.breath[scene.name] = held
+                    for output in outs:
+                        self._set(output, more["from"] + (more["to"] - more["from"]) * held / total)
+                    output = self._zapper()
+                    free = output is not None and not self.zaps and now - self.last_zap >= float(output.gap_s) * self.pace
+                    if free and points and held >= points[0]:
+                        points.pop(0)
+                        self._order_zap(more["at"], now, "while holding")["held"] = True
+                    elif free and more["squirm"] and now - squirmed > 6 * self.pace and self._squirms(down, now):
+                        squirmed = now
+                        self._order_zap(more["squirm"], now, "squirming")["held"] = True
+                elif now - rest_since > IDLE_S * max(self.pace, 0.05):
+                    self.stop("stopped: nobody holds button two any more")
+                    raise Stopped
+                kind = "taunt" if holding else "hurry"
+                if speech is not None and speech in self._spoken:
+                    speech, quiet_since = None, now
+                if speech is None and calls.get(kind) and now - quiet_since > (4 if holding else 6) * self.pace:
+                    line = calls[kind][said[kind] % len(calls[kind])]
+                    said[kind] += 1
+                    speech = self._start_line(line)
+                    quiet_since = now
+        finally:
+            self.counting, self.holding = "", False
+            self._down.pop("B2", None)                   # still down: that is no refusal of what comes next
+        self.note("breath paid", seconds=round(total), last=round(held - began, 1))
+        if self.ledger.debt:
+            self.ledger.change("debt", -self.ledger.debt, "paid with his breath")
+        if speech is not None:
+            self.outcome(speech)
+
+    def _start_line(self, step):
+        text = book.spoken(step)
+        self.line, self.say_text = {"tone": step.tone, "text": text}, text
+        answer = self.hub.play_speak(text, step.tone)
+        return answer.get("speech") if isinstance(answer, dict) else None
+
     def _do_ask(self, step, _scene) -> str:
         for attempt in range(2):
             self.speak(book.spoken(step) if attempt == 0 else "One press for yes, two presses for no.", "neutral")
@@ -563,7 +703,7 @@ class StoryRun(LiveRun):
         if position == "press":
             return
         if position == "hook":
-            self.pump(lambda: "B4" in self._down, 6.0 * self.pace)
+            self.pump(lambda: "B3" in self._down, 6.0 * self.pace)
         self._down.pop("B2", None)
         self.wait(1.0)
         now = time.monotonic()
@@ -577,6 +717,21 @@ class StoryRun(LiveRun):
 
     def _do_go(self, step, _scene) -> str:
         return self.dice.choice(step.ways)
+
+    def _do_mix(self, step, _scene) -> str:
+        """Untested ideas in the middle, then on to what works."""
+        idea = pick_idea(self.story, self.dice, self.mixed) if len(self.mixed) < step.number else ""
+        if not idea:
+            return step.ways[0]
+        self.mixed.append(idea)
+        played = ideas().get(self.story.title, {}).get(idea, {}).get("played", 0)
+        note_idea(self.story.title, idea, idea=self.story.ideas()[idea], played=played + 1)
+        self.note("idea", name=idea, played=played + 1)
+        return idea
+
+    @staticmethod
+    def _idea_question(idea: str) -> str:
+        return f"{idea[:1].upper() + idea[1:]}. Do you want that again another time? One press for yes, two presses for no."
 
     def _do_end(self, _step, _scene) -> str:
         return "end"
@@ -612,6 +767,13 @@ class StoryRun(LiveRun):
 
     def _debrief(self) -> None:
         self.state = "debrief"
+        for scene in self.mixed:
+            idea = self.story.ideas()[scene]
+            self.task = f"{idea[:1].upper() + idea[1:]}: again?   Yes: 1 press.   No: 2 presses."
+            wanted = self.yes(self._idea_question(idea))
+            if wanted is not None:
+                note_idea(self.story.title, scene, again="yes" if wanted else "no")
+            self.note("again", idea=scene, answer=wanted)
         self.task = "Keep: 1 press.   Change: 2 presses.   Remove: 3 presses."
         self.speak("The story is over, and everything is off. How was it? One press: keep it. Two: change it. Three: "
                    "remove it.", "neutral")
@@ -630,4 +792,4 @@ def report() -> str:
     toys = toybox.load()
     return json.dumps({"device_test": {k: [v["state"], v["detail"]] for k, v in DeviceTest.load().items()},
                        "ready": GettingReady.load(), "toys": toys, "last_story": load_json(last_run_path()),
-                       "verdicts": notes()}, indent=1, ensure_ascii=False)
+                       "verdicts": notes(), "ideas": ideas()}, indent=1, ensure_ascii=False)

@@ -6,6 +6,9 @@
 - **Get ready** measures Diara instead of using fixed numbers: lying with hands up, kneeling, lying flat, arms on a hook (small movements are free, leaving the position counts), how strong a zap must be to sting, and per e-stim channel where it starts, is good and has its top. Stories use strengths from 1 to 100 inside that. All four buttons run in movement mode at once during it.
 - **Toys:** where each output sits today. A story asks for "tip" or "balls" and finds the right output, so the Opossum's plugs never need swapping.
 - **While playing:** hands lowered, one hand as a choice, fidgeting, a press, a tug or a moan lead to other scenes. Zaps can come inside a sentence. A punishment always arrives (three tries, then e-stim, then debt). B2 held for two seconds refuses and costs debt; B1 held stops. A lost button pauses, and the scene starts again. At the end: keep, change or remove.
+- **Paying with held breath** (`breath`): B2 is held as long as the breath is. Everything climbs and zaps come while holding, nothing drops in between, and the debt sets how much is owed. Letting go never sets anything off.
+- **B4 on the thigh** notices squirming legs, **B3 on the cuffs** is "I like this" when nothing else waits for a pull. The report also notes when Diara gets louder (how loud, never a recording). Kneeling and lying flat use B4 now, the hook uses B3.
+- **Experiments:** a story can hold untested ideas (`try:`) and shuffle some into its middle (`mix 2`), before an ending that stays the same. Untried ideas come first. After the story he says for each one whether he wants it again; a no is never played again (*Bring back removed* undoes it).
 - *Test round*, a story of about four minutes with plain lines, tries all of it. *Copy the report* puts every measurement on the clipboard, never a line of a story.
 - **Fix: the panic button didn't stop a running device test.** It now stops the test, the measuring and a story too.
 

@@ -107,6 +107,11 @@ class StoriesPage(Page):
         lines += [f'Note: {h}' for h in result['hints']]
         if verdict:
             lines.append(verdict)
+        tried = storyplay.ideas().get(title, {}).values()
+        for answer, words in (('yes', 'You want again'), ('no', 'Never again'), ('', 'Tried, not judged yet')):
+            named = [i['idea'] for i in tried if i.get('again') == answer]
+            if named:
+                lines.append(f"{words}: {'; '.join(named)}.")
         self.check_text.set('\n'.join(lines))
 
     def _go(self, scene=''):
@@ -143,6 +148,10 @@ class StoriesPage(Page):
         for title, entry in storyplay.notes().items():
             if entry.get('verdict') == 'remove':
                 storyplay.set_verdict(title, '')
+        for title, tried in storyplay.ideas().items():
+            for scene, entry in tried.items():
+                if entry.get('again') == 'no':
+                    storyplay.note_idea(title, scene, again='')
         self.rescan()
 
     def paste(self):

@@ -22,19 +22,21 @@ POSITIONS = {
     "hands-up": ("Lying, hands up", ("B1", "B2"),
                  "Lie on your back. Hold button one in your left hand and button two in your right, and raise both "
                  "hands above your head.", ""),
-    "kneel": ("Kneeling", ("B3",),
-              "Strap button three to the front of your shin. Then kneel down.", "Now stand up."),
-    "flat": ("Lying flat", ("B3",),
-             "Strap button three to the front of your thigh. Then lie flat on your back.", "Now sit up and stand up."),
-    "hook": ("Arms on the hook", ("B4",),
-             "Put button four between your cuffs. Stand on the floor and put it over the hook, so that your arms "
+    "kneel": ("Kneeling", ("B4",),
+              "Strap button four to the front of your shin. Then kneel down.", "Now stand up."),
+    "flat": ("Lying flat", ("B4",),
+             "Strap button four to the front of your thigh. Then lie flat on your back.", "Now sit up and stand up."),
+    "hook": ("Arms on the hook", ("B3",),
+             "Put button three between your cuffs. Stand on the floor and put it over the hook, so that your arms "
              "pull on it.", "Now take your hands off the hook."),
 }
-PARTS = tuple((key, value[0]) for key, value in POSITIONS.items()) + (("zaps", "Zaps that sting"),
-                                                                     ("estim", "E-stim that feels good"))
+PARTS = (("hands-up", POSITIONS["hands-up"][0]), ("legs", "Legs"),
+         *((key, POSITIONS[key][0]) for key in ("kneel", "flat", "hook")),
+         ("zaps", "Zaps that sting"), ("estim", "E-stim that feels good"))
 HOLDS = "Stories can use this position."
 MEANS = {**{key: (HOLDS, "Stories can't rely on this position yet. Repeat it, or see the detail.")
             for key in POSITIONS},
+         "legs": ("Squirming with your legs is noticed.", "Squirming isn't told apart from lying still yet."),
          "zaps": ("Every punishment will be at least this strong.", "Punishments won't sting yet."),
          "estim": ("Stories stay between the first feeling and your top.", "Stories guess the e-stim strength.")}
 READY_S = 240.0
@@ -60,6 +62,12 @@ def angle_limit(staying, leaving) -> tuple[int | None, int, int]:
     if leave < MIN_ANGLE or leave < stay * 1.4:
         return None, round(stay), round(leave)
     return round((stay + leave) / 2), round(stay), round(leave)
+
+
+def swings(rows, window: int = 7) -> list[float]:
+    """The movement of one button, averaged over about 0.7 s: single jolts don't count."""
+    values = [r[2] for r in rows]
+    return [sum(values[i:i + window]) / window for i in range(max(1, len(values) - window + 1))] if values else []
 
 
 class GettingReady(PartsRun):
@@ -206,6 +214,29 @@ class GettingReady(PartsRun):
 
     def _part_flat(self) -> None:
         self._body("flat")
+
+    def _part_legs(self) -> None:
+        if not self.buttons["B4"]:
+            return self._result("legs", "skipped", "B4 is not set up")
+        if not self.in_place("Strap button four to the front of your thigh and lie on your back."):
+            return self._result("legs", "skipped", "skipped")
+        self.say("Lie still for eight seconds.")
+        self.wait(1)
+        still = self.collect(("B4",), 8)["B4"]
+        self.say("Breathe deeply and tense your body a little, but keep your legs where they are. This is what I will "
+                 "ignore.")
+        tense = self.collect(("B4",), 8)["B4"]
+        self.say("Now squirm. Rub your thighs together and move your legs until I say stop.")
+        self.wait(1)
+        squirm = self.collect(("B4",), 7)["B4"]
+        self.say("Stop.")
+        if min(len(still), len(tense), len(squirm)) < 8:
+            return self._result("legs", "fail", "the movement data from B4 stopped")
+        calm, wild = share(swings(still) + swings(tense), 97), share(swings(squirm), 35)
+        ok = wild >= calm * 1.4 and wild - calm >= 2
+        self._result("legs", "pass" if ok else "fail",
+                     f"lying still moves up to {calm:.0f}, squirming {wild:.0f}" + ("" if ok else ": too alike"),
+                     **({"limit": round((calm + wild) / 2, 1)} if ok else {}))
 
     def _part_hook(self) -> None:
         _title, (label,), instruction, leave = POSITIONS["hook"]

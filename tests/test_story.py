@@ -103,14 +103,14 @@ class Player(Person):
         self.stings_at = how.pop("stings_at", 15)
         self.verdict = how.pop("verdict", 1)
         self.body = self.UP
-        self.pull = False
+        self.legs = 0
         super().__init__(hub, **how)
 
     def _stream(self):
         while not self.over:
-            for n, angle in ((1, self.angle[1]), (2, self.angle[2]), (3, self.body), (4, self.UP)):
+            for n, angle in ((1, self.angle[1]), (2, self.angle[2]), (3, self.UP), (4, self.body)):
                 self.hub._dg_event("pawprint", (PAWS[n], "raw", {
-                    "pressed": False, "acceleration": self.motion, "angle": list(angle), "voltage": 0, "sequence": 0,
+                    "pressed": False, "acceleration": self.legs if n == 4 and self.legs else self.motion, "angle": list(angle), "voltage": 0, "sequence": 0,
                     "tilt": 0}))
             self.hub.bus.publish("hear.level", {"db": self.db, "muted": False})
             time.sleep(0.01)
@@ -124,8 +124,10 @@ class Player(Person):
         import threading
         if self.deaf:
             return
-        self.motion = 4
-        if "but turn your wrists" in text or "shift your weight" in text:
+        self.motion, self.legs = 4, 0
+        if "Now squirm" in text:
+            self.legs = 60
+        elif "but turn your wrists" in text or "shift your weight" in text:
             self.motion = 20
             self.angle = {1: (0, 75 if self.wobbly else 8, 95), 2: (0, 8, 95)}
         elif "Lower only your left" in text:
@@ -137,9 +139,9 @@ class Player(Person):
         elif "stand up." in text and "Now" in text:
             self.body = self.DOWN
         elif "Now take your hands off" in text:
-            press(self.hub, 4, False)
+            press(self.hub, 3, False)
         elif "over the hook" in text:
-            press(self.hub, 4)
+            press(self.hub, 3)
             self.tap(2)
         elif "Did that sting" in text:
             self.tap(2, 1 if self.hub.service.pulses[-1][2] >= self.stings_at else 2)
@@ -157,6 +159,8 @@ class Player(Person):
             threading.Timer(0.1, self.hold, (2, 0.6)).start()
         elif text.startswith("The story is over"):
             self.tap(2, self.verdict)
+        elif "again another time" in text:
+            self.tap(2, getattr(self, "idea", 1))
         elif "every instruction" in text:
             self.tap(2)
         elif "ress button two" in text:
@@ -361,3 +365,101 @@ def test_the_writers_guide_shows_only_commands_that_exist():
     assert len(examples) >= 18
     for example in examples:
         assert not story.parse(f"title: T\n[x]\n{example}").problems, example
+
+
+MIXED = ("title: M\n[start]\ntask: Lie down and press button two.\nready press\n-> mix\n[mix]\nmix 2 -> last\n"
+         "[a]\ntry: idea a\nsay: A.\n-> mix\n[b]\ntry: idea b\nsay: B.\n-> mix\n[c]\ntry: idea c\nsay: C.\n-> mix\n"
+         "[last]\nsay: Last.\nend")
+
+
+def test_experiments_are_shuffled_in_untried_first_and_a_no_stays_out(play):
+    assert story.check(story.parse(MIXED))["ok"]
+    assert "nothing to mix" in problems("title: M\n[a]\nmix 2 -> b\n[b]\nend")
+    assert "round forever" in problems(MIXED.replace("say: Last.\nend", "say: Last.\n-> mix"))
+    story.keep(MIXED)
+    run = play(title="M")                             # one press for every question: again, and keep
+    run.person.idea = 2
+    assert ended(run)
+    scenes = [e[1] for e in happened(run, "scene")]
+    first = [s for s in scenes if s in "abc"]
+    assert len(first) == 2 and scenes[-1] == "last" and len(set(first)) == 2
+    known = storyplay.ideas()["M"]
+    assert all(known[s]["played"] == 1 and known[s]["again"] == "no" for s in first)
+    run = play(title="M", dice=5)
+    run.person.idea = 1
+    assert ended(run)
+    left = (set("abc") - set(first)).pop()
+    assert [e[1] for e in happened(run, "scene") if e[1] in "abc"] == [left]
+    assert storyplay.ideas()["M"][left]["again"] == "yes" and "idea" in storyplay.report()
+
+
+PAY = ("title: Pay\n[start]\ntask: Lie down and press button two.\nready press\n-> pay\n[pay]\n"
+       "task: Hold button two for as long as you hold your breath.\n"
+       "breath 20 plus 10 per debt up to 60: climb all 40 to 100, zaps 4 at 50, squirm 60\n"
+       "taunt: Climb.\nhurry scold: Again.\n-> out\n[out]\nlevel all 0\nend")
+
+
+def test_breath_is_paid_only_while_the_button_is_held(play, shub):  # noqa: F811
+    assert story.check(story.parse(PAY))["ok"]
+    assert "say to hold" in problems(PAY.replace("Hold button two for", "Press for"))
+    assert "write it as" in problems(PAY.replace("climb all 40 to 100, ", ""))
+    story.keep(PAY)
+    Ledger.load(__import__("pishock_bridge.session.runner", fromlist=["x"]).ledger_path()).change("debt", 2, "test")
+    for output in shub.settings.session["outputs"]:
+        output["gap_s"] = 1
+    run = play(title="Pay")
+    assert wait_until(lambda: run.counting == "breath", 20)
+    out = next(o for o in run.cfg.outputs if o.name == "vibe-a")
+    time.sleep(0.4)
+    assert run.breath_left == 40 and run.levels[out.id] == 40              # nothing runs while he breathes
+    rest_zaps = len(shub.service.pulses)
+    run.person.hold(2, 1.2)                                               # far over the two seconds of a refusal
+    assert wait_until(lambda: not run.holding, 3)
+    left, level = run.breath_left, run.levels[out.id]
+    assert left < 40 and 40 < level < 100 and run.scene == "pay"
+    time.sleep(0.5)
+    assert run.breath_left == left and run.levels[out.id] == level         # and nothing drops either
+    assert wait_until(lambda: "Again." in shub.audio.lines, 5)
+    run.person.deaf, run.person.legs = True, 60      # squirms on, whatever is said
+    press(shub, 2)
+    assert ended(run, 30)
+    press(shub, 2, False)
+    assert run.error == "" and [e[1] for e in happened(run, "scene")] == ["start", "pay", "out"]
+    assert run.ledger.debt == 0 and len(shub.service.pulses) > rest_zaps
+    assert {e[3]["how"] for e in happened(run, "zap")} >= {"while holding", "squirming"}
+    assert "Climb." in shub.audio.lines and not happened(run, "event")
+
+
+def test_no_zap_comes_after_letting_go(play, shub):  # noqa: F811
+    story.keep(PAY.replace("zaps 4 at 50, squirm 60", "zaps 0"))
+    run = play(title="Pay")
+    assert wait_until(lambda: run.counting == "breath", 20)
+    run._order_zap(50, time.monotonic(), "while holding")["held"] = True    # its moment passes just as he lets go
+    time.sleep(0.4)
+    assert not run.zaps and not shub.service.pulses
+
+
+def test_nobody_holding_ends_it(play, monkeypatch):
+    monkeypatch.setattr(storyplay, "IDLE_S", 6.0)
+    story.keep(PAY)
+    run = play(title="Pay")
+    assert ended(run, 30) and "nobody holds" in run.error
+
+
+def test_a_pull_that_nothing_waits_for_means_i_like_this(play, shub):  # noqa: F811
+    run = play()
+    assert wait_until(lambda: run.scene == "hold" and run.levels, 20)
+    run.person.tap(3)
+    assert wait_until(lambda: happened(run, "liked"), 3)
+    assert run.scene == "hold" and happened(run, "liked")[0][3]["levels"]
+
+
+def test_legs_that_squirm_lead_on(play):
+    story.keep("title: Legs\n[start]\ntask: Keep your legs still. Press button two.\nready hands-up\n"
+               "wait 60: legs -> caught, time -> out\n[caught]\nsay: Caught.\n-> out\n[out]\nend")
+    run = play(title="Legs")
+    assert "B4" in run.raw_labels and wait_until(lambda: run.counting == "wait", 20)
+    time.sleep(0.3)
+    assert not happened(run, "event")
+    run.person.legs = 60
+    assert ended(run) and [e[1] for e in happened(run, "scene")] == ["start", "caught", "out"]

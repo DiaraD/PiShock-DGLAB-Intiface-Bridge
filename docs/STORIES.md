@@ -49,7 +49,12 @@ Lines that start with # are notes.
 | `ready hands-up` | Waits until he presses button two, then remembers how he lies. |
 | `-> a` | Goes to a scene. `-> a \| b \| c` picks one by chance, so no two evenings are the same. |
 | `max 3 -> other` | This scene plays at most 3 times, then `other` plays instead. |
+| `try: a few words` | Marks a scene as an experiment. The words are how he is asked about it afterwards. |
+| `mix 2 -> next` | Plays two of the experiments here, untried ones first and never one he didn't want again, then goes to `next`. An experiment ends with `->` back to this scene. |
 | `refuse -> other` | Where a refusal leads. Without it, the scene's own way out. |
+| `breath 90 plus 10 per debt up to 240: climb all 40 to 100, zaps 8 at 50, squirm 40` | He pays with held breath: he holds button two for as long as he holds his breath. Only then do the clock, the climb and the zaps run; in between the strength stays. `squirm` zaps moving legs. Paying clears his debt. Letting go to breathe never sets anything off, and no line shames him for it. |
+| `taunt TONE: text` | For `breath`: a line said while he holds. Write as many as you like. |
+| `hurry TONE: text` | For `breath`: a line said while he breathes. |
 | `end` | The story is over: everything goes off, and he says whether he liked it. |
 
 NAME is a place (tip, base, balls, ring, inside), a group (vibe, estim) or all. The bridge knows what sits where.
@@ -65,11 +70,12 @@ NAME is a place (tip, base, balls, ring, inside), a group (vibe, estim) or all. 
 | `left`, `right` | Only that hand was lowered: his way to choose | hands-up |
 | `fidget` | He isn't lying still | hands-up, kneel, flat |
 | `press` | A short press of button two, for example "I'm close" | always |
-| `tug` | A pull on the cuffs (button three or four) | always |
+| `tug` | A pull on the cuffs (button three) | always |
+| `legs` | His legs squirm (button four on the thigh) | always |
 | `loud` | A moan, or any loud sound | always, with the microphone on |
 
-Positions for `ready`: `hands-up` (lying, a button in each hand), `kneel` (button three on the shin), `flat` (button
-three on the thigh), `hook` (standing, arms up, button four between the cuffs over a hook). `ready press` only waits
+Positions for `ready`: `hands-up` (lying, a button in each hand), `kneel` (button four on the shin), `flat` (button
+four on the thigh), `hook` (standing, arms up, button three between the cuffs over a hook). `ready press` only waits
 for button two.
 
 Nobody can see what he does with a wand, an onahole or any other toy without a button. Say how long, and use `wait`;
@@ -85,5 +91,7 @@ or have him press when it is done.
   position: give a `task:` and `ready` again before using them.
 - One line is at most 340 characters. Use as many lines as you like.
 
-Always there, without writing it: button two held for two seconds refuses, button one held stops everything, and a
+A pull on button three that the scene doesn't wait for means "I like this": it is noted, and nothing happens.
+
+Always there, without writing it: button two held for two seconds refuses (not during `breath`), button one held stops everything, and a
 lost button pauses.

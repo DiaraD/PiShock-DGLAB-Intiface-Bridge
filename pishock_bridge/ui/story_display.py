@@ -33,8 +33,8 @@ class StoryDisplay:
         self.line.pack(fill='x', padx=24, pady=(4, 4))
         self.levels = tk.Label(self.win, font=self.fonts['mid'], bg=BG, fg=MUTED)
         self.levels.pack(fill='x', padx=24, pady=(4, 4))
-        tk.Label(self.win, text='Hold B2 two seconds: refuse.   Hold B1: stop.', font=self.fonts['small'], bg=BG,
-                 fg=MUTED).pack(side='bottom', pady=(0, 12))
+        self.foot = tk.Label(self.win, font=self.fonts['small'], bg=BG, fg=MUTED)
+        self.foot.pack(side='bottom', pady=(0, 12))
         self.place(root, placement)
         self.win.bind('<Configure>', self._rescale)
 
@@ -72,6 +72,10 @@ class StoryDisplay:
         words = {'preparing': 'GETTING READY', 'paused': 'PAUSED', 'debrief': 'HOW WAS IT?', 'over': 'OVER'}
         self.state.configure(text=words.get(state, 'PLAYING') + f"     debt {snap.get('debt', 0)}",
                              fg=ALERT if state in ('paused', 'debrief') else OK)
+        breath = snap.get('counting') == 'breath'
+        if breath:
+            self.state.configure(text='HOLDING' if snap.get('holding') else 'BREATHE', fg=OK if snap.get('holding') else ALERT)
+        self.foot.configure(text='Hold B1: stop.' if breath else 'Hold B2 two seconds: refuse.   Hold B1: stop.')
         ready = snap.get('counting') == 'ready'
         left = snap.get('left_s')
         self.count.configure(text='PRESS B2' if ready else f'{left // 60}:{left % 60:02d}' if left is not None else '',
