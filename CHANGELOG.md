@@ -8,6 +8,7 @@
 - **Fix: Zero's voice, screen and grade disagreed.** The voice stopped at "One", and the screen showed another number (the game's time left). The voice now says "Zero", the screen shows the same count, and the grade runs from the count that was heard.
 - **Fix: the first answer came twice.** B2 pressed before the Master had answered the brief queued a second answer behind the first: one was applied as if unasked, the other came too late. The first decision now waits for the brief's answer.
 - **Fix: `metronome:60` during Metronome or OddBeats restarted the ticks out of step with the grade.** The game's own tempo again is ignored; another tempo replaces the sound only.
+- **A game always finishes** (Diara's decision). A game the Master sends while another is running or waiting for "ready" used to cut it off without a result. It now waits and starts after the result, unless the Master then picks another. `next:` works in hosted sessions too.
 - **Rules in plain words** for all twelve games: what to do, with which button, how you pass. All short enough to be read out.
 - **Session page:** Outputs and Rules come before the checklist, and the Rules labels are no longer cut off. New defaults: 15 s to answer a question, the Master updated every 10 s (Diara's tested values; saved settings are kept).
 

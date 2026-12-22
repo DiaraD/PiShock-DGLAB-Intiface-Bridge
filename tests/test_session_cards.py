@@ -145,6 +145,7 @@ def test_a_card_during_a_game_waits_for_the_game_and_game_plus_card_is_graded_by
     core2, clock2, _ = opened_full()
     advance(core2, clock2, 61)                      # into phase 1, so the game ends in the card's phase
     press(core2, clock2, "B2") if core2.checkin_until else None
+    core2._end_game(silent=True)                    # the template's own game: a running one would finish first
     reply(core2, 'game:Count | card:"Count them for me."')
     assert core2.card.game == "Count" and "shown with game Count" in notes(core2)[-1]
     advance(core2, clock2, core2.pending_game[1] - clock2.t + 0.5)

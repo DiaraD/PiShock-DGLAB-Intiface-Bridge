@@ -120,3 +120,4 @@ For anything that failed: what you did, what happened, and the matching lines fr
 - [ ] Zero: the voice counts to "Zero", the screen shows the same number, and a press on "Zero" passes.
 - [ ] Press B2 while the rules are still being read: they stop, and the game starts.
 - [ ] Session page during a session: outputs and limits are above the checklist, and every Rules label is readable.
+- [ ] No game is cut off by another one: each ends with a result. The log then says "game … waits: … finishes first".

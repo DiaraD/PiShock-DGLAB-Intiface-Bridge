@@ -161,6 +161,60 @@ def test_the_games_own_tempo_is_not_restarted_and_another_only_changes_the_sound
     assert [a.bpm for a in core2.apply(parse_reply("metronome:60")) if isinstance(a, Metronome)] == [60]
 
 
+# ------------------------------------------------------------ a game always finishes
+def playing(name="TightCount"):
+    core, clock = hosted()
+    core._phase_tick()
+    core.decisions.clear()
+    core.start_game(name, "test")
+    press(core, clock, "B2")
+    assert core.game_run.spec.name == name
+    return core, clock
+
+
+NEW = 'game:new name="Mine" rules="Hold B2 for five seconds." measure=hold target=5 seconds=20 save=no'
+
+
+@pytest.mark.parametrize("command, name", [("game:Count", "Count"), (NEW, "Mine")])
+def test_another_game_waits_for_the_result_and_the_masters_answer(command, name):
+    core, clock = playing()
+    run = core.game_run
+    core.apply(parse_reply(command))
+    assert core.game_run is run and core.title is None and f"game {name} waits: TightCount finishes first" in notes(core)
+    advance(core, clock, 46)
+    assert core.results[-1]["game"] == "TightCount"
+    advance(core, clock, 7)
+    assert core.title is None                                    # the Master hasn't answered the result yet
+    decision = max(core.decisions)
+    core.handle(Event("conductor_reply", {"decision_id": decision, "text": 'speak "Missed."'}))
+    advance(core, clock, 1)
+    assert core.title["name"] == name and core.next_game is None
+
+
+def test_a_game_chosen_after_the_result_replaces_the_waiting_one():
+    core, clock = playing()
+    core.apply(parse_reply("game:Count"))
+    advance(core, clock, 46)
+    core.handle(Event("conductor_reply", {"decision_id": max(core.decisions), "text": "game:Race"}))
+    assert core.title["name"] == "Race" and core.next_game is None
+
+
+def test_a_waiting_game_starts_even_if_the_master_says_nothing():
+    core, clock = playing()
+    core.apply(parse_reply("game:Count"))
+    advance(core, clock, 45 + core.cfg.decision_timeout_s + 2)
+    assert core.title["name"] == "Count"
+
+
+def test_a_title_card_is_not_replaced_and_the_same_game_is_not_restarted():
+    core, clock = hosted()
+    core.start_game("Count", "test")
+    core.apply(parse_reply('game:Race | card:"Kneel."'))
+    core.apply(parse_reply("game:Count"))
+    assert core.title["name"] == "Count" and core.next_game == "Race" and core.card is None
+    assert "game Count is already on" in notes(core)
+
+
 # ------------------------------------------------------------ rules and defaults
 def test_every_games_rules_are_short_enough_to_be_read_out_and_name_what_to_do():
     for name, spec in load_template("hosted").games.items():

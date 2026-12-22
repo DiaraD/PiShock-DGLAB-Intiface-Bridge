@@ -515,7 +515,7 @@ def test_next_game_waits_for_the_current_one_and_pulls_are_allowed_in_a_pull_gam
     advance(core, clock, 90)
     assert core.results[-1]["game"] == "Pulls" and core.results[-1]["grade"] == "pass"
     advance(core, clock, core.template.rest_s + 1)
-    assert "game Zero started (bridge default)" in notes(core)    # next: is the default after a rest
+    assert "game Zero started (it waited its turn)" in notes(core)    # next: comes after a rest
     core.apply(parse_reply("game:Nonsense"))
     assert any("unknown game 'Nonsense'" in n for n in notes(core))
 
@@ -1071,6 +1071,7 @@ def test_a_game_started_with_a_spoken_line_waits_for_the_line():
     assert core.game is None
     advance(core, clock, 3.5)                                   # 0.8 s + 0.42 s x 8 words, then it starts
     assert core.game == "Zero"
+    core._end_game(silent=True)
     silent = core.apply(parse_reply("game:Count"))              # no line: starts at once, as before
     assert core.game == "Count" and "GameNote" in [type(a).__name__ for a in silent]
 

@@ -639,10 +639,12 @@ class StateCore:
         if self.template is None or self.phase_id is None:
             return None
         phase = next((p for p in self.template.phases if p.id == self.phase_id), None)
-        if phase is None or phase.is_break or not phase.games:
+        if phase is None or phase.is_break:
             return None
-        if self.next_game and self.template.game(self.next_game):
-            return self.next_game
+        if self.next_game and self._game_spec(self.next_game) is not None:
+            return self.next_game           # also in a hosted session, which has no default games
+        if not phase.games:
+            return None
         return min(phase.games, key=lambda g: (self.played.get(g, 0), phase.games.index(g)))
 
     def _phase_tick(self, announce: bool = True) -> list:
@@ -1160,6 +1162,12 @@ class StateCore:
             actions += self._level({None: cmd.level})
         if cmd.levels:
             actions += self._level(cmd.levels)
+        if cmd.game:
+            busy = self._game_in_hand()
+            if busy is not None:
+                self._game_waits(cmd, busy)
+            else:
+                self.next_game = None       # the Master chose now: an earlier waiting game is dropped
         if cmd.next_game:
             self.next_game = cmd.next_game
         if cmd.hint:
@@ -1201,6 +1209,29 @@ class StateCore:
         if cmd.ask:
             actions += self._ask_truth(cmd.ask, cmd.ask_yesno)
         return actions
+
+    def _game_in_hand(self) -> str | None:
+        """The game that is running, on its title card, or about to be shown."""
+        if self.game_run is not None:
+            return self.game_run.spec.name
+        if self.title is not None:
+            return self.title["name"]
+        return self.pending_game[0] if self.pending_game is not None else None
+
+    def _game_waits(self, cmd: Command, busy: str) -> None:
+        """Diara, 2026-12-22: a game always finishes. Another one asked for meanwhile waits and starts after the
+        result and the Master's answer to it; the latest one asked for counts."""
+        spec = self._game_spec(cmd.game)
+        if spec is None:
+            self.note(f"unknown game {cmd.game!r} (Master)")
+        elif spec.name == busy:
+            self.note(f"game {spec.name} is already on")
+        else:
+            self.next_game = spec.name
+            self.note(f"game {spec.name} waits: {busy} finishes first")
+        if cmd.card or cmd.check:
+            self.note("card not shown: it came with a game that isn't starting now")
+        cmd.game = cmd.card = cmd.check = None
 
     def _metronome(self, bpm: float) -> list:
         """metronome:N. During a rhythm game it replaces the game's ticks (there is only ever one metronome) and
@@ -1811,12 +1842,15 @@ class StateCore:
             if (self.state is State.RUNNING and self.game_run is None and now >= self.rest_until
                     and self.pending_game is None and self.checkin_until is None and self.truth_until is None
                     and self.pending_card is None and not self._card_standing() and self.title is None
-                    and not any(kind in ("truth", "card_done") for kind, _d in self.decisions.values())):
+                    and not any(kind in ("truth", "card_done") or (kind == "game_done" and self.next_game)
+                                for kind, _d in self.decisions.values())):
                 # after an answer or a card, the Master's reaction comes first (a "no" was once followed by
                 # the next game 2.5 s later)
                 default = self._default_game()
                 if default:
-                    actions += self.start_game(default, "bridge default")
+                    waited = default == self.next_game
+                    self.next_game = None if waited else self.next_game   # once, even if it is refused
+                    actions += self.start_game(default, "it waited its turn" if waited else "bridge default")
         if (self.state is State.RUNNING and self.praise_pending and self.truth_until is None
                 and not self._card_busy() and self.title is None and self.game_run is None):
             # the points reached Diara's threshold: the praise round opens by itself and spends them

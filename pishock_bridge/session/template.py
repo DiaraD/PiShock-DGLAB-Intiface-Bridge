@@ -244,6 +244,8 @@ placeholders for a real value:
   device:cut                                        every level output to zero at once
   pattern:estim=Tide                                an e-stim or vibe pattern, see Patterns above
   game:Name (start now) | next:Name (after the current game) | phase:Name (a label only)
+                                                    A game always finishes: another game sent meanwhile waits, and
+                                                    starts after the result unless you choose a different one then
   game:new name="..." rules="..." measure=... target=N seconds=N save=ask    your own game, see Games
   debt:+N "reason" | points:+N "reason"             bookkeeping, see Debt above (-N takes off)
   round:punishment | round:praise | round:end
