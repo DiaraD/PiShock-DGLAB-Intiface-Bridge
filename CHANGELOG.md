@@ -3,6 +3,8 @@
 ## Unreleased — device test (Diara and the Master, 2026-12-22)
 
 - **A device test on the Session page, about 6 minutes, no play and nothing worn.** The voice says what to do; outputs are live but weak. It checks what the planned scenes rely on: every line heard, a zap during a sentence, hands (still, shaking, lowering left or right), brief and accidental presses, tugging, tip and base, the voice as vibration, e-stim sent, microphone. Each part shows PASS or NOT YET and what that means, and can be repeated alone (*Only this*).
+- **Fix: brief presses could be thrown away** (and the build failed on Windows for the same reason). Presses under 80 ms were ignored, but readings can arrive bunched and Windows' clock moves in 16 ms steps.
+- The Opossum has two outputs with two bullets each, placed by hand in the sleeve: the test says which output sits at the tip and which at the base, and what to swap if the Master's notes have it the other way round.
 - B1 and B2 run in movement mode during the test only; the saved mode comes back. A touch doesn't stop it: hold B1 for half a second, or press Stop.
 
 ## Unreleased — after the first hosted session (log 2026-12-21, Diara's feedback)

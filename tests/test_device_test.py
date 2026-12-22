@@ -1,6 +1,7 @@
 """The six-minute device test against a simulated person who does what the voice says (or doesn't)."""
 import threading
 import time
+import types
 
 import pytest
 
@@ -47,10 +48,10 @@ class Voice:
 class Person:
     UP, DOWN = (0, 0, 100), (0, 90, 10)
 
-    def __init__(self, hub, deaf=False, one_handed=False, fidget=False, confused=False):
+    def __init__(self, hub, deaf=False, one_handed=False, fidget=False, confused=False, first="tip"):
         self.hub, self.deaf, self.one_handed, self.fidget, self.confused = hub, deaf, one_handed, fidget, confused
         self.angle = {1: self.UP, 2: self.UP}
-        self.motion, self.db, self.end, self.over = 4, -60.0, "tip", False
+        self.motion, self.db, self.end, self.over = 4, -60.0, first, False
         threading.Thread(target=self._stream, daemon=True).start()
 
     def _stream(self):
@@ -91,7 +92,7 @@ class Person:
             self.tap(3, 3)
         elif "Is it the tip" in text:
             self.tap(2, 1 if self.end == "tip" or self.confused else 2)
-            self.end = "base"
+            self.end = "base" if self.end == "tip" else "tip"
         elif "hello bridge" in text:
             self.hub.bus.publish("hear.text", {"text": "hello bridge", "confidence": 0.9})
         elif "hum or moan" in text:
@@ -135,6 +136,29 @@ def test_someone_who_does_what_the_voice_says_passes_every_part(run, shub):  # n
     assert run.patterns and run.patterns[0][2] == "voice.wav"
     assert all(v["means"] for v in test.results.values())
     assert shub.device_test_status()["results"].keys() == test.results.keys()
+
+
+def test_presses_count_on_a_clock_that_moves_in_steps(run, monkeypatch):
+    # Diara's build, 2026-12-22: Windows' clock moves in 16 ms steps, a 90 ms press measured 78 ms and was dropped
+    step = 0.015625
+    monkeypatch.setattr("pishock_bridge.session.devicetest.time", types.SimpleNamespace(
+        monotonic=lambda: int(time.monotonic() / step) * step, strftime=time.strftime))
+    test = run(["voice", "press", "vibe"])
+    assert wait_until(lambda: not test.running, 60)
+    assert set(states(test).values()) == {"pass"}, {k: v["detail"] for k, v in test.results.items()}
+
+
+def test_a_press_whose_readings_arrive_together_counts(run):
+    test = run(["tug"])
+    now = time.monotonic()
+    test.presses.append(("B2", now, 0.0))
+    assert test.pressed("B2", now) == [0.0]
+
+
+def test_a_sleeve_loaded_the_other_way_round_passes_and_says_what_to_swap(run):
+    test = run(["vibe"], first="base")
+    assert wait_until(lambda: not test.running, 30)
+    assert states(test) == {"vibe": "pass"} and "swap the two plugs" in test.results["vibe"]["detail"]
 
 
 def test_faults_are_named(run):

@@ -25,7 +25,9 @@ LEVEL = 30                  # percent, for vibration
 ESTIM_LEVEL = 5             # percent: only to see that it is sent
 ZAP_LEVEL, ZAP_S = 10, 0.3
 STOP_HOLD_S = 0.5
-BRIEF_MIN_S, BRIEF_MAX_S = 0.08, 1.5
+# A press has no minimum length: readings come 0.1 s apart, sometimes several at once, and the clock on Windows
+# moves in 16 ms steps, so a real brief press can measure anything from 0 up.
+BRIEF_MAX_S = 1.5
 LOWERED = 30                # angle units a hand must move to count as lowered
 
 PARTS = (("voice", "Voice"), ("zap", "Zap during a sentence"), ("hands", "Hands"), ("press", "Brief presses"),
@@ -232,7 +234,7 @@ class DeviceTest:
 
     def pressed(self, label: str, since: float) -> list[float]:
         return [held for b, began, held in self.presses
-                if b == label and began >= since and BRIEF_MIN_S <= held <= BRIEF_MAX_S]
+                if b == label and began >= since and held <= BRIEF_MAX_S]
 
     def answer(self, seconds: float = 6.0) -> int:
         """Brief B2 presses: how many came (the count ends 1.5 s after the last one). A press on the last word,
@@ -244,6 +246,7 @@ class DeviceTest:
         while count != len(self.pressed("B2", since)):
             count = len(self.pressed("B2", since))
             self.pump(None, 1.5 * self.pace)
+            self.pump(lambda: "B2" not in self._down, BRIEF_MAX_S)      # a press that has begun still counts
         return count
 
     def yes(self, question: str) -> bool | None:
@@ -407,7 +410,7 @@ class DeviceTest:
         outs = [o for o in self.outputs("opossum") if o.role == "level" and self.hub.output_connected(o.id)]
         if not outs:
             return self._result("vibe", "skipped", "Opossum not set up or not connected")
-        self.say("Hold the vibrating sleeve in your hand.")
+        self.say("Hold the sleeve with the bullets in your hand.")
         ends, faults = {}, []
         for output in outs[:2]:
             self.say("Feel which end buzzes now.")
@@ -418,13 +421,17 @@ class DeviceTest:
             self._levels_zero()
             ends[output.name] = "tip" if tip else "base" if tip is False else "?"
         if "?" in ends.values() or (len(ends) == 2 and len(set(ends.values())) == 1):
-            faults.append("tip and base not told apart")
+            faults.append("tip and base not told apart (put both bullets of one output at the same end)")
         felt = self._voice_clip(outs[0])
         if felt is not True:
             faults.append(felt or "the voice was not felt")
+        # Which output sits where depends on how Diara loaded the sleeve; the Master's notes say A = tip.
+        swap = not faults and len(ends) == 2 and list(ends.values()) == ["base", "tip"]
         self._result("vibe", "fail" if faults else "pass",
                      ", ".join(f"{name} is the {end}" for name, end in ends.items())
-                     + ("; " + "; ".join(faults) if faults else "; the voice was felt"), ends=ends)
+                     + ("; " + "; ".join(faults) if faults else "; the voice was felt")
+                     + (f". The Master expects {outs[0].name} at the tip: swap the two plugs on the Opossum"
+                        if swap else ""), ends=ends)
 
     def _voice_clip(self, output):
         """The same line as sound and as vibration. True when felt, else "" or what went wrong."""
