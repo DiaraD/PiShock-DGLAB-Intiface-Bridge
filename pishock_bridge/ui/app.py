@@ -182,7 +182,7 @@ class MainWindow:
     def build_ui(self):
         from .pages import (DashboardPage, PiShockPage, DGLabPage, WaveformsPage, IntifacePage, LogPage,
                             SettingsPage, ControlPage, ScenesPage, VoicePage,
-                            SessionPage)
+                            SessionPage, StoriesPage)
         for child in self.root.winfo_children():
             child.destroy()
         self.listeners.clear()
@@ -210,7 +210,8 @@ class MainWindow:
         for name, icon, text in (('dashboard', '◉', 'Dashboard'), ('pishock', '⚡', 'PiShock'),
                                  ('dglab', '⦿', 'DG-LAB devices'), ('waveforms', '∿', 'Waveforms'),
                                  ('intiface', '⇄', 'Intiface'), ('control', '⌘', 'Control'),
-                                 ('session', '◉', 'Session'), ('scenes', '▶', 'Scenes'),
+                                 ('session', '◉', 'Session'), ('stories', '❥', 'Stories'),
+                                 ('scenes', '▶', 'Scenes'),
                                  ('voice', '♪', 'Voice'),
                                  ('log', '☰', 'Activity log')):
             button = NavButton(side, icon, text, lambda n=name: self.show_page(n))
@@ -269,6 +270,7 @@ class MainWindow:
             'scenes': ScenesPage(self, self.page_host),
             'voice': VoicePage(self, self.page_host),
             'session': SessionPage(self, self.page_host),
+            'stories': StoriesPage(self, self.page_host),
             'log': LogPage(self, self.page_host),
             'settings': SettingsPage(self, self.page_host),
         }
@@ -278,7 +280,8 @@ class MainWindow:
 
     TITLES = {'dashboard': 'Dashboard', 'pishock': 'PiShock', 'dglab': 'DG-LAB devices',
               'waveforms': 'Waveforms', 'intiface': 'Intiface', 'control': 'Control (API · OSC)',
-              'scenes': 'Scenes', 'voice': 'Voice', 'session': 'Session', 'log': 'Activity log', 'settings': 'Settings'}
+              'scenes': 'Scenes', 'voice': 'Voice', 'session': 'Session',
+              'stories': 'Stories', 'log': 'Activity log', 'settings': 'Settings'}
 
     def show_page(self, name: str):
         self.page_name = name

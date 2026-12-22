@@ -11,23 +11,15 @@ with the Master: the voice first, then a zap during a sentence, because everythi
 """
 from __future__ import annotations
 
-import json
-import queue
 import statistics
-import threading
 import time
-from collections import deque
 
 from ..models import config_directory
+from .live import SOURCE, PartsRun, angle_gap
 
-SOURCE = "session"          # the outputs' own session permission and stop path
 LEVEL = 30                  # percent, for vibration
 ESTIM_LEVEL = 5             # percent: only to see that it is sent
 ZAP_LEVEL, ZAP_S = 10, 0.3
-STOP_HOLD_S = 0.5
-# A press has no minimum length: readings come 0.1 s apart, sometimes several at once, and the clock on Windows
-# moves in 16 ms steps, so a real brief press can measure anything from 0 up.
-BRIEF_MAX_S = 1.5
 LOWERED = 30                # angle units a hand must move to count as lowered
 
 PARTS = (("voice", "Voice"), ("zap", "Zap during a sentence"), ("hands", "Hands"), ("press", "Brief presses"),
@@ -46,235 +38,19 @@ MEANS = {   # what a result decides for the scenes: (passed, failed)
 }
 
 
-class Stopped(Exception):
-    pass
-
-
-def angle_gap(a, b) -> int:
-    return max(abs(((x - y + 128) % 256) - 128) for x, y in zip(a, b))
-
-
 def results_path():
     return config_directory() / "device_test.json"
 
 
-class DeviceTest:
-    def __init__(self, hub, cfg, parts=None, pace: float = 1.0):
-        self.hub, self.cfg, self.pace = hub, cfg, pace      # pace < 1 only in the tests
-        self.parts = [p for p, _t in PARTS if parts is None or p in parts]
-        self.buttons = {label: (cfg.buttons.get(label) or "").lower() for label in ("B1", "B2", "B3", "B4")}
-        self.results = self.load()
-        for part in self.parts:
-            self.results.pop(part, None)
-        self.now_part: str | None = None
-        self.say_text = ""
-        self.running = False
-        self.error = ""
-        self.readings: dict[str, deque] = {b: deque(maxlen=3000) for b in ("B1", "B2")}
-        self.presses: list[tuple[str, float, float]] = []   # (label, time, held for)
-        self._down: dict[str, float] = {}
-        self._spoken: dict[int, dict] = {}
-        self._speaking: set[int] = set()
-        self._level: list[tuple[float, float, bool]] = []
-        self._heard: list[str] = []
-        self._stop = threading.Event()
-        self._queue: queue.Queue | None = None
-        self.thread: threading.Thread | None = None
+class DeviceTest(PartsRun):
+    topic = "session.test"
+    name = "device test"
+    PARTS, MEANS = PARTS, MEANS
+    FINISHED = "The test is finished. The results are on the screen."
 
-    # ------------------------------------------------------------ results
     @staticmethod
-    def load() -> dict:
-        try:
-            data = json.loads(results_path().read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
-
-    def _save(self) -> None:
-        try:
-            results_path().parent.mkdir(parents=True, exist_ok=True)
-            results_path().write_text(json.dumps(self.results, indent=1), encoding="utf-8")
-        except OSError:
-            pass
-
-    def snapshot(self) -> dict:
-        return {"running": self.running, "part": self.now_part, "say": self.say_text, "error": self.error,
-                "results": {k: dict(v) for k, v in self.results.items()}}
-
-    def _publish(self) -> None:
-        self.hub.bus.publish("session.test", self.snapshot())
-
-    def _result(self, part: str, state: str, detail: str, **numbers) -> None:
-        means = MEANS[part][0 if state == "pass" else 1] if state in ("pass", "fail") else ""
-        self.results[part] = {"state": state, "detail": detail, "means": means, "numbers": numbers,
-                              "when": time.strftime("%Y-%m-%d %H:%M")}
-        self._save()
-        self.hub.log(f"Device test, {dict(PARTS)[part]}: {state} - {detail}", source="session")
-        self._publish()
-
-    # ------------------------------------------------------------ control
-    def start(self) -> None:
-        self.running = True
-        self._queue = self.hub.bus.subscribe(queue.Queue(maxsize=20000))
-        self.thread = threading.Thread(target=self._main, daemon=True, name="DeviceTest")
-        self.thread.start()
-
-    def stop(self, reason: str = "stopped") -> None:
-        """Everything off at once, from any thread."""
-        if not self._stop.is_set():
-            self.error = reason
-        self._stop.set()
-        self.outputs_off()
-
-    def outputs_off(self) -> None:
-        for step in (lambda: self.hub.release(SOURCE), lambda: self.hub.release(SOURCE + "-pulse"),
-                     lambda: self.hub.pishock_stop(reason="device test"), self.hub.play_stop,
-                     lambda: self.hub.clear_patterns(SOURCE)):
-            try:
-                step()
-            except Exception:
-                pass
-
-    def _main(self) -> None:
-        try:
-            self._publish()
-            for part in self.parts:
-                self.now_part = part
-                self._publish()
-                try:
-                    getattr(self, f"_part_{part}")()
-                except Stopped:
-                    raise
-                except Exception as exc:
-                    self._result(part, "fail", f"error: {type(exc).__name__}: {str(exc)[:160]}")
-                    self._levels_zero()
-            self.now_part = None
-            self.say("The test is finished. The results are on the screen.")
-        except Stopped:
-            pass
-        except Exception as exc:
-            self.error = f"{type(exc).__name__}: {str(exc)[:160]}"
-        finally:
-            self.running, self.now_part, self.say_text = False, None, ""
-            self._levels_zero()
-            self.hub.clear_patterns(SOURCE)
-            self.hub.bus.unsubscribe(self._queue)
-            self.hub.push()                   # the buttons' saved mode and the outputs' permission come back
-            self._publish()
-
-    # ------------------------------------------------------------ events
-    def _label(self, sensor) -> str | None:
-        sensor = str(sensor or "").lower()
-        return next((b for b, s in self.buttons.items() if s and s == sensor), None)
-
-    def _event(self, topic: str, data: dict) -> None:
-        now = time.monotonic()
-        if topic == "pawprint.raw":
-            label = self._label(data.get("sensor"))
-            if label in self.readings:
-                self.readings[label].append((now, tuple(data["angle"]), int(data["acceleration"])))
-        elif topic == "pawprint.button":
-            label = self._label(data.get("sensor"))
-            if label is None:
-                return
-            if data.get("pressed"):
-                self._down[label] = now
-            elif label in self._down:
-                began = self._down.pop(label)
-                self.presses.append((label, began, now - began))
-        elif topic == "play.speaking":
-            self._speaking.add(data.get("id"))
-        elif topic == "play.spoken":
-            self._spoken[data.get("id")] = data
-        elif topic == "hear.level":
-            self._level.append((now, float(data.get("db", -90)), bool(data.get("muted"))))
-        elif topic == "hear.text":
-            self._heard.append(str(data.get("text", "")))
-
-    def pump(self, until, seconds: float) -> bool:
-        """Handle events until ``until()`` holds or the time is up. Raises Stopped on B1 held or Stop."""
-        deadline = time.monotonic() + seconds
-        while True:
-            if self._stop.is_set():
-                raise Stopped
-            began = self._down.get("B1")
-            if began is not None and time.monotonic() - began >= STOP_HOLD_S:
-                self.stop("stopped with B1")
-                raise Stopped
-            if until is not None and until():
-                return True
-            left = deadline - time.monotonic()
-            if left <= 0:
-                return False
-            try:
-                topic, data = self._queue.get(timeout=min(0.05, left))
-            except queue.Empty:
-                continue
-            self._event(topic, data or {})
-
-    def wait(self, seconds: float) -> None:
-        self.pump(None, seconds * self.pace)
-
-    # ------------------------------------------------------------ helpers
-    def say(self, text: str, wait: bool = True):
-        """Say a line and (by default) wait until it is over. Returns (id, outcome): played | cut off | why not."""
-        self.say_text = text
-        self._publish()
-        answer = self.hub.play_speak(text, "neutral")
-        speech = answer.get("speech") if isinstance(answer, dict) else None
-        if speech is None:
-            return None, "audio off"
-        return speech, (self.outcome(speech) if wait else "")
-
-    def outcome(self, speech, timeout: float = 45.0) -> str:
-        if not self.pump(lambda: speech in self._spoken, timeout):
-            return "no report"
-        data = self._spoken[speech]
-        return str(data.get("error") or ("cut off" if data.get("interrupted") else "played"))
-
-    def pressed(self, label: str, since: float) -> list[float]:
-        return [held for b, began, held in self.presses
-                if b == label and began >= since and held <= BRIEF_MAX_S]
-
-    def answer(self, seconds: float = 6.0) -> int:
-        """Brief B2 presses: how many came (the count ends 1.5 s after the last one). A press on the last word,
-        just before the line is reported over, counts too."""
-        since = time.monotonic() - 0.7 * self.pace
-        if not self.pump(lambda: bool(self.pressed("B2", since)), seconds * self.pace):
-            return 0
-        count = 0
-        while count != len(self.pressed("B2", since)):
-            count = len(self.pressed("B2", since))
-            self.pump(None, 1.5 * self.pace)
-            self.pump(lambda: "B2" not in self._down, BRIEF_MAX_S)      # a press that has begun still counts
-        return count
-
-    def yes(self, question: str) -> bool | None:
-        """One press yes, two presses no; asked once more when nothing or something else comes."""
-        for attempt in range(2):
-            self.say(question if attempt == 0 else "One press for yes, two presses for no.")
-            count = self.answer()
-            if count in (1, 2):
-                return count == 1
-        return None
-
-    def outputs(self, family: str) -> list:
-        return [o for o in self.cfg.outputs if o.ceiling > 0 and self.cfg.kinds.get(o.id) == family]
-
-    def _levels_zero(self) -> None:
-        try:
-            self.hub.release(SOURCE)
-            self.hub.release(SOURCE + "-pulse")
-        except Exception:
-            pass
-
-    def _sent(self, output, percent: int) -> bool:
-        """Set a level and see it in the device's own data stream."""
-        self.hub.session_level(output.id, min(percent, int(output.ceiling)))
-
-        def seen():
-            return self.hub.output_level_now(output.id) > 0
-        return self.pump(seen, 2.0)
+    def path():
+        return results_path()
 
     # ------------------------------------------------------------ the parts
     def _part_voice(self) -> None:
@@ -303,32 +79,17 @@ class DeviceTest:
                              "the sentence should still go on until it reaches the word river.", wait=False)
         self.pump(lambda: speech in self._speaking or speech in self._spoken, 45.0)
         self.wait(2.0)
-        sent = [self._zap(output)]
+        sent = [self._zap(output, ZAP_LEVEL, ZAP_S)]
         outcome = self.outcome(speech) if speech is not None else "audio off"
         heard = self.yes("Did you hear the word river? One press for yes, two presses for no.")
         self.wait(max(0.0, float(output.gap_s) - 5))
-        sent.append(self._zap(output))
+        sent.append(self._zap(output, ZAP_LEVEL, ZAP_S))
         problems = [w for w in sent if w]
         ok = not problems and outcome == "played" and heard is True
         self._result("zap", "pass" if ok else "fail",
                      f"{2 - len(problems)} of 2 zaps sent" + (f" ({'; '.join(problems)})" if problems else "")
                      + f"; the sentence was {outcome}" + ("" if heard else ", its end not confirmed"),
                      sent=2 - len(problems))
-
-    def _zap(self, output) -> str:
-        """Send one weak zap; "" when the PiShock confirmed it, else why not."""
-        try:
-            future = self.hub.session_pulse(output.id, min(ZAP_LEVEL, int(output.ceiling)),
-                                            min(ZAP_S, float(output.max_seconds)))
-            if future is None:
-                return ""
-            self.pump(future.done, 6.0)
-            sent, text = future.result(timeout=0)
-            return "" if sent else str(text)[:80]
-        except Stopped:
-            raise
-        except Exception as exc:
-            return f"{type(exc).__name__}: {str(exc)[:80]}"
 
     def _phase(self, text: str, seconds: float, settle: float = 1.0) -> dict:
         """Say what to do, let it settle, then collect both hands' readings."""

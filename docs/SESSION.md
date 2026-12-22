@@ -470,6 +470,21 @@ Plan:
 2. One dry run with the live model.
 3. The audition.
 
+## Stories
+
+*Stories* plays pre-written, branching stories without asking the Master ([how to write one](STORIES.md)). Three cards:
+
+- **Story:** pick one, *Start*, *Stop*, *Skip this part* (no debt), *Go on where it stopped*. *Add a copied story* takes
+  it from the clipboard and checks it. *Keep / Change / Remove* and a note are your word on it; removed stories are only
+  hidden.
+- **Get ready:** measures your positions, the zap that stings and the e-stim range, about 10 minutes for everything. Hold
+  B2 for two seconds to skip a part, *Only this* repeats one.
+- **Toys:** where each output sits today, and what else is within reach.
+
+It shares the device test's rules: B1 held for half a second stops, the spoken safeword stops, no output goes above its
+Max, and it doesn't run next to a session. Files are in `%APPDATA%\PiShockIntifaceBridge`: `ready.json`, `toys.json`,
+and the folder `stories` (your stories, `notes.json`, `last_run.json`).
+
 ## Device test
 
 *Session → Device test* checks, in about six minutes, what scenes rely on. No play, no Master, nothing worn.

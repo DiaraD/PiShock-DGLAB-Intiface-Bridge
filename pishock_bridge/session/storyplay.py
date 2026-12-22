@@ -1,0 +1,633 @@
+"""Plays a story (session/story.py) with the real devices. No Master is asked: every line is written before.
+
+* Strengths are 1..100 inside Diara's own range (Get ready -> feel): a zap of 1 already stings, 100 is Max.
+* A zap that doesn't arrive is sent again; a punishment that can't arrive as a zap comes as a burst of e-stim, or
+  goes on the debt. Nothing is dropped silently.
+* B2 held for two seconds refuses what is asked: it costs debt and the scene is left. B1 held stops everything.
+* A button that drops out pauses: everything off, and the scene starts again when the button is back.
+"""
+from __future__ import annotations
+
+import random
+import time
+
+from . import story as book
+from . import toys as toybox
+from .ledger import Ledger
+from .library import find_pattern
+from .live import LiveRun, Stopped, angle_gap, load_json, middle, save_json
+from .ready import POSITIONS, results_path
+
+REFUSE_S = 2.0
+CONFIRM_S = 0.6             # a hand must stay away this long: a quick swing is free
+LOST_S = 3.0                # no reading from a button this long: it is gone
+LOST_WAIT_S = 180.0
+READY_AGAIN_S = 45.0
+ROUGH_LIMIT = 45            # angle units, until the position has been measured
+ROUGH_FIDGET = 12
+LOUD_DB = 10
+BURST_S = 1.5
+VERDICTS = {1: "keep", 2: "change", 3: "remove"}
+
+
+class Jump(Exception):
+    def __init__(self, scene: str, why: str):
+        super().__init__(why)
+        self.scene, self.why = scene, why
+
+
+def notes_path():
+    return book.folder() / "notes.json"
+
+
+def last_run_path():
+    return book.folder() / "last_run.json"
+
+
+def notes() -> dict:
+    return load_json(notes_path())
+
+
+def set_verdict(title: str, verdict: str | None = None, note: str | None = None) -> dict:
+    """Diara's word on a story. "remove" only hides it from the list; the file stays."""
+    data = notes()
+    entry = dict(data.get(title) or {})
+    if verdict is not None:
+        entry["verdict"] = verdict
+    if note is not None:
+        entry["note"] = note[:2000]
+    entry["when"] = time.strftime("%Y-%m-%d %H:%M")
+    data[title] = entry
+    save_json(notes_path(), data)
+    return entry
+
+
+class StoryRun(LiveRun):
+    topic = "session.story"
+    name = "story"
+
+    def __init__(self, hub, cfg, title: str, scene: str = "", pace: float = 1.0, dice: random.Random | None = None):
+        self.story = book.load(title)
+        self.toys = toybox.load()
+        try:
+            self.patterns = hub.session_pattern_library(cfg.wav_folder)
+        except Exception:
+            self.patterns = {}
+        report = book.check(self.story, cfg, self.toys, self.patterns, rounds=20)
+        if not report["ok"]:
+            raise ValueError("it can't be played yet: " + "; ".join(report["problems"][:3]))
+        if not (hub.play_status() or {}).get("tts"):
+            raise RuntimeError("the voice isn't ready (Voice page)")
+        labels = {"B1", "B2"} | {b for p in self.story.positions() if p != "press" for b in POSITIONS[p][1]}
+        self.raw_labels = tuple(sorted(labels))
+        super().__init__(hub, cfg, pace)
+        self.dice = dice or random.Random()
+        self.ready_data = load_json(results_path())
+        from .runner import ledger_path
+        self.ledger = Ledger.load(ledger_path())
+        self.debt_before = self.ledger.debt
+        self.scene = scene if scene in self.story.scenes else self.story.first
+        self.visits: dict[str, int] = {}
+        self.task = ""
+        self.line = {"tone": "neutral", "text": ""}
+        self.state = "preparing"
+        self.left_until = 0.0
+        self.counting = ""
+        self.position, self.home, self.settled = "", {}, 0.0
+        self.levels: dict[str, int] = {}                # output id -> story strength 0..100
+        self.sent: dict[str, int] = {}                  # output id -> percent
+        self.climbs: dict[str, tuple] = {}              # output id -> (from, to, began, seconds)
+        self.zaps: list[dict] = []                      # {"due", "strength", "tries", "future", "why"}
+        self.last_zap = -1e9
+        self.zap_count = {"sent": 0, "failed": 0}
+        self.watch: dict[str, tuple[str, float]] = {}   # event -> (scene, since)
+        self.free = False                               # events, refusals and a lost button count only while True
+        self.skip = False
+        self.away: dict[str, float] = {}
+        self.floor: float | None = None
+        self.began = time.monotonic()
+        self.log_lines: list = []
+        self.verdict = ""
+        self.chosen: dict[str, tuple] = {}              # output id -> the pattern the story picked
+        self._published = 0.0
+        self.lost_label = ""
+
+    # ------------------------------------------------------------ what is seen
+    def snapshot(self) -> dict:
+        return {"running": self.running, "state": self.state if self.running else "over", "title": self.story.title,
+                "scene": self.scene, "task": self.task, "line": dict(self.line), "say": self.say_text,
+                "error": self.error, "left_s": max(0, round(self.left_until - time.monotonic())) if self.counting else None,
+                "counting": self.counting, "levels": {self.cfg.output_name(o): v for o, v in self.levels.items() if v},
+                "debt": self.ledger.debt, "position": self.position, "zaps": dict(self.zap_count),
+                "verdict": self.verdict}
+
+    def _publish(self) -> None:
+        self._published = time.monotonic()
+        super()._publish()
+
+    def note(self, what: str, **data) -> None:
+        self.log_lines.append([round(time.monotonic() - self.began, 1), self.scene, what, data])
+
+    def _save_run(self) -> None:
+        # the scenes and what the devices did, never the lines themselves
+        save_json(last_run_path(), {"title": self.story.title, "when": time.strftime("%Y-%m-%d %H:%M"),
+                                    "ended": self.error or "finished", "scene": self.scene, "zaps": self.zap_count,
+                                    "debt": [self.debt_before, self.ledger.debt], "verdict": self.verdict,
+                                    "log": self.log_lines[-600:]})
+
+    # ------------------------------------------------------------ the run
+    def run(self) -> None:
+        self._prepare_voice()
+        self.state = "playing"
+        self.began = time.monotonic()
+        while self.scene != "end":
+            scene = self.story.scenes[self.scene]
+            self.visits[scene.name] = self.visits.get(scene.name, 0) + 1
+            if scene.most and self.visits[scene.name] > scene.most:
+                self.scene = scene.then
+                continue
+            self.note("scene", visit=self.visits[scene.name])
+            before = dict(self.levels)
+            try:
+                following = self._play_scene(scene)
+            except Jump as jump:
+                following = jump.scene
+                if jump.why == "lost":
+                    self._come_back(before)
+                    self.visits[scene.name] -= 1
+                    following = scene.name
+                else:
+                    self.hub.play_stop()
+                    self.note("event", event=jump.why, to=following)
+                    if jump.why == "refused":
+                        self._refused()
+            self.climbs.clear()
+            self.scene = following
+        self.free = False
+        self._drain_zaps()
+        self._all_zero()
+        self._debrief()
+
+    def after(self) -> None:
+        self.state = "over"
+        self.watch, self.free, self.counting = {}, False, ""
+        if self.error.startswith("stopped"):
+            self.hub.play_speak("Stopped. Everything is off.", "neutral")
+        self.note("over", why=self.error or "finished")
+        self._save_run()
+        self.hub.log(f"Story \"{self.story.title}\": {self.error or 'finished'}; zaps {self.zap_count['sent']} sent, "
+                     f"{self.zap_count['failed']} failed; debt {self.debt_before} -> {self.ledger.debt}", source="session")
+
+    def _prepare_voice(self) -> None:
+        """Make every line first, so nothing in the story has to wait for the voice."""
+        lines = [{"text": t, "tone": tone} for t, tone in self.story.lines()]
+        for start in range(0, len(lines), 100):
+            self.hub.play_prepare(lines[start:start + 100], takes=1)
+
+        def missing():
+            return sum(1 for item in lines if self.hub.play_line_file(item["text"], item["tone"]) is None)
+        left, moved = missing(), time.monotonic()
+        while left:
+            self.say_text = f"Making the voice: {len(lines) - left} of {len(lines)} lines"
+            self._publish()
+            self.pump(None, 0.5)
+            now = missing()
+            if now != left:
+                left, moved = now, time.monotonic()
+            elif time.monotonic() - moved > 90:
+                self.note("voice", missing=left)         # the rest is made while playing
+                break
+
+    def _play_scene(self, scene) -> str:
+        self.watch = {}
+        for step in scene.steps:
+            self.free = True
+            answer = getattr(self, f"_do_{step.verb}")(step, scene)
+            if answer:
+                return answer
+        return "end"
+
+    # ------------------------------------------------------------ always running
+    def tick(self) -> None:
+        now = time.monotonic()
+        self._move_climbs(now)
+        self._move_zaps(now)
+        if now - self._published >= 0.4:
+            self._publish()
+        if not self.free:
+            return
+        lost = self._lost(now)
+        if lost:
+            self.free = False
+            self.lost_label = lost
+            raise Jump(self.scene, "lost")
+        scene = self.story.scenes.get(self.scene)
+        held = self._down.get("B2")
+        if self.skip or (held is not None and now - held >= REFUSE_S * max(self.pace, 0.2)):
+            why = "skipped" if self.skip else "refused"
+            self.skip, self.free = False, False
+            raise Jump(scene.way_out() or "end", why)
+        for event, (target, since) in list(self.watch.items()):
+            if self._happened(event, since, now):
+                self.free = False
+                if event in ("moved", "left", "right"):
+                    self.position = ""                   # a new "ready" is needed before it counts again
+                raise Jump(target, event)
+
+    def _lost(self, now: float) -> str:
+        labels = {"B1", "B2"} | set(POSITIONS[self.position][1] if self.position else ())
+        for label in sorted(labels):
+            rows = self.readings.get(label)
+            last = rows[-1][0] if rows else self.began + 5     # the mode change takes a moment
+            if now - last > LOST_S:
+                return label
+        return ""
+
+    def _happened(self, event: str, since: float, now: float) -> bool:
+        if event == "press":
+            return bool(self.pressed("B2", since))
+        if event == "tug":
+            busy = POSITIONS[self.position][1] if self.position else ()
+            return any(b in ("B3", "B4") and b not in busy and began >= since for b, began, _h in self.presses)
+        if event == "loud":
+            return self._loud(since, now)
+        if not self.position or now < self.settled:
+            return False
+        if event == "fidget":
+            limit = self.ready_data.get(self.position, {}).get("numbers", {}).get("fidget") or ROUGH_FIDGET
+            for label in POSITIONS[self.position][1]:
+                rows = [r[2] for r in self.readings[label] if r[0] >= max(now - 1.0, since)]
+                if len(rows) >= 5 and sum(rows) / len(rows) > limit:
+                    return True
+            return False
+        if self.position == "hook":
+            down = "B4" in self._down
+            return event == "moved" and self._steady("hook", not down, now)
+        off = {label: self._off(label, now) for label in POSITIONS[self.position][1]}
+        if event == "moved":
+            return self._steady("moved", any(v >= 1 for v in off.values()), now)
+        own, other = ("B1", "B2") if event == "left" else ("B2", "B1")
+        return self._steady(event, off[own] >= 1 and off[other] < 0.7, now)
+
+    def _off(self, label: str, now: float) -> float:
+        """How far a button has turned from where it was at "ready": 1 is the limit."""
+        rows = [r[1] for r in self.readings[label] if r[0] >= now - 0.4]
+        if not rows or label not in self.home:
+            return 0.0
+        limit = (self.ready_data.get(self.position, {}).get("numbers", {}).get("limits") or {}).get(label, ROUGH_LIMIT)
+        return angle_gap(middle(rows), self.home[label]) / max(1, limit)
+
+    def _steady(self, key: str, true: bool, now: float) -> bool:
+        if not true:
+            self.away.pop(key, None)
+            return False
+        return now - self.away.setdefault(key, now) >= CONFIRM_S * max(self.pace, 0.2)
+
+    def _loud(self, since: float, now: float) -> bool:
+        recent = [db for t, db, muted in self._level if t >= now - 30 and not muted]
+        fresh = [db for t, db, muted in self._level if t >= max(since, now - 0.6) and not muted]
+        if len(recent) < 10 or len(fresh) < 3:
+            return False
+        floor = sorted(recent)[len(recent) // 5]
+        return sorted(fresh)[len(fresh) // 2] >= floor + LOUD_DB
+
+    # ------------------------------------------------------------ strengths
+    def _percent(self, output, strength: float) -> int:
+        """A story's 0..100 in Diara's own range for this output."""
+        if strength <= 0:
+            return 0
+        ceiling = int(output.ceiling)
+        if self.cfg.kinds.get(output.id) == "coyote":
+            feel = (self.ready_data.get("estim", {}).get("numbers", {}).get("feel") or {}).get(output.name)
+            if feel:
+                felt, good, top = feel["felt"], feel["good"], feel["top"]
+                value = (felt + (good - felt) * strength / 50 if strength <= 50
+                         else good + (top - good) * (strength - 50) / 50)
+                return min(ceiling, round(value))
+        return min(ceiling, max(5, round(ceiling * strength / 100)))
+
+    def _zap_percent(self, output, strength: float) -> int:
+        ceiling = int(output.ceiling)
+        sting = self.ready_data.get("zaps", {}).get("numbers", {}).get("sting") or self.cfg.pulse_intensity
+        sting = min(int(sting), ceiling)
+        return round(sting + (ceiling - sting) * (max(1, min(100, strength)) - 1) / 99)
+
+    def _set(self, output, strength: float) -> None:
+        self.levels[output.id] = round(strength)
+        percent = self._percent(output, strength)
+        if self.sent.get(output.id) == percent:
+            return
+        try:
+            self.hub.session_level(output.id, percent)
+            self.sent[output.id] = percent
+        except Exception as exc:
+            self.sent.pop(output.id, None)
+            self.note("level failed", output=output.name, why=str(exc)[:80])
+
+    def _all_zero(self) -> None:
+        self.climbs.clear()
+        self.levels.clear()
+        self.sent.clear()
+        self._levels_zero()
+
+    def _outputs(self, name: str) -> list:
+        return toybox.outputs_at(self.toys, self.cfg, name)
+
+    def _move_climbs(self, now: float) -> None:
+        for key, (low, high, began, seconds) in list(self.climbs.items()):
+            part = min(1.0, (now - began) / max(0.01, seconds))
+            output = self.cfg.output(key)
+            self._set(output, low + (high - low) * part)
+            if part >= 1:
+                self.climbs.pop(key, None)
+
+    # ------------------------------------------------------------ zaps
+    def _zapper(self):
+        found = toybox.outputs_at(self.toys, self.cfg, "all", "pulse")
+        return next((o for o in found if o.id.startswith("pishock:")), found[0] if found else None)
+
+    def _order_zap(self, strength: float, due: float) -> dict:
+        zap = {"due": due, "strength": strength, "tries": 0, "future": None, "done": "", "why": ""}
+        self.zaps.append(zap)
+        return zap
+
+    def _move_zaps(self, now: float) -> None:
+        for zap in list(self.zaps):
+            if zap["future"] is not None:
+                if not zap["future"].done() and now - zap["at"] < 6:
+                    continue
+                try:
+                    ok, text = zap["future"].result(timeout=0)
+                except Exception as exc:
+                    ok, text = False, f"{type(exc).__name__}: {exc}"
+                zap["future"] = None
+                self._zap_answer(zap, ok, str(text), now)
+                continue
+            output = self._zapper()
+            if now < zap["due"] or output is None:
+                continue
+            if now - self.last_zap < float(output.gap_s) * self.pace:
+                continue                                 # Diara's own gap between two zaps: it comes right after it
+            zap["tries"] += 1
+            self.last_zap = zap["at"] = now
+            percent = self._zap_percent(output, zap["strength"])
+            try:
+                zap["future"] = self.hub.session_pulse(output.id, percent, min(float(self.cfg.pulse_seconds),
+                                                                               float(output.max_seconds)))
+                zap["percent"] = percent
+                if zap["future"] is None:
+                    self._zap_answer(zap, True, "", now)
+            except Exception as exc:
+                self._zap_answer(zap, False, str(exc), now)
+
+    def _zap_answer(self, zap: dict, ok: bool, text: str, now: float) -> None:
+        if ok:
+            zap["done"] = "sent"
+            self.zap_count["sent"] += 1
+            self.note("zap", percent=zap.get("percent"), tries=zap["tries"])
+        elif zap["tries"] >= 3:
+            zap["done"], zap["why"] = "failed", text[:80]
+            self.zap_count["failed"] += 1
+            self.note("zap failed", why=text[:80])
+        else:
+            zap["due"], self.last_zap = now + 1.0, -1e9   # nothing arrived, so no gap is due either
+            return
+        self.zaps.remove(zap)
+
+    def _drain_zaps(self) -> None:
+        if self.zaps:
+            self.pump(lambda: not self.zaps, 60.0)
+
+    # ------------------------------------------------------------ the commands
+    def speak(self, text: str, tone: str, marks=()) -> str:
+        """Say a line; {zap} marks are sent while it is spoken. Events may cut it off (Jump)."""
+        self.line = {"tone": tone, "text": text}
+        self.say_text = text
+        self._publish()
+        answer = self.hub.play_speak(text, tone)
+        speech = answer.get("speech") if isinstance(answer, dict) else None
+        if speech is None:
+            return "audio off"
+        if marks:
+            self.pump(lambda: speech in self._speaking or speech in self._spoken, 45.0)
+            length = self._length(text, tone)
+            for part, strength in marks:
+                self._order_zap(strength, time.monotonic() + part * length * self.pace)
+        outcome = self.outcome(speech)
+        if outcome != "played":
+            self.note("line", outcome=outcome)
+        return outcome
+
+    def _length(self, text: str, tone: str) -> float:
+        try:
+            import soundfile
+            info = soundfile.info(str(self.hub.play_line_file(text, tone)))
+            return float(info.frames) / float(info.samplerate)
+        except Exception:
+            return len(text.split()) * book.WORDS_S
+
+    def _do_say(self, step, _scene) -> None:
+        self.speak(book.spoken(step), step.tone, book.zap_marks(step.text))
+
+    def _do_task(self, step, _scene) -> None:
+        self.task = book.spoken(step)
+        self.speak(self.task, step.tone, book.zap_marks(step.text))
+
+    def _do_voice(self, step, _scene) -> None:
+        outs = self._outputs(step.name)
+        text = book.spoken(step)
+        path = self.hub.play_line_file(text, step.tone)
+        quiet = [o for o in outs if not self.levels.get(o.id)]
+        for output in outs if path else ():
+            try:
+                self.hub.session_pattern(output.id, None, str(path))
+            except Exception as exc:
+                self.note("voice as vibration failed", why=str(exc)[:80])
+        for output in quiet:
+            self._set(output, 40)
+        try:
+            self.speak(text, step.tone, book.zap_marks(step.text))
+        finally:
+            for output in quiet:
+                self._set(output, 0)
+            for output in outs:
+                try:
+                    self.hub.session_pattern(output.id, *self.chosen.get(output.id, ()))
+                except Exception:
+                    pass
+
+    def _do_level(self, step, _scene) -> None:
+        for output in self._outputs(step.name):
+            self.climbs.pop(output.id, None)
+            self._set(output, step.number)
+
+    def _do_climb(self, step, _scene) -> None:
+        for output in self._outputs(step.name):
+            self.climbs[output.id] = (step.number, step.number2, time.monotonic(), step.targets["seconds"] * self.pace)
+
+    def _do_pattern(self, step, _scene) -> None:
+        for output in self._outputs(step.name):
+            found = find_pattern(self.patterns, self.cfg.kinds.get(output.id, ""), step.text)
+            if found is None:
+                continue
+            try:
+                self.hub.session_pattern(output.id, found[1], found[2])
+                self.chosen[output.id] = (found[1], found[2])
+            except Exception as exc:
+                self.note("pattern failed", why=str(exc)[:80])
+
+    def _do_zap(self, step, _scene) -> None:
+        self._order_zap(step.number, time.monotonic())
+
+    def _do_punish(self, step, _scene) -> None:
+        """Always arrives: tried three times, then as e-stim, then as debt."""
+        self.free = False
+        self._down.pop("B2", None)                       # a hold that began before can't refuse it
+        zap = self._order_zap(step.number, time.monotonic())
+        self.pump(lambda: bool(zap["done"]), 45.0)
+        if zap["done"] == "sent":
+            return
+        if zap in self.zaps:
+            self.zaps.remove(zap)
+        burst = [o for o in self.cfg.outputs if o.role == "level" and self.cfg.kinds.get(o.id) == "coyote"
+                 and o.ceiling > 0 and toybox.place_of(self.toys, o.name) != "not used"
+                 and self.hub.output_connected(o.id)]
+        if burst:
+            before = {o.id: self.levels.get(o.id, 0) for o in burst}
+            for output in burst:
+                self._set(output, 100)
+            self.wait(BURST_S)
+            for output in burst:
+                self._set(output, before[output.id])
+            self.note("punished with e-stim")
+            return
+        self.ledger.change("debt", 2, step.text or "a punishment still owed")
+        self.note("punishment on the debt")
+        self.speak("That one goes on your debt.", "scold")
+
+    def _do_debt(self, step, _scene) -> None:
+        self.ledger.change("debt", int(step.number), step.text)
+        self.note("debt", change=int(step.number))
+
+    def _do_on(self, step, _scene) -> None:
+        for event, target in step.targets.items():
+            self.watch[event] = (target, time.monotonic())
+            self.away.clear()
+
+    def _do_wait(self, step, _scene) -> str:
+        extra = {e: t for e, t in step.targets.items() if e != "time"}
+        for event, target in extra.items():
+            self.watch[event] = (target, time.monotonic())
+        self.away.clear()
+        self.left_until = time.monotonic() + step.number * self.pace
+        self.counting = "wait"
+        self._publish()
+        try:
+            self.pump(None, step.number * self.pace)
+        finally:
+            self.counting = ""
+        for event in extra:
+            self.watch.pop(event, None)
+        return step.targets.get("time", "")
+
+    def _do_ask(self, step, _scene) -> str:
+        for attempt in range(2):
+            self.speak(book.spoken(step) if attempt == 0 else "One press for yes, two presses for no.", "neutral")
+            count = self.answer(8.0)
+            if count in (1, 2):
+                answer = "yes" if count == 1 else "no"
+                self.note("answer", answer=answer)
+                return step.targets[answer]
+        self.note("answer", answer="none")
+        return step.targets.get("none", step.targets["no"])
+
+    def _do_ready(self, step, _scene) -> None:
+        self._ready(step.name)
+
+    def _ready(self, position: str) -> None:
+        """Wait for button two, then take how the buttons are held now as the starting point."""
+        self.position = ""
+        self.counting = "ready"
+        self._publish()
+        try:
+            for _ in range(6):
+                since = time.monotonic() - 0.7 * self.pace
+                if self.pump(lambda: bool(self.pressed("B2", since)), READY_AGAIN_S * self.pace):
+                    break
+                self.speak(self.task, "neutral")
+            else:
+                self.stop("stopped: nobody pressed button two")
+                raise Stopped
+        finally:
+            self.counting = ""
+        if position == "press":
+            return
+        if position == "hook":
+            self.pump(lambda: "B4" in self._down, 6.0 * self.pace)
+        self._down.pop("B2", None)
+        self.wait(1.0)
+        now = time.monotonic()
+        for label in POSITIONS[position][1]:
+            rows = [r[1] for r in self.readings[label] if r[0] >= now - 0.8 * max(self.pace, 0.2)]
+            if rows:
+                self.home[label] = middle(rows)
+        self.position, self.settled = position, now
+        self.away.clear()
+        self.note("ready", position=position)
+
+    def _do_go(self, step, _scene) -> str:
+        return self.dice.choice(step.ways)
+
+    def _do_end(self, _step, _scene) -> str:
+        return "end"
+
+    # ------------------------------------------------------------ refusing, losing a button, the end
+    def _refused(self) -> None:
+        cost = self.story.refusal
+        if cost:
+            self.ledger.change("debt", cost, f"refused in {self.story.title}")
+        self.speak(self.story.headers.get("refused") or "Refused. That goes on your debt.", "scold")
+        self.pump(lambda: "B2" not in self._down, 10.0)
+
+    def _come_back(self, levels: dict) -> None:
+        label, position = self.lost_label, self.position
+        number = {"B1": "one", "B2": "two", "B3": "three", "B4": "four"}[label]
+        self._all_zero()
+        self.hub.play_stop()
+        self.note("button lost", button=label)
+        self.state = "paused"
+        self.speak(f"Pause. Button {number} is gone, and everything is off. Bring it back.", "neutral")
+        rows = self.readings[label]
+        if not self.pump(lambda: bool(rows) and time.monotonic() - rows[-1][0] < 1.0, LOST_WAIT_S * self.pace):
+            self.stop(f"stopped: button {number} did not come back")
+            raise Stopped
+        self.state = "playing"
+        self.note("button back", button=label)
+        if position:
+            self.speak(f"It is back. {self.task} Press button two when you are ready.", "neutral")
+            self._ready(position)
+        for key, strength in levels.items():
+            if self.cfg.output(key) is not None:
+                self._set(self.cfg.output(key), strength)
+
+    def _debrief(self) -> None:
+        self.state = "debrief"
+        self.task = "Keep: 1 press.   Change: 2 presses.   Remove: 3 presses."
+        self.speak("The story is over, and everything is off. How was it? One press: keep it. Two: change it. Three: "
+                   "remove it.", "neutral")
+        self.verdict = VERDICTS.get(self.answer(12.0), "")
+        if self.verdict:
+            set_verdict(self.story.title, self.verdict)
+            self.speak({"keep": "It stays.", "change": "Write down on the screen what should change.",
+                        "remove": "It is gone."}[self.verdict], "neutral")
+
+
+def report() -> str:
+    """Everything measured, for the engineer: no lines of any story."""
+    import json
+    from .devicetest import DeviceTest
+    from .ready import GettingReady
+    toys = toybox.load()
+    return json.dumps({"device_test": {k: [v["state"], v["detail"]] for k, v in DeviceTest.load().items()},
+                       "ready": GettingReady.load(), "toys": toys, "last_story": load_json(last_run_path()),
+                       "verdicts": notes()}, indent=1, ensure_ascii=False)

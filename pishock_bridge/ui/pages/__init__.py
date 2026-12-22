@@ -9,6 +9,7 @@ from .log import LogPage
 from .settings import SettingsPage
 from .voice import VoicePage
 from .session import SessionPage
+from .stories import StoriesPage
 
 __all__ = ['DashboardPage', 'PiShockPage', 'DGLabPage', 'WaveformsPage', 'IntifacePage', 'ControlPage',
-           'ScenesPage', 'LogPage', 'SettingsPage', 'VoicePage', 'SessionPage']
+           'ScenesPage', 'LogPage', 'SettingsPage', 'VoicePage', 'SessionPage', 'StoriesPage']

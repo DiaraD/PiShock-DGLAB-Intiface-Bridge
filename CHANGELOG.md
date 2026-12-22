@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — stories (Diara, 2026-12-22, after the device test passed)
+
+- **New page: Stories.** Pre-written, branching stories that the bridge plays by itself. Writers' guide: `docs/STORIES.md`. A copied story is added with one button and checked at once: every way through it, with line numbers for mistakes. It must always end, and must say what to do before it waits for it.
+- **Get ready** measures Diara instead of using fixed numbers: lying with hands up, kneeling, lying flat, arms on a hook (small movements are free, leaving the position counts), how strong a zap must be to sting, and per e-stim channel where it starts, is good and has its top. Stories use strengths from 1 to 100 inside that. All four buttons run in movement mode at once during it.
+- **Toys:** where each output sits today. A story asks for "tip" or "balls" and finds the right output, so the Opossum's plugs never need swapping.
+- **While playing:** hands lowered, one hand as a choice, fidgeting, a press, a tug or a moan lead to other scenes. Zaps can come inside a sentence. A punishment always arrives (three tries, then e-stim, then debt). B2 held for two seconds refuses and costs debt; B1 held stops. A lost button pauses, and the scene starts again. At the end: keep, change or remove.
+- *Test round*, a story of about four minutes with plain lines, tries all of it. *Copy the report* puts every measurement on the clipboard, never a line of a story.
+- **Fix: the panic button didn't stop a running device test.** It now stops the test, the measuring and a story too.
+
 ## Unreleased — device test (Diara and the Master, 2026-12-22)
 
 - **A device test on the Session page, about 6 minutes, no play and nothing worn.** The voice says what to do; outputs are live but weak. It checks what the planned scenes rely on: every line heard, a zap during a sentence, hands (still, shaking, lowering left or right), brief and accidental presses, tugging, tip and base, the voice as vibration, e-stim sent, microphone. Each part shows PASS or NOT YET and what that means, and can be repeated alone (*Only this*).

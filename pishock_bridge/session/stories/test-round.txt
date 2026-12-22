@@ -1,0 +1,82 @@
+title: Test round
+about: About four minutes. Tries every part a story uses, with plain lines.
+needs: vibe, zap
+refusal: 1
+refused: Refused. One more on your debt.
+
+[start]
+task: Lie on your back. Hold button one in your left hand and button two in your right, and raise both hands above your head. Press button two when you are there.
+ready hands-up
+say praise: Good. That is where they stay.
+-> hold
+
+[hold]
+max 3 -> choose
+on moved -> dropped
+task: Keep both hands up until I tell you to lower one. It gets stronger while you hold.
+climb vibe 10 to 60 in 45
+wait 12
+say tease: Look at you, holding perfectly {zap 20} still for me, even when that happens.
+wait 20
+say tease: Almost there. Don't you dare.
+wait 6
+-> choose
+
+[dropped]
+level all 0
+say scold: I saw that. Those hands came down.
+punish 40: hands came down
+task: Both hands back above your head. Press button two when they are up.
+ready hands-up
+-> hold
+
+[choose]
+level vibe 20
+task: Now you choose. Lower your left hand for slow, or your right hand for fast. You have twenty seconds.
+wait 20: left -> slow, right -> fast, time -> mine
+
+[slow]
+say tease: Slow, then. Feel me talk.
+voice vibe: Slowly. Every word of this goes right through you, and you just have to take it.
+-> up
+
+[fast]
+say tease: Fast. You asked for it.
+climb vibe 40 to 80 in 10
+wait 12
+-> up
+
+[mine]
+say scold: Too slow. Then I choose.
+-> slow | fast
+
+[up]
+level vibe 0
+task: Raise both hands above your head again. Press button two when they are up.
+ready hands-up
+-> close
+
+[close]
+climb vibe 20 to 90 in 45
+task: Press button two once when it is almost too much. Until then, keep your hands up.
+wait 45: press -> edge, time -> edge
+
+[edge]
+level vibe 0
+say tease: And now, nothing at all.
+wait 4
+-> refusing
+
+[refusing]
+refuse -> question
+task: Now try refusing me. Hold button two down for two seconds, then let go.
+wait 15
+say neutral: No refusal noticed. We go on.
+-> question
+
+[question]
+ask: You can lower your hands. Did you understand every instruction? | yes -> done, no -> done
+
+[done]
+say praise: Well done. That was every part.
+end

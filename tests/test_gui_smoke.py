@@ -99,7 +99,7 @@ def window(tmp_path, monkeypatch):
 def test_pages_build_and_navigate(window):
     app = window
     assert set(app.pages) == {'dashboard', 'pishock', 'dglab', 'waveforms', 'intiface', 'control', 'scenes',
-                              'voice', 'session', 'log', 'settings'}
+                              'voice', 'session', 'stories', 'log', 'settings'}
     for name in app.pages:
         app.show_page(name)
         pump(app.root)
@@ -551,6 +551,59 @@ def test_voice_page_install_settings_voices_and_audio_events(window, tmp_path):
     assert load_settings().play['speaker'] == ''
     page.apply(enabled=False)
     assert app.hub.audio is None
+
+
+def give_devices(app, monkeypatch):
+    from pishock_bridge.dglab_connection import RememberedDevice
+    from pishock_bridge.dglab_output import COYOTE3, OPOSSUM
+    from pishock_bridge.dglab_pawprint import PAWPRINT
+    paws = {n: f"C0:00:00:00:01:0{n}" for n in (1, 2, 3, 4)}
+    devices = [RememberedDevice("C0:00:00:00:00:01", COYOTE3, "Powerbox"),
+               RememberedDevice("C0:00:00:00:00:02", OPOSSUM, "Opossum")]
+    devices += [RememberedDevice(a, PAWPRINT, f"Paw {n}") for n, a in paws.items()]
+    for device in devices:
+        app.hub.ble_manager.devices[device.address] = device
+        app.hub.dg_status[device.address] = "Connected"
+    app.settings.pawprint = {a: {"color": n} for n, a in paws.items()}
+    app.show_page('session')
+    app.pages['session'].rescan()
+
+
+def test_stories_page_checks_adds_and_shows_a_story(window, tmp_path, monkeypatch):
+    from pishock_bridge.session import storyplay, toys
+    app = window
+    monkeypatch.setattr("pishock_bridge.models.config_directory", lambda: tmp_path)
+    give_devices(app, monkeypatch)
+    app.show_page('stories')
+    page = app.pages['stories']
+    pump(app.root, 50)
+    assert page.title.get() == "Test round" and set(page.place_vars) >= {"vibe-a", "vibe-b", "estim-a"}
+    page.place_vars["vibe-a"].set("base")
+    page.today_vars["cage"].set(True)
+    page.save_toys()
+    assert toys.load() == {"places": {k: v.get() for k, v in page.place_vars.items()}, "today": ["cage"]}
+    assert "cage" in page.toy_note.get()
+    app.root.clipboard_clear()
+    app.root.clipboard_append("title: Mine\n[start]\nsay: Hello.\n-> gone")
+    page.paste()
+    assert page.title.get() == "Mine" and "no scene [gone]" in page.check_text.get()
+    page._go()                                              # says why instead of doing nothing
+    assert "gone" in app.last_error
+    page.judge("remove")
+    assert "Mine" not in page.titles.cget("values") and storyplay.notes()["Mine"]["verdict"] == "remove"
+    page.copy_report()
+    assert "verdicts" in app.root.clipboard_get()
+    snap = {"running": True, "state": "playing", "title": "Test round", "scene": "hold", "task": "Keep both hands up.",
+            "line": {"tone": "tease", "text": "Almost there."}, "say": "", "error": "", "left_s": 12, "counting": "wait",
+            "levels": {"vibe-a": 40}, "debt": 3, "position": "hands-up", "zaps": {"sent": 1, "failed": 0}, "verdict": ""}
+    page.show_story(snap)
+    pump(app.root, 50)
+    assert "hold" in page.state_text.get() and page.display.task.cget("text") == "Keep both hands up."
+    page.show_story({**snap, "running": False, "state": "over", "error": "stopped with B1"})
+    page.title.set("Test round")
+    page.show_story({**snap, "running": False, "state": "over", "error": "stopped with B1"})
+    assert str(page.again_button.cget("state")) == "normal"
+    page.display.close()
 
 
 def test_session_page_fills_itself_from_the_bridge_and_runs_a_session(window, tmp_path, monkeypatch):

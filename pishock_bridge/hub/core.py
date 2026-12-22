@@ -103,7 +103,7 @@ class Hub:
         self._session_watchdog = False
         self._session_published = 0.0
         self._session_permitted = False
-        self.device_test = None              # the six-minute device test (session/devicetest.py)
+        self.device_test = None              # the device test, getting ready or story that runs or ran last
         self._audio_config: dict | None = None
         self._audio_lock = threading.Lock()
 
@@ -153,6 +153,7 @@ class Hub:
     def release_all_external(self):
         """Panic button: stop the session and the scene, drop every API/OSC/scene/session level, and send a
         PiShock STOP to every shocker (so a pulse already running is cut too)."""
+        self.stop_device_test()                  # a test, the getting ready or a story too
         session = self.session
         if session is not None:
             try:
@@ -292,7 +293,7 @@ class Hub:
         if self.session is not None and self.session.running and self.session.core.state.value != 'ENDED':
             raise RuntimeError('A session is already running')
         if self.device_test is not None and self.device_test.running:
-            raise RuntimeError('The device test is running: stop it first')
+            raise RuntimeError(f'The {self.device_test.name} is running: stop it first')
         cfg = self.session_config()
         template = template or load_template(cfg.template)
         if template.hosted:                      # the Master hosts; Diara sets the length (0 = no limit)
@@ -334,39 +335,92 @@ class Hub:
         return runner.snapshot()
 
     # ------------------------------------------------------------------ device test
-    def start_device_test(self, parts=None, **options) -> dict:
-        """The six-minute test (or single parts of it). Its outputs and button mode end with it."""
-        from ..session.devicetest import DeviceTest
+    def start_live(self, kind, *args, **options) -> dict:
+        """Start a device test, the getting ready or a story (session/live.py): one at a time, never next to a
+        session. Its outputs' permission and its buttons' movement mode end with it."""
         if self.session is not None and self.session.running and self.session.core.state.value != 'ENDED':
             raise RuntimeError('End the session first')
         if self.device_test is not None and self.device_test.running:
-            raise RuntimeError('The test is already running')
+            raise RuntimeError(f'The {self.device_test.name} is running: stop it first')
         cfg = self.session_config()
         cfg.kinds = {o.id: self._output_family(o.id) for o in cfg.outputs}
-        self.device_test = DeviceTest(self, cfg, parts, **options)
-        self.device_test.running = True
+        run = kind(self, cfg, *args, **options)      # raises when it can't start; nothing has changed then
+        self.device_test = run
+        run.running = True
         self.push()
-        self.device_test.start()
-        return self.device_test.snapshot()
+        run.start()
+        return run.snapshot()
+
+    def start_device_test(self, parts=None, **options) -> dict:
+        """The six-minute test (or single parts of it)."""
+        from ..session.devicetest import DeviceTest
+        return self.start_live(DeviceTest, parts, **options)
+
+    def start_getting_ready(self, parts=None, **options) -> dict:
+        """Positions (how the buttons sit when you do and don't move) and feel (what stings, what feels good)."""
+        from ..session.ready import GettingReady
+        return self.start_live(GettingReady, parts, **options)
+
+    def start_story(self, name: str, scene: str = '', **options) -> dict:
+        from ..session.storyplay import StoryRun
+        return self.start_live(StoryRun, name, scene, **options)
 
     def stop_device_test(self) -> None:
+        """Stop whichever of them runs."""
         if self.device_test is not None and self.device_test.running:
             self.device_test.stop()
 
+    def _watch_live(self, now: float) -> None:
+        """A test or story whose thread hangs or died must not leave a level on."""
+        run = self.device_test
+        if run is not None and run.running and now - run.alive_at > 6 and not run.stalled:
+            run.stalled = True
+            self.log(f'The {run.name} stopped answering: every level released, PiShock STOP sent', source='session',
+                     level='warn')
+            run.stop('stopped answering')
+
+    def live_status(self, kind) -> dict:
+        """The running or last run of this kind, else its saved results."""
+        run = self.device_test
+        if isinstance(run, kind):
+            return run.snapshot()
+        return {'running': False, 'part': None, 'say': '', 'error': '', 'results': kind.load()}
+
+    def story_status(self) -> dict:
+        from ..session.storyplay import StoryRun
+        run = self.device_test
+        return run.snapshot() if isinstance(run, StoryRun) else {'running': False}
+
+    def story_skip(self) -> None:
+        """Leave this scene, without debt."""
+        from ..session.storyplay import StoryRun
+        if isinstance(self.device_test, StoryRun) and self.device_test.running:
+            self.device_test.skip = True
+
+    def story_check(self, title: str) -> dict:
+        from ..session import story, toys
+        cfg = self.session_config()
+        cfg.kinds = {o.id: self._output_family(o.id) for o in cfg.outputs}
+        return story.check(story.load(title), cfg, toys.load(), self.session_pattern_library(cfg.wav_folder))
+
     def device_test_status(self) -> dict:
-        if self.device_test is not None:
-            return self.device_test.snapshot()
         from ..session.devicetest import DeviceTest
-        return {'running': False, 'part': None, 'say': '', 'error': '', 'results': DeviceTest.load()}
+        return self.live_status(DeviceTest)
+
+    def getting_ready_status(self) -> dict:
+        from ..session.ready import GettingReady
+        return self.live_status(GettingReady)
 
     def _test_pawprint(self, options: dict) -> dict:
-        """B1 and B2 in movement mode while the device test runs (never saved)."""
+        """The buttons a test or story reads movement from are in movement mode while it runs (never saved)."""
         test = self.device_test
         if test is None:
             return options
         out = {address.upper(): dict(values) for address, values in options.items()}
-        for label in ('B1', 'B2'):
+        for label in test.raw_labels:
             address = test.buttons[label].split(':', 1)[-1].upper()
+            if not address:
+                continue
             # Afterwards the mode is always named: a button whose settings don't name one would otherwise keep
             # the movement mode, where a quick B1 tap can be missed.
             mode = 'raw' if test.running else out.get(address, {}).get('detection', 'trigger')
@@ -1322,6 +1376,7 @@ class Hub:
         for address, (kind, run) in list(self.civet_runs.items()):
             self._civet_run_events(address, kind, run.tick(now))
         self._session_tick(now)
+        self._watch_live(now)
 
     def snapshot(self) -> dict:
         return {'version': __version__, 'outputs': self.describe_outputs(), 'sensors': self.describe_sensors(),

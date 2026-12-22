@@ -121,3 +121,10 @@ For anything that failed: what you did, what happened, and the matching lines fr
 - [ ] Press B2 while the rules are still being read: they stop, and the game starts.
 - [ ] Session page during a session: outputs and limits are above the checklist, and every Rules label is readable.
 - [ ] No game is cut off by another one: each ends with a result. The log then says "game … waits: … finishes first".
+
+### Stories (about 20 minutes, in one go)
+
+- [ ] *Stories → Toys*: set where each output sits; outputs you don't use to *not used*.
+- [ ] *Get ready → Measure all*: follow the voice. Parts you can't do now: hold B2 for two seconds.
+- [ ] *Story → Test round → Start*: do what it says, but once let your hands come down when they should stay up.
+- [ ] *Copy the report* and paste it into the chat, with anything that felt off.
