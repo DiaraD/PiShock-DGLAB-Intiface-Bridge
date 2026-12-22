@@ -526,6 +526,8 @@ def test_external_only_channel_runs_the_writer_and_follows_api_levels():
     device = RememberedDevice(OPOSSUM_ADDR, 'Opossum vibration controller (V1)', 'Opossum')
     manager, _events = _manager(device, client, external={'A'})
     try:
+        # The first connect clears every level: one set before it is wiped (failed now and then on a busy PC)
+        assert wait_until(lambda: manager._driver is not None, timeout=5)
         manager.set_level('A', 'api:1', 10)
         assert wait_until(lambda: opossum_b3(100, 0) in client.writes, timeout=5)
         manager.set_level('A', 'api:1', 0)

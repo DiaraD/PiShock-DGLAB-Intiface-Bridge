@@ -6,6 +6,7 @@ import webbrowser
 from tkinter import ttk
 
 from ...session import setup
+from ...session.devicetest import PARTS as TEST_PARTS
 from ..session_display import SessionDisplay, screen_choices
 from ..theme import C, F, S
 from ..widgets import Card, Segmented, Stepper, Switch, section_label
@@ -104,6 +105,36 @@ class SessionPage(Page):
                              'comes after the 10 s deadline, to show the default and the "too late" note. '
                              'Type here what the participant '
                              'would type in the chat, e.g. a sentence with "continue" to resume.',
+                   style='Faint.Card.TLabel', fill='x', pady=(S(6), 0))
+        self.gap()
+
+        # ------------------------------------------------------------ device test
+        test = Card(self.body, 'Device test (about 6 minutes)',
+                    'No play and nothing worn. The voice says what to do. Outputs are live but weak.')
+        test.pack(fill='x')
+        self.test_stop = ttk.Button(test.actions, text='Stop', style='Danger.TButton', command=self.stop_test)
+        self.test_stop.pack(side='right')
+        self.test_start = ttk.Button(test.actions, text='Start the test', style='Accent.TButton',
+                                     command=lambda: self.start_test(None))
+        self.test_start.pack(side='right', padx=(0, S(8)))
+        self.test_say = tk.StringVar(value='')
+        wrap_label(test.body, textvariable=self.test_say, style='Card.TLabel', fill='x')
+        self.test_rows = {}
+        grid = ttk.Frame(test.body, style='Card.TFrame')
+        grid.pack(fill='x', pady=(S(6), 0))
+        grid.columnconfigure(2, weight=1)
+        for row, (part, title) in enumerate(TEST_PARTS):
+            mark = tk.Label(grid, text='·', bg=C.surface, fg=C.muted, font=F.bold, width=8, anchor='w')
+            mark.grid(row=row, column=0, sticky='nw', pady=S(3))
+            ttk.Label(grid, text=title, style='Card.TLabel', width=30).grid(row=row, column=1, sticky='nw', pady=S(3))
+            detail = tk.StringVar(value='')
+            wrap_label(grid, textvariable=detail, style='Small.Card.TLabel').grid(row=row, column=2, sticky='ew',
+                                                                                 pady=S(3))
+            again = ttk.Button(grid, text='Only this', style='Ghost.TButton', command=lambda p=part: self.start_test([p]))
+            again.grid(row=row, column=3, sticky='ne', padx=(S(8), 0))
+            self.test_rows[part] = (mark, detail, again)
+        wrap_label(test.body, 'B1 in the left hand, B2 in the right. Hold B1 for half a second to stop. '
+                              'Keep the PiShock and the e-stim pads off your body.',
                    style='Faint.Card.TLabel', fill='x', pady=(S(6), 0))
         self.gap()
 
@@ -299,6 +330,7 @@ class SessionPage(Page):
         self._fill_outputs()
         self._fill_checklist()
         self.refresh_state()
+        self.show_test(self.app.hub.device_test_status())
 
     def _choices(self, label):
         """Device names first: the address only (its last 5 characters) when two devices share a name."""
@@ -496,7 +528,43 @@ class SessionPage(Page):
         if session is not None and session.chat_url:
             webbrowser.open(session.chat_url)
 
+    # ------------------------------------------------------------ device test
+    def start_test(self, parts):
+        try:
+            self.app.hub.start_device_test(parts)
+        except Exception as exc:
+            self.app.set_error(f'The test could not start: {exc}')
+            return
+        self.app.clear_error()
+        self.show_test(self.app.hub.device_test_status())
+
+    def stop_test(self):
+        self.app.hub.stop_device_test()
+
+    def show_test(self, snap):
+        running = bool(snap.get('running'))
+        self.test_start.configure(state='disabled' if running else 'normal')
+        self.test_stop.configure(state='normal' if running else 'disabled')
+        self.test_say.set(snap.get('say') or (snap.get('error') or '').capitalize())
+        looks = {'pass': ('PASS', C.success), 'fail': ('NOT YET', C.danger), 'skipped': ('skipped', C.muted)}
+        for part, (mark, detail, again) in self.test_rows.items():
+            result = snap.get('results', {}).get(part)
+            again.configure(state='disabled' if running else 'normal')
+            if running and snap.get('part') == part:
+                mark.configure(text='now', fg=C.accent)
+                detail.set('')
+            elif result:
+                text, colour = looks.get(result.get('state'), ('', C.muted))
+                mark.configure(text=text, fg=colour)
+                detail.set(' '.join(x for x in (result.get('detail', '') + '.', result.get('means', '')) if x))
+            else:
+                mark.configure(text='·', fg=C.muted)
+                detail.set('')
+
     def on_session(self, topic, data):
+        if topic == 'session.test':
+            self.show_test(data)
+            return
         if topic == 'session.state':
             try:
                 self.show(data)

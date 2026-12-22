@@ -103,6 +103,7 @@ class Hub:
         self._session_watchdog = False
         self._session_published = 0.0
         self._session_permitted = False
+        self.device_test = None              # the six-minute device test (session/devicetest.py)
         self._audio_config: dict | None = None
         self._audio_lock = threading.Lock()
 
@@ -178,6 +179,7 @@ class Hub:
         self.log('All external levels released; PiShock STOP sent to every connected shocker', source='hub')
 
     def shutdown(self, wait: float = 2.5):
+        self.stop_device_test()
         session, self.session = self.session, None
         if session is not None:
             session.hard_stop("bridge closing")
@@ -289,6 +291,8 @@ class Hub:
         from ..session.template import load_template
         if self.session is not None and self.session.running and self.session.core.state.value != 'ENDED':
             raise RuntimeError('A session is already running')
+        if self.device_test is not None and self.device_test.running:
+            raise RuntimeError('The device test is running: stop it first')
         cfg = self.session_config()
         template = template or load_template(cfg.template)
         if template.hosted:                      # the Master hosts; Diara sets the length (0 = no limit)
@@ -329,13 +333,68 @@ class Hub:
         self.bus.publish('session.state', runner.snapshot())
         return runner.snapshot()
 
-    def _session_channels(self) -> dict:
-        """address -> channels the running session uses (its own permission; ends with the session)."""
+    # ------------------------------------------------------------------ device test
+    def start_device_test(self, parts=None, **options) -> dict:
+        """The six-minute test (or single parts of it). Its outputs and button mode end with it."""
+        from ..session.devicetest import DeviceTest
+        if self.session is not None and self.session.running and self.session.core.state.value != 'ENDED':
+            raise RuntimeError('End the session first')
+        if self.device_test is not None and self.device_test.running:
+            raise RuntimeError('The test is already running')
+        cfg = self.session_config()
+        cfg.kinds = {o.id: self._output_family(o.id) for o in cfg.outputs}
+        self.device_test = DeviceTest(self, cfg, parts, **options)
+        self.device_test.running = True
+        self.push()
+        self.device_test.start()
+        return self.device_test.snapshot()
+
+    def stop_device_test(self) -> None:
+        if self.device_test is not None and self.device_test.running:
+            self.device_test.stop()
+
+    def device_test_status(self) -> dict:
+        if self.device_test is not None:
+            return self.device_test.snapshot()
+        from ..session.devicetest import DeviceTest
+        return {'running': False, 'part': None, 'say': '', 'error': '', 'results': DeviceTest.load()}
+
+    def _test_pawprint(self, options: dict) -> dict:
+        """B1 and B2 in movement mode while the device test runs (never saved)."""
+        test = self.device_test
+        if test is None:
+            return options
+        out = {address.upper(): dict(values) for address, values in options.items()}
+        for label in ('B1', 'B2'):
+            address = test.buttons[label].split(':', 1)[-1].upper()
+            # Afterwards the mode is always named: a button whose settings don't name one would otherwise keep
+            # the movement mode, where a quick B1 tap can be missed.
+            mode = 'raw' if test.running else out.get(address, {}).get('detection', 'trigger')
+            out[address] = {**out.get(address, {}), 'detection': mode}
+        return out
+
+    def output_level_now(self, output_id: str) -> int:
+        """The level a DG-LAB device is being sent right now (0 when it reports nothing fresh)."""
+        output = OutputId.parse(output_id)
+        address = output.device.upper()
+        frame = self.dg_frame.get(address)
+        if not frame or time.monotonic() - self.dg_frame_time.get(address, 0) > 2:
+            return 0
+        return int(frame.get(output.channel, {}).get('level') or 0)
+
+    def _permitted_roles(self) -> list:
+        """The outputs a running session or device test may drive without *Allow external control*."""
+        if self.device_test is not None and self.device_test.running:
+            return list(self.device_test.cfg.outputs)
         session = self.session
         if session is None or session.core.state.value == 'ENDED':
-            return {}
+            return []
+        return list(session.cfg.outputs)
+
+    def _session_channels(self) -> dict:
+        """address -> channels the running session uses (its own permission; ends with the session)."""
         out: dict = {}
-        for role in session.cfg.outputs:
+        for role in self._permitted_roles():
             output = OutputId.parse(role.id)
             if output.family == 'dglab':
                 out.setdefault(output.device.upper(), set()).add(output.channel)
@@ -358,11 +417,8 @@ class Hub:
         return self.dg_status.get(output.device.upper()) == 'Connected'
 
     def _session_pishock_keys(self) -> set:
-        session = self.session
-        if session is None or session.core.state.value == 'ENDED':
-            return set()
         keys = set()
-        for role in session.cfg.outputs:
+        for role in self._permitted_roles():
             if role.id.startswith('pishock:'):
                 output = OutputId.parse(role.id)
                 keys.add(output.settings_key)
@@ -530,7 +586,8 @@ class Hub:
                      source='session', level='warn')
         elif not (dead or stalled):
             self._session_watchdog = False
-        if ended and getattr(self, '_session_permitted', False):
+        testing = self.device_test is not None and self.device_test.running
+        if ended and not testing and getattr(self, '_session_permitted', False):
             self.push()                  # the session's own permission ends with it
         changed = getattr(session, 'dirty', False) and now - self._session_published >= 0.08
         if changed or now - self._session_published >= 0.5:
@@ -620,6 +677,10 @@ class Hub:
         audio = self.audio
         return {'stopped': bool(audio is not None and audio.stop_audio())}
 
+    def play_line_file(self, text, tone='neutral'):
+        """The recording of a line that is already in the voice cache, or None."""
+        return self.audio.line_file(text, tone) if self.audio is not None else None
+
     def play_skip(self, ids) -> dict:
         """Drop these spoken lines (ids from play_speak) if they are still playing or waiting."""
         return {'skipped': self.audio is not None and self.audio.skip(ids)}
@@ -690,12 +751,14 @@ class Hub:
             try:
                 self.ble_manager.configure_outputs(
                     self.settings.dglab_enabled, self.settings.intiface_url, self.dglab_options(),
-                    external=external, pawprint={**self.settings.civet, **self.settings.pawprint},
+                    external=external,
+                    pawprint=self._test_pawprint({**self.settings.civet, **self.settings.pawprint}),
                     session=session)
             except TypeError:   # an older manager without session permission
                 self.ble_manager.configure_outputs(
                     self.settings.dglab_enabled, self.settings.intiface_url, self.dglab_options(),
-                    external=external, pawprint={**self.settings.civet, **self.settings.pawprint})
+                    external=external,
+                    pawprint=self._test_pawprint({**self.settings.civet, **self.settings.pawprint}))
             if self.server is not None:
                 self.server.reconfigure()
             elif self.settings.api_enabled or self.settings.osc_enabled or self.settings.http_enabled:

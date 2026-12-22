@@ -469,3 +469,14 @@ Plan:
 1. A dry run with the scripted Master, checked against the acceptance list.
 2. One dry run with the live model.
 3. The audition.
+
+## Device test
+
+*Session → Device test* checks, in about six minutes, what scenes rely on. No play, no Master, nothing worn.
+Hold B1 in the left hand and B2 in the right; the voice explains the rest. It needs B1 and B2 set up and the
+voice on; a part whose device is missing is skipped.
+
+- Outputs stay weak: vibration at most 30 %, e-stim 5 %, zaps 10 % for 0.3 s, never above your own limits.
+- B1 and B2 run in movement mode (ten readings a second) until it ends. Hold B1 for half a second to stop.
+- It can show that zaps and e-stim are *sent*, not how they feel.
+- Results stay in `%APPDATA%\PiShockIntifaceBridge\device_test.json`, with the measured numbers.

@@ -389,6 +389,12 @@ class Player:
             return 0
         return self.cache.takes(self._line(text, tone, voice)[0])
 
+    def line_file(self, text: str, tone: str = "neutral"):
+        """The best recording of a line in the cache (current voice), or None."""
+        if self.cache is None:
+            return None
+        return self.cache.pick(self._line(clean_text(text), tone, self.voice)[0])
+
     def _spoken(self, speech_id: int, interrupted: bool = False, error: str | None = None) -> None:
         data = {"id": speech_id, "interrupted": interrupted}
         if error:

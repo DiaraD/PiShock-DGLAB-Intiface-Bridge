@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — device test (Diara and the Master, 2026-12-22)
+
+- **A device test on the Session page, about 6 minutes, no play and nothing worn.** The voice says what to do; outputs are live but weak. It checks what the planned scenes rely on: every line heard, a zap during a sentence, hands (still, shaking, lowering left or right), brief and accidental presses, tugging, tip and base, the voice as vibration, e-stim sent, microphone. Each part shows PASS or NOT YET and what that means, and can be repeated alone (*Only this*).
+- B1 and B2 run in movement mode during the test only; the saved mode comes back. A touch doesn't stop it: hold B1 for half a second, or press Stop.
+
 ## Unreleased — after the first hosted session (log 2026-12-21, Diara's feedback)
 
 - **Fix: most of the Master's lines were never said.** It put nearly all its praise and scolding into `prepare:`, which makes a line but says nothing. A reply during play that only has prepared lines now has the fitting one said, and the brief tells the Master to use `speak`. After three silent replies in a row its log says so.
