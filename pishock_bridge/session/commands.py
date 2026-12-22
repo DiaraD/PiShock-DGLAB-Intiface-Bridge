@@ -52,6 +52,7 @@ _LEVEL = re.compile(r"^(hold|up|down|[+-]?\d{1,3})%?$")
 @dataclass
 class Command:
     tone: str | None = None
+    line_tone: str | None = None         # the spoken line's own tone (a prepared line said instead)
     device: str | None = None            # pulse | cut | none
     pulse_intensity: int | None = None   # device:pulse:40
     pulse_seconds: float | None = None   # device:pulse:40:3

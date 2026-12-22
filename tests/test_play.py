@@ -476,6 +476,45 @@ def test_countdown_uses_prepared_numbers_or_the_count_cue(make):
 
 
 # ---------------------------------------------------------------- microphone
+def test_countdown_says_zero_and_lines_wait_until_it_is_over(make):
+    player, rec, backend = make(tts())
+    player.countdown("start", start=2, interval_s=0.5, zero=True)
+    time.sleep(0.1)
+    line = player.speak("Wait for it.")
+    assert rec.wait_for(lambda t, d: t == "play.countdown" and d.get("done"), 4)
+    assert [d["n"] for d in rec.data("play.countdown") if "n" in d] == [2, 1, 0]
+    assert spoken(rec, line)
+    order = [(t, d) for t, d in rec.all if t in ("play.countdown", "play.speaking")]
+    assert order[-1][0] == "play.speaking"                        # after the count, not chopped by a number
+    assert [d["interrupted"] for t, d in rec.all if t == "play.spoken" and d["id"] == line] == [False]
+
+
+def test_a_stopped_countdown_lets_the_next_line_play(make):
+    player, rec, backend = make(tts())
+    player.countdown("start", start=10, interval_s=1.0, zero=True)
+    player.stop_audio()
+    line = player.speak("Still here.")
+    assert spoken(rec, line)
+
+
+def test_skip_drops_only_the_named_lines(make):
+    player, rec, backend = make(tts(seconds=1.0))
+    first, second, third = player.speak("Rules."), player.speak("Press two."), player.speak("Mine.")
+    assert rec.wait_for(lambda t, d: t == "play.speaking" and d["id"] == first)
+    player.skip([first, second])
+    assert rec.wait_for(lambda t, d: t == "play.speaking" and d["id"] == third, 2)
+    ends = {d["id"]: d.get("error") for d in rec.data("play.spoken")}
+    assert ends[first] == ends[second] == "skipped"
+
+
+def test_counted_numbers_lose_their_leading_silence():
+    from pishock_bridge.play.player import trim_start
+    samples = np.concatenate([np.zeros(300), np.full(100, 0.5)]).astype(np.float32)
+    cut, rate = trim_start(samples, 1000)
+    assert len(cut) == 110 and rate == 1000
+    assert len(trim_start(np.zeros(50, dtype=np.float32), 1000)[0]) == 50
+
+
 def mic_factory(store):
     def mic():
         store["p"] = FakeProc()

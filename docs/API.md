@@ -61,7 +61,7 @@ The reply contains `version`, your `source` name (`api:<n>`), `outputs`, `sensor
 | `play.voice` | `name`? | Without a name: `voices` and `current`. With one: switch to that voice |
 | `play.sound` | `name` | Cue sound: `checkin` (two-tone beep), `tick` (click), `count` (low pip), `stop` (falling two-tone cut). Plays at once and cuts off a line being spoken; the next line waits until it is over |
 | `play.metronome` | `action`? (`start`, `stop`, `state`), `bpm` (20–300), `beats`? or `seconds`?, `accent_every`? | Even ticks kept by the bridge; they play under speech. Without `beats`/`seconds`: up to an hour or until stopped |
-| `play.countdown` | `action`? (`start`, `stop`), `start` (1–10), `interval_s`? (0.5–5), `voice`? (default true) | Count down to one in the voice (prepared numbers) or with the count cue; events `play.countdown` |
+| `play.countdown` | `action`? (`start`, `stop`), `start` (1–10), `interval_s`? (0.5–5), `voice`? (default true), `zero`? (also say "Zero", default false), `wait_s`? (0–5) | Count down to one in the voice (prepared numbers) or with the count cue; events `play.countdown` |
 | `play.mic` | `action`: `enable`, `disable` or `state` | Microphone on or off for this run; the reply has `enabled`, `running`, `muted`, `output` |
 | `play.output` | `mode`: `speaker` or `headphones` | For this run. Speaker: the microphone is muted while the bridge plays. Headphones: never |
 | `play.status` | – | `tts`, `detail`, `engine`, `device` (`cuda`/`cpu`), `vram_gb`, `voice`, `voices`, `output`, `mic`, `muted`, `metronome`, `bank_lines`, `pending` |

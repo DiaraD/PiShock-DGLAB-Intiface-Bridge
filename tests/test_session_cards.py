@@ -227,7 +227,7 @@ def test_no_answer_to_a_yes_no_question_becomes_a_checkin():
     core, clock, _ = opened(scheduled_checkins=True)
     reply(core, 'ask:yesno "Ready?"')
     advance(core, clock, core.cfg.truth_window_s + 1)
-    assert truths(core)[-2:] == ['no answer to "Ready?" in 30 s: check-in instead', "check-in"]
+    assert truths(core)[-2:] == ['no answer to "Ready?" in 15 s: check-in instead', "check-in"]
 
 
 # ------------------------------------------------------------ judge:

@@ -27,6 +27,7 @@ sessions (library.SavedGames).
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 
@@ -95,6 +96,23 @@ class GameRun:
         self._loud = False
         self.held_since: float | None = None     # hold: B2 down since
         self.longest_hold = 0.0
+        self.anchored = False                    # the count-in was heard: the clock follows it
+        self.first_tick: float | None = None     # when the metronome really started
+
+    def anchor(self, heard_at: float) -> None:
+        """The first number of the count-in is being heard now. The count and the grade share one clock from
+        here: zero is exactly ``countdown`` seconds later (sound that started late once made zero drift)."""
+        if self.anchored or not self.spec.countdown or heard_at >= self.starts_at:
+            return
+        self.anchored = True
+        self.starts_at = heard_at + self.spec.countdown
+        self.ends_at = self.starts_at + self.spec.seconds
+
+    def metronome_started(self, bpm: float, first_tick: float) -> None:
+        """The game's own metronome is heard: its ticks are the beats that count. Only the first start counts;
+        a later metronome: command changes the sound, never the grade."""
+        if self.first_tick is None and self.spec.metronome_bpm and abs(bpm - self.spec.metronome_bpm) < 0.01:
+            self.first_tick = first_tick
 
     # ------------------------------------------------------------ inputs
     @property
@@ -144,8 +162,9 @@ class GameRun:
     def progress(self, now: float) -> str:
         """A live counter for the display ("presses 7/12"), from the same events the grade uses."""
         spec, kind = self.spec, self.spec.grade
-        if now < self.starts_at and kind != "timing":
-            return f"starts in {max(1, round(self.starts_at - now))}"
+        if now < self.starts_at:
+            # the same number the voice is saying ("Ten" is heard at ten seconds before zero)
+            return f"count {max(1, math.ceil(self.starts_at - now - 0.02))}"
         if kind == "count":
             return f"presses {len(self.presses)}/{int(spec.target)}"
         if kind == "pulls":
@@ -157,7 +176,7 @@ class GameRun:
             hits = self._hits(beats)
             return f"on the beat {hits}/{len(beats)} · off {len(self.presses) - hits}"
         if kind == "timing":
-            return "pressed" if self.presses else "press once, exactly at zero"
+            return "pressed" if self.presses else "zero: now"
         if kind == "race":
             return f"presses {len(self.presses)}" + (f" · best {self.best:g}" if self.best is not None else "")
         if kind == "gap":
@@ -177,10 +196,18 @@ class GameRun:
 
     # ------------------------------------------------------------ grading
     def beat_times(self) -> list[float]:
+        """The beats the grade uses: the game's own tempo, from the first tick that was heard once the game
+        runs. This is on purpose independent of any metronome: command the Master sends during the game: that
+        changes what is heard, never what counts."""
         if not self.spec.metronome_bpm:
             return []
         interval = 60.0 / self.spec.metronome_bpm
-        beats, t, n = [], self.starts_at + 0.05, 0
+        t = self.starts_at + 0.05
+        if self.first_tick is not None:
+            t = self.first_tick
+            if t < self.starts_at:
+                t += math.ceil((self.starts_at - t) / interval - 1e-6) * interval
+        beats, n = [], 0
         while t < self.ends_at:
             if n % max(1, self.spec.every) == 0:
                 beats.append(t)

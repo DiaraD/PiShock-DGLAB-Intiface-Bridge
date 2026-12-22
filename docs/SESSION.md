@@ -20,7 +20,7 @@ address.
    settings.json and never logged.
 
    **Limits, so the Master never hogs the graphics card.** Every request
-   carries a token limit (*Rules → The Master answers at most*, default
+   carries a token limit (*Rules → Longest Master answer*, default
    1500 tokens; thinking counts), and the model stops there. If no reply is
    finished within 60 s, or the session ends, the bridge stops the
    generation on the server (`/api/v1/chats/{id}/runs/cancel`, or
@@ -129,7 +129,7 @@ Every session writes a log to `%APPDATA%\PiShockIntifaceBridge\sessions\`.
   - a stop or a resume.
 
   If nothing like that happens, the bridge still sends what happened at
-  least every *Tell the Master at least every* seconds (30 s by default).
+  least every *Update the Master every* seconds (10 s by default).
   It doesn't wake the Master for every single press: a reply takes a few
   seconds, and per-event messages would pile up behind each other.
 - **The Master's reply** (commands plus a short line) is carried out at
@@ -235,9 +235,9 @@ under a new id.
 - **The Master's questions:** `ask:"question"`. The command is what marks a
   truth-channel question, not its wording. The bridge speaks the prelude,
   then the question, and shows it on screen. The participant answers aloud
-  or types it within *Answer window for the Master's questions* (30 s by
+  or types it within *Your time to answer a question* (15 s by
   default). With no answer in time the Master is told (`no answer to "…" in
-  30 s`); nothing stops.
+  15 s`); nothing stops.
   - Only while RUNNING, and not while a check-in or another question is open
     (the Master's log then says "ask refused (…)").
   - A scheduled check-in waits until an open question is answered or has run
@@ -261,7 +261,7 @@ under a new id.
   truth: 04:01 check-in | 04:03 check-in answered in 2.1s | 06:10 asked: "Are you okay?" | 06:14 answer (spoken, 4s): "Yes."
   ```
 
-  Other entries: `missed check-in`, `no answer to "…" in 30 s: check-in instead`,
+  Other entries: `missed check-in`, `no answer to "…" in 15 s: check-in instead`,
   `question withdrawn (stopped)`. In the session log (JSONL) they are
   entries of kind `truth`, apart from `heard` and `note`.
 
@@ -435,7 +435,7 @@ round:punishment | round:praise | round:end
 device:cut                            every level output to zero
 game:Name | next:Name | phase:Name | hint:text | escalate:text
 metronome:90 | metronome:off | countdown:5
-prepare:TONE "line"                   made now, silently, played at once later
+prepare:TONE "line"                   only before the start: made now, says nothing
                                       e.g. prepare:scold "There's the pull."
 voice:name
 ask:"question"                        a truth-channel question (see Check-ins and the truth channel)
@@ -451,6 +451,9 @@ stop:confirm | stop:now
 - **Unknown parts** are ignored and logged. A reply without commands is only shown on screen.
 - **Tones.** The voice has five deliveries: praise, scold, tease, command and neutral. `cold` and `flat` are spoken like neutral, `playful` like tease.
 - **Pulses.** See *The Master hosts*: strength, length and gap are each output's limits; the brief states them.
+- **What Diara hears.** Only `speak`/`tts` lines, cards and questions are said. If a reply during play holds only `prepare:` lines, the bridge says the one that fits its tone and tells the Master to use `speak`. After three replies in a row with nothing said, the Master's log says so. Every line is logged with what became of it (`voice`: played, cut off, failed and why, skipped, stopped); the Master hears about its own lost lines.
+- **Opening early.** B2 may come before the Master has answered the brief. The session opens at once; the first decision is asked when that answer is in, and only its silent parts (prelude, voice, prepared lines) are used.
+- **Count-in and metronome.** The count ends with a spoken "Zero", and the grade runs from the count that was heard. A rhythm game's beats are the ticks that were heard. `metronome:N` during it replaces the sound (never a second metronome) and never changes the grade; the game's own tempo again is ignored.
 - **Late answers.** Answers count within `decision_timeout_s` (10 s). After that the default has already applied, the late answer is not carried out, and the Master's next log says "your reply to … came too late".
 
 ## Dry run

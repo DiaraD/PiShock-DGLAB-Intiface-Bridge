@@ -80,7 +80,7 @@ class SessionConfig:
     checkin_max_s: float = 180.0
     checkin_window_s: float = 20.0
     checkin_max_defer_s: float = 30.0
-    truth_window_s: float = 30.0      # ask: how long the participant has to answer before a check-in replaces it
+    truth_window_s: float = 15.0      # ask: how long the participant has to answer before a check-in replaces it
     valid_press_max_s: float = 3.0
     pull_burst: tuple[int, float] = (3, 5.0)
     b2_burst: tuple[int, float] = (0, 10.0)   # off (Diara, 2026-12-19): B2 is play; B1 stops or pauses
@@ -106,7 +106,7 @@ class SessionConfig:
     master_max_tokens: int = 1500     # the Master's longest answer (thinking counts); the model stops there
     display: str = "auto"             # Session Display: auto | window | off | 1, 2, ... (full screen on that screen)
     master_thinking: bool = False     # let the Master think before answering (slow; off: asks the server not to)
-    update_every_s: float = 30.0      # also send the Master what happened when it has been quiet this long (0 = off)
+    update_every_s: float = 10.0      # also send the Master what happened when it has been quiet this long (0 = off)
     civet_cut: bool = True
 
     # Words typed into the chat
@@ -121,6 +121,7 @@ class SessionConfig:
     heard_max_chars: int = 200
 
     # Speech: the Master's lines and the bridge's own out-of-character lines
+    silent_replies_note: int = 3       # this many replies in a row with nothing to say aloud: tell the Master
     speak_max_words: int = 20          # longer speak lines are only shown (tts is always spoken)
     prepare_max: int = 8               # prepare: lines made per reply (each costs the voice model time)
     checkin_line: str = "Check-in. Press two."   # the bridge's own words at every check-in, after the prelude

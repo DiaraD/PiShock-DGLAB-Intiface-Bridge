@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — after the first hosted session (log 2026-12-21, Diara's feedback)
+
+- **Fix: most of the Master's lines were never said.** It put nearly all its praise and scolding into `prepare:`, which makes a line but says nothing. A reply during play that only has prepared lines now has the fitting one said, and the brief tells the Master to use `speak`. After three silent replies in a row its log says so.
+- **Every spoken line is logged with what became of it** (played, cut off, failed and why, skipped, stopped). The Session page shows the last one; the Master hears when a line of its own was lost.
+- **Fix: a count-in cut off lines.** Lines asked for during a countdown are now said right after it. Pressing B2 before the rules are read out skips the rest of them instead of letting them run into the game.
+- **Fix: Zero's voice, screen and grade disagreed.** The voice stopped at "One", and the screen showed another number (the game's time left). The voice now says "Zero", the screen shows the same count, and the grade runs from the count that was heard.
+- **Fix: the first answer came twice.** B2 pressed before the Master had answered the brief queued a second answer behind the first: one was applied as if unasked, the other came too late. The first decision now waits for the brief's answer.
+- **Fix: `metronome:60` during Metronome or OddBeats restarted the ticks out of step with the grade.** The game's own tempo again is ignored; another tempo replaces the sound only.
+- **Rules in plain words** for all twelve games: what to do, with which button, how you pass. All short enough to be read out.
+- **Session page:** Outputs and Rules come before the checklist, and the Rules labels are no longer cut off. New defaults: 15 s to answer a question, the Master updated every 10 s (Diara's tested values; saved settings are kept).
+
 ## Unreleased — the Master hosts (Diara's decisions and the Master's answers, 2026-12-20)
 
 - **The 30-minute template is gone.** The Master hosts every game; nothing starts by itself, and a silent Master is noted after 5 minutes. Diara sets the length on the Session page (0 = no limit). The old games stay available by name.

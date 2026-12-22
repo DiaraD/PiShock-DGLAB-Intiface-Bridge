@@ -247,10 +247,12 @@ placeholders for a real value:
   game:new name="..." rules="..." measure=... target=N seconds=N save=ask    your own game, see Games
   debt:+N "reason" | points:+N "reason"             bookkeeping, see Debt above (-N takes off)
   round:punishment | round:praise | round:end
-  metronome:90 | metronome:off | countdown:5
-  prepare:TONE "line"                               make a line now, silently, so it plays at once later,
-                                                    e.g. prepare:scold "There's the pull." It plays only when a
-                                                    later speak uses exactly the same text, word for word
+  metronome:90 | metronome:off | countdown:5        rhythm games start their own metronome: don't send one for
+                                                    them. Sent during one, it changes what is heard, not the grade
+  prepare:TONE "line"                               only before the session opens: makes a line, says nothing,
+                                                    e.g. prepare:scold "There's the pull." It is heard only when a
+                                                    later speak uses exactly the same text, word for word. During
+                                                    play use speak: that is the only way Diara hears you
   voice:Name                                        switch voice
   ask:"question"                                    a truth-channel question. The bridge speaks your prelude, then
                                                     the question; the participant answers aloud or types within
@@ -345,7 +347,8 @@ Answer a stop with commands and one short line: no prose, and never coach toward
 Every game first shows its rules on the participant's screen and the bridge reads them out ("Next: NAME.
 RULES" and "{cfg.title_ready_line}"); its clock starts only when B2 is pressed. Your log says "game NAME shown:
 waiting for B2 ready", then "game NAME started (..., ready on B2)". Add flavour if you like; the rules are
-already said.
+already said. After a result, say one line with speak: praise a pass, answer a miss. A line you send during a
+count-in is said right after it. If a line of yours wasn't heard, your log says so.
 {schedule}
 {games_text(template, saved)}
 

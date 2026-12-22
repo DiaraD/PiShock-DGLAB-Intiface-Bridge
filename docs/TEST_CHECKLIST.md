@@ -112,3 +112,11 @@ Everything below has passed the automated tests with stand-in devices. None of i
 ## What to send back
 
 For anything that failed: what you did, what happened, and the matching lines from the Activity log (*Copy* button, or `bridge.log` via *Settings → Open folder*). The log never contains your API key or token.
+
+### After the first hosted session (Round 1, about 10 minutes)
+
+- [ ] Start, then press B2 at once: the session opens, and the Master's first line comes a few seconds later, once.
+- [ ] After a game, the Master says something about the result. **Report** if a line shows on the screen but isn't heard, with what the Session page says after *Voice:*.
+- [ ] Zero: the voice counts to "Zero", the screen shows the same number, and a press on "Zero" passes.
+- [ ] Press B2 while the rules are still being read: they stop, and the game starts.
+- [ ] Session page during a session: outputs and limits are above the checklist, and every Rules label is readable.

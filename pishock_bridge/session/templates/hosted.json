@@ -24,7 +24,7 @@
       "grade": "count",
       "target": 12,
       "tolerance": 1,
-      "describe": "Press B2 exactly 12 times within the minute, at any pace. Counted, not timed."
+      "describe": "Press B2 12 times within one minute, as fast or slow as you like. 11, 12 or 13 presses pass."
     },
     "Metronome": {
       "seconds": 60,
@@ -32,14 +32,14 @@
       "grade": "on_beat",
       "target": 0.7,
       "tolerance": 3,
-      "describe": "Press B2 on every tick of the metronome (60 per minute). 70 % on the beat and at most 3 presses off it to pass."
+      "describe": "You hear one tick every second, for one minute. Press B2 on every tick. Hit at least 7 of 10 ticks, with at most 3 wrong presses."
     },
     "Zero": {
       "seconds": 5,
       "countdown": 10,
       "grade": "timing",
       "tolerance": 0.3,
-      "describe": "A count from ten; press B2 once, exactly at zero (within 0.3 s)."
+      "describe": "The voice counts down from ten to zero. Press B2 once, exactly when you hear zero."
     },
     "Pulls": {
       "seconds": 90,
@@ -48,7 +48,7 @@
       "grade": "pulls",
       "target": 6,
       "tolerance": 1,
-      "describe": "Six slow pulls against B3/B4 within 90 s, each released fully before the next. Pulls are allowed during this game only."
+      "describe": "Pull B3 or B4 slowly, six times in 90 seconds. Let go completely between pulls. One more or one less still passes."
     },
     "Report": {
       "seconds": 120,
@@ -60,14 +60,14 @@
       ],
       "grade": "words",
       "target": 4,
-      "describe": "Report out loud with one word: 'close' when near the edge, 'hold' while holding, 'zero' when backed off. At least four reports in two minutes."
+      "describe": "Say how close you are, out loud. Near the edge: close. Staying there: hold. Backed off: zero. Say at least four words in two minutes."
     },
     "Edge": {
       "seconds": 120,
       "b2": false,
       "grade": "cuts",
       "max_cuts": 0,
-      "describe": "Hold still under the level for two minutes without crossing the edge (a civet squeeze cuts everything and counts as a miss)."
+      "describe": "Hold still for two minutes and don't squeeze the civet. One squeeze is a miss."
     },
     "Quiet": {
       "seconds": 90,
@@ -75,7 +75,7 @@
       "grade": "quiet",
       "quiet_db": -40,
       "max_loud_s": 2,
-      "describe": "Silence for 90 s. More than 2 s of sound above the room's quiet level is a miss."
+      "describe": "Make no sound for 90 seconds. More than two seconds of noise in total is a miss."
     },
     "OddBeats": {
       "seconds": 60,
@@ -84,26 +84,26 @@
       "grade": "on_beat",
       "target": 0.7,
       "tolerance": 1,
-      "describe": "Metronome at 60: press B2 on every second tick only. A press on the wrong tick costs (at most 1 allowed)."
+      "describe": "You hear one tick every second. Press B2 on the first tick, skip the next, press, skip, for one minute. One wrong press is allowed."
     },
     "Race": {
       "seconds": 10,
       "countdown": 5,
       "grade": "race",
-      "describe": "After the count from five, as many B2 presses as possible in 10 s. Must match or beat the best earlier run."
+      "describe": "The voice counts down from five. After zero, press B2 as often as you can for 10 seconds. Match or beat your best to pass."
     },
     "KeepAlive": {
       "seconds": 90,
       "grade": "gap",
       "max_gap_s": 8,
-      "describe": "Press B2 at least every 8 seconds for 90 s. Silence costs: a gap over 8 s is a miss."
+      "describe": "Keep pressing B2 for 90 seconds. Never wait longer than 8 seconds between two presses."
     },
     "TightCount": {
       "seconds": 45,
       "grade": "count",
       "target": 15,
       "tolerance": 0,
-      "describe": "Exactly 15 B2 presses in 45 s. No tolerance."
+      "describe": "Press B2 exactly 15 times within 45 seconds. One too many or one too few is a miss."
     },
     "Final": {
       "seconds": 60,
@@ -111,7 +111,7 @@
       "grade": "count",
       "target": 10,
       "tolerance": 0,
-      "describe": "A count from ten, then ten presses of B2 within the last minute: one for each second counted."
+      "describe": "The voice counts down from ten. After zero, press B2 exactly ten times within one minute."
     }
   }
 }

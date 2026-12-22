@@ -44,7 +44,7 @@ from typing import Callable
 from . import wire
 from .cards import NEEDS_MIC, Card, CheckRun, parse_check, short
 from .actions import (Alert, AskConductor, Countdown, Cue, Event, GameNote, Light, Metronome, Pattern, Post,
-                      Prepare, Pulse, Say, SetLevel, StopAll, Voice)
+                      Prepare, Pulse, Say, SetLevel, SkipSpeech, StopAll, Voice)
 from .commands import Command, parse_reply
 from .config import SessionConfig
 from .games import GameRun, GameSpec, custom_spec
@@ -161,6 +161,9 @@ class StateCore:
         self.last_reply_at = self.clock()
         self.silent_noted_at = -math.inf
         self.limits_now = False                         # send a "Limits now" block with the next message
+        self.brief_pending = False                      # the Master is still answering the brief (runner)
+        self.start_owed = False                         # opened meanwhile: the first decision waits for that
+        self.silent_replies = 0                         # replies in a row with nothing said aloud
 
     # ------------------------------------------------------------ helpers
     def now(self) -> float:
@@ -360,7 +363,32 @@ class StateCore:
         if not self.mic_confirmed:
             actions.append(Say(self.cfg.mic_not_ok_line, "neutral", ooc=True))   # never "speak" into a dead mic
         actions += self._phase_tick(announce=False)
+        if self.brief_pending:
+            # B2 came before the Master had answered the brief (2026-12-21: 7 s after Start). Asking now queued a
+            # second answer behind the first: one arrived as if unasked, the other too late. Ask once it is done.
+            self.start_owed = True
+            self.note("the Master is still reading the brief: its first decision follows")
+            return actions
         return actions + self.ask("phase", "DECIDE start")
+
+    def _on_brief_reply(self, data: dict) -> list:
+        """The answer to the brief (or none). Before the session opens it is applied as usual; if the session
+        opened meanwhile, only its silent parts (prelude, voice, prepared lines) count: it was written for a
+        session that hadn't begun."""
+        self.brief_pending = False
+        owed, self.start_owed = self.start_owed, False
+        text = data.get("text") or ""
+        actions: list = []
+        if text and self.state is not State.ENDED:
+            cmd = parse_reply(text)
+            self.last_reply_at = self.now()
+            self.log.write("reply", decision="brief", text=text[:1000], unknown=cmd.unknown)
+            if self.opened_at is not None:
+                cmd = Command(prepare=cmd.prepare, voice=cmd.voice, prelude=cmd.prelude)
+            actions += self.apply(cmd, silent=True)
+        if owed and self.state is State.RUNNING:
+            actions += self.ask("phase", "DECIDE start")
+        return actions
 
     def resume(self, text: str) -> list:
         if self.state not in (State.STOPPED, State.PAUSED):
@@ -490,7 +518,8 @@ class StateCore:
         self.note(f"game {spec.name} shown ({source}): waiting for B2 ready")
         rules = (f"Next: {spec.name}. {spec.describe}" if len(spec.describe.split()) <= 30
                  else f"Next: {spec.name}. The rules are on the screen.")
-        return actions + [Say(rules, "neutral", ooc=True), Say(self.cfg.title_ready_line, "neutral", ooc=True),
+        return actions + [Say(rules, "neutral", ooc=True, tag="title"),
+                          Say(self.cfg.title_ready_line, "neutral", ooc=True, tag="title"),
                           Post(f"[bridge] Next game: {spec.name} ({spec.seconds:g} s). {spec.describe} "
                                "Press B2 when ready.")]
 
@@ -498,7 +527,9 @@ class StateCore:
         title, self.title = self.title, None
         if title is None:
             return []
-        return self._begin_game(title["name"], f'{title["source"]}, ready {how}')
+        # Ready before the rules were read out: the rest of them would run into the game and hold up every line
+        # after them.
+        return [SkipSpeech("title")] + self._begin_game(title["name"], f'{title["source"]}, ready {how}')
 
     def _begin_game(self, name: str, source: str) -> list:
         spec = self._game_spec(name)
@@ -521,8 +552,41 @@ class StateCore:
         if spec.countdown:
             actions.append(Countdown(spec.countdown))
         if spec.metronome_bpm:
-            actions.append(Metronome(spec.metronome_bpm, spec.countdown + spec.seconds))
+            # a little longer after a count-in (it may wait for a line); the game's end stops it anyway
+            actions.append(Metronome(spec.metronome_bpm, spec.countdown + spec.seconds + (4 if spec.countdown else 0)))
         return actions
+
+    def _on_countdown(self, data: dict) -> list:
+        """The player: a number of the count-in is being heard. The first one sets the game's clock."""
+        run = self.game_run
+        if run is None or data.get("n") != run.spec.countdown:
+            return []
+        old_end, before = run.ends_at, run.starts_at
+        run.anchor(self.now())
+        if run.ends_at != old_end:
+            if self.game_window_until == old_end:
+                self.game_window_until = run.ends_at
+            for label in ("B3", "B4"):
+                if self.permission.get(label) == old_end:
+                    self.permission[label] = run.ends_at
+            self.log.write("count_in", game=run.spec.name, shift_s=round(run.starts_at - before, 2))
+        return []
+
+    def _on_metronome(self, data: dict) -> list:
+        """The player: a metronome started. A rhythm game's beats are the ticks that are heard."""
+        if self.game_run is not None and data.get("running"):
+            self.game_run.metronome_started(float(data.get("bpm") or 0), self.now() + 0.05)
+        return []
+
+    def _on_voice(self, data: dict) -> list:
+        """What became of a line: played, or why it wasn't heard. The Master hears about its own lost lines, so
+        it never builds on words that never came out."""
+        self.log.write("voice", **{k: data.get(k) for k in ("text", "who", "result", "why", "wait_s")})
+        if data.get("who") == "Master" and data.get("result") in ("cut off", "failed"):
+            why = f": {data['why']}" if data.get("why") else ""
+            self.note(f'your line "{short(str(data.get("text") or ""))}" was not heard in full '
+                      f'({data["result"]}{why})')
+        return []
 
     def _end_game(self, silent: bool = False) -> list:
         run, self.game_run = self.game_run, None
@@ -995,8 +1059,34 @@ class StateCore:
         self.log.write("reply", decision=decision_id, text=text[:1000], unknown=cmd.unknown)
         return self.apply(cmd, unsolicited=decision_id is None)
 
-    def apply(self, cmd: Command, unsolicited: bool = False) -> list:
+    def _spoken_instead(self, cmd: Command) -> None:
+        """A reply during play with prepared lines and nothing to say: say one of them now. On 2026-12-21 the
+        Master put nearly every line of praise and scolding into prepare:, which makes a line but never says
+        it, and Diara heard none of them. The line that fits the reply's tone is taken, else the first."""
+        if cmd.text or cmd.card or cmd.ask or cmd.stop or not cmd.prepare:
+            return
+        fits = [(t, x) for t, x in cmd.prepare if len(x.split()) <= self.cfg.speak_max_words]
+        if not fits:
+            return
+        line = next((p for p in fits if p[0] == (cmd.tone or self.tone)), fits[0])
+        cmd.prepare = [p for p in cmd.prepare if p != line]
+        cmd.text, cmd.line_tone = line[1], line[0]
+        self.note(f'no speak in your reply, so your prepared line was said: "{short(line[1])}" (use speak)')
+
+    def _count_silence(self, cmd: Command) -> None:
+        limit = int(self.cfg.silent_replies_note or 0)
+        if cmd.text or cmd.card or cmd.ask:
+            self.silent_replies = 0
+            return
+        self.silent_replies += 1
+        if limit and self.silent_replies % limit == 0:
+            self.note(f"nothing said aloud in your last {self.silent_replies} replies: Diara hears only speak lines")
+
+    def apply(self, cmd: Command, unsolicited: bool = False, silent: bool = False) -> list:
         actions: list = []
+        if self.state is State.RUNNING and not silent:
+            self._spoken_instead(cmd)
+            self._count_silence(cmd)
         # Toward safety: allowed in every state.
         if cmd.stop == "now":
             return self.stop("the Master stopped the session")
@@ -1080,9 +1170,7 @@ class StateCore:
             self.phase = cmd.phase
             self.note(f"phase -> {cmd.phase}")
         if cmd.metronome:
-            bpm = 0 if cmd.metronome == "off" else float(cmd.metronome)
-            actions.append(Metronome(bpm, 120 if bpm else 0))
-            self.note(f"metronome {cmd.metronome}")
+            actions += self._metronome(0 if cmd.metronome == "off" else float(cmd.metronome))
         if cmd.countdown:
             actions.append(Countdown(cmd.countdown))
         speaks = bool(cmd.text and "no grammar" not in cmd.unknown
@@ -1113,6 +1201,28 @@ class StateCore:
         if cmd.ask:
             actions += self._ask_truth(cmd.ask, cmd.ask_yesno)
         return actions
+
+    def _metronome(self, bpm: float) -> list:
+        """metronome:N. During a rhythm game it replaces the game's ticks (there is only ever one metronome) and
+        ends with the game; the grade stays on the game's own tempo. The game's own tempo again would only
+        restart the ticks out of step with the grade (2026-12-21), so that is left out."""
+        run = self.game_run
+        own = run.spec.metronome_bpm if run is not None else 0
+        if self.title is not None or self.pending_game is not None:
+            name = self.title["name"] if self.title is not None else self.pending_game[0]
+            spec = self._game_spec(name)
+            if bpm and spec is not None and spec.metronome_bpm:
+                self.note(f"metronome ignored: {spec.name} starts its own when it begins")
+                return []
+        if own and bpm == own:
+            self.note(f"metronome ignored: {run.spec.name} is already ticking at {own:g}")
+            return []
+        self.note(f"metronome {bpm:g}" + (f" (heard only: {run.spec.name} is still graded at {own:g})" if own and bpm
+                                          else "") if bpm else "metronome off")
+        seconds = 120.0 if bpm else 0
+        if own and bpm:
+            seconds = max(1.0, run.ends_at - self.now())
+        return [Metronome(bpm, seconds)]
 
     # ------------------------------------------------------------ cards
     def _card_words(self, text: str | None) -> int:
@@ -1359,8 +1469,9 @@ class StateCore:
 
     def _speech(self, cmd: Command) -> list:
         spoken = cmd.force_tts or len(cmd.text.split()) <= self.cfg.speak_max_words
-        self.show_line(cmd.text, self.tone, spoken, "" if spoken else "too long to be spoken: shown here only")
-        return [Say(cmd.text, self.tone)] if spoken else []
+        tone = cmd.line_tone or self.tone
+        self.show_line(cmd.text, tone, spoken, "" if spoken else "too long to be spoken: shown here only")
+        return [Say(cmd.text, tone)] if spoken else []
 
     def _pulse(self, strength: int | None, seconds: float | None = None, target: str | None = None) -> list:
         """A zap inside Diara's limits for that output: anything inside is the Master's to choose; more is capped
@@ -1725,7 +1836,7 @@ class StateCore:
             self.note(f"no reply from you for {minutes:.0f} min: the session is waiting for you (nothing runs "
                       "by itself)")
         if (self.cfg.update_every_s and self.state in (State.RUNNING, State.PAUSED, State.STOPPED)
-                and not self.decisions and now - self.last_ask_at >= self.cfg.update_every_s
+                and not self.decisions and not self.brief_pending and now - self.last_ask_at >= self.cfg.update_every_s
                 and self.log.since(self.marker_t, {"note", "truth"})):
             actions += self.ask("update", "INFO")
         if (self.state is State.STOPPED and self.cfg.alert_url and not self.alerted

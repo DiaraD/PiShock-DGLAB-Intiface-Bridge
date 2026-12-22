@@ -926,7 +926,7 @@ def test_the_end_word_after_a_stop_before_the_start_ends_it():
 
 def test_prepare_is_capped_per_reply_and_says_so():
     core, clock, _ = opened()
-    lines = "\n".join(f'prepare:command "Line {i}."' for i in range(20))
+    lines = 'speak "Go."\n' + "\n".join(f'prepare:command "Line {i}."' for i in range(20))
     actions = core.apply(parse_reply(lines))
     assert [len(a.lines) for a in actions if type(a).__name__ == "Prepare"] == [8]
     assert "prepare: only the first 8 of 20 lines are made" in notes(core)
@@ -987,9 +987,9 @@ def test_games_show_a_live_counter():
     beat.press(1.5)
     assert beat.progress(2.1) == "on the beat 1/3 · off 1"
     zero = GameRun(GameSpec("Zero", 5, grade="timing", countdown=10), 0.0)
-    assert zero.progress(3) == "press once, exactly at zero"
+    assert zero.progress(3) == "count 7" and zero.progress(10) == "zero: now"
     race = GameRun(GameSpec("Race", 10, grade="race", countdown=5), 0.0, best=14)
-    assert race.progress(2) == "starts in 3" and race.progress(6) == "presses 0 · best 14"
+    assert race.progress(2) == "count 3" and race.progress(6) == "presses 0 · best 14"
     gap = GameRun(GameSpec("KeepAlive", 90, grade="gap", max_gap_s=8), 0.0)
     gap.press(4)
     assert gap.progress(10) == "6 s since the last press (at most 8)"

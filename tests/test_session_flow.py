@@ -17,7 +17,7 @@ def test_no_checkins_ever_and_a_missed_answer_stops_nothing():
     assert core.state is State.RUNNING and "check-in" not in truths(core)
     reply(core, 'ask:yesno "Ready?"')
     out = advance(core, clock, core.cfg.truth_window_s + 1)
-    assert truths(core)[-1] == 'no answer to "Ready?" in 30 s' and core.state is State.RUNNING
+    assert truths(core)[-1] == 'no answer to "Ready?" in 15 s' and core.state is State.RUNNING
     assert any(isinstance(a, AskConductor) and a.kind == "truth" for a in out)
 
 

@@ -64,6 +64,7 @@ class Say:
     text: str
     tone: str = "command"
     ooc: bool = False         # the bridge's own out-of-character line (spoken in every state)
+    tag: str = ""             # "title": the rules on a title card, skipped once B2 says ready
 
 
 @dataclass
@@ -75,6 +76,12 @@ class Metronome:
 @dataclass
 class Countdown:
     start: int
+
+
+@dataclass
+class SkipSpeech:
+    """Drop the lines with this tag that are still playing or waiting (nothing else is touched)."""
+    tag: str
 
 
 @dataclass

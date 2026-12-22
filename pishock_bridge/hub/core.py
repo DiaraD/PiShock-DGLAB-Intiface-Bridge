@@ -620,6 +620,10 @@ class Hub:
         audio = self.audio
         return {'stopped': bool(audio is not None and audio.stop_audio())}
 
+    def play_skip(self, ids) -> dict:
+        """Drop these spoken lines (ids from play_speak) if they are still playing or waiting."""
+        return {'skipped': self.audio is not None and self.audio.skip(ids)}
+
     def play_voice(self, name=None) -> dict:
         player = self._player()
         return player.set_voice(name) if name else player.voices()

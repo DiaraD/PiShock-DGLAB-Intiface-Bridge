@@ -76,7 +76,7 @@ play at once (next section). The safety rules never wait on the voice.
 - **Bad take** on the Voice page (or `play.bank` with `action: "reject"`) deletes the take you just heard and
   records a new one.
 - Live lines always go first. Background work waits, at most for the one line being made.
-- At start the bridge prepares the numbers One to Ten (for countdowns) and a few common lines
+- At start the bridge prepares the numbers Zero to Ten (for countdowns) and a few common lines
   (`bank_on_start`).
 
 `play.bank` lists what is ready; *Clear* on the Voice page empties it.
@@ -118,6 +118,8 @@ Master, which decides whether to use it.
   every *n* beats. It keeps its own time, so beats stay even, and ticks play under speech.
 - `play.countdown` counts from up to 10 down to one, every 0.5–5 s. It uses the voice's prepared numbers when
   they're ready, and the *count* cue otherwise. It cuts off a line that is playing, like a cue.
+- `zero: true` also says "Zero" at zero; `wait_s` (0–5) lets a line that is playing finish first. Lines asked for
+  during a countdown are spoken after it: a counted number used to cut them off.
 
 ## Settings
 

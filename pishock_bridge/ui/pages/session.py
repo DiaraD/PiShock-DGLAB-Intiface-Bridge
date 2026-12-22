@@ -107,6 +107,88 @@ class SessionPage(Page):
                    style='Faint.Card.TLabel', fill='x', pady=(S(6), 0))
         self.gap()
 
+        # ------------------------------------------------------------ outputs
+        outs = Card(self.body, 'Outputs', 'Every output the session may drive, with the name the Master uses and '
+                                          'its ceiling. The session never goes above a ceiling.')
+        outs.pack(fill='x')
+        self.output_rows = ttk.Frame(outs.body, style='Card.TFrame')
+        self.output_rows.pack(fill='x')
+        self.gap()
+
+        # ------------------------------------------------------------ rules
+        rules = Card(self.body, 'Rules', 'The safety rules themselves are fixed; these are the numbers around them.')
+        rules.pack(fill='x')
+        saved = app.settings.session or {}
+        grid = ttk.Frame(rules.body, style='Card.TFrame')
+        grid.pack(fill='x')
+        self.rule_vars = {}
+        for row, (key, label, low, high, step, unit, default) in enumerate((
+                ('pulse_intensity', 'Default zap strength', 0, 100, 5, '%', 10),
+                ('pulse_seconds', 'Default zap length', 0.1, 15, 0.1, 's', 0.3),
+                ('debt_threshold', 'Punishment available at debt', 1, 1000, 1, '', 5),
+                ('points_threshold', 'Praise round at points', 1, 1000, 1, '', 10),
+                ('truth_window_s', "Your time to answer a question", 10, 120, 5, 's', 15),
+                ('update_every_s', 'Update the Master every', 0, 300, 5, 's', 10),
+                ('master_max_tokens', 'Longest Master answer', 128, 16384, 128, 'tokens', 1500))):
+            ttk.Label(grid, text=label, style='Card.TLabel', width=32).grid(row=row, column=0, sticky='w', pady=S(3))
+            var = tk.StringVar(value=str(saved.get(key, default)))
+            self.rule_vars[key] = var
+            Stepper(grid, var, low, high, step, unit=unit, width=5,
+                    onchange=lambda *_a, k=key: self._save_rule(k)).grid(row=row, column=1, sticky='w')
+        row = ttk.Frame(rules.body, style='Card.TFrame')
+        row.pack(fill='x', pady=(S(8), 0))
+        ttk.Label(row, text='Debt and points', style='Card.TLabel', width=32).pack(side='left')
+        self.ledger_text = tk.StringVar(value='')
+        ttk.Label(row, textvariable=self.ledger_text, style='Card.TLabel').pack(side='left')
+        ttk.Button(row, text='Reset debt and points', style='Ghost.TButton',
+                   command=self.reset_ledger).pack(side='left', padx=(S(10), 0))
+        self._show_ledger()
+        row = ttk.Frame(rules.body, style='Card.TFrame')
+        row.pack(fill='x', pady=(S(8), 0))
+        ttk.Label(row, text='Your pattern files', style='Card.TLabel', width=32).pack(side='left')
+        from ...session.library import wav_folder_path
+        self.wav_folder = tk.StringVar(value=str(saved.get('wav_folder') or wav_folder_path('')))
+        folder_entry = ttk.Entry(row, textvariable=self.wav_folder, width=40)
+        folder_entry.pack(side='left')
+        folder_entry.bind('<FocusOut>', lambda e: self._save_folder())
+        folder_entry.bind('<Return>', lambda e: self._save_folder())
+        ttk.Button(row, text='Open folder', style='Ghost.TButton',
+                   command=self.open_folder).pack(side='left', padx=(S(8), 0))
+        wrap_label(rules.body, 'Audio files (WAV, MP3, FLAC, OGG) in this folder become e-stim patterns the Master '
+                               'can pick, by file name, next to the standard library.',
+                   style='Faint.Card.TLabel', fill='x', pady=(S(4), 0))
+        row = ttk.Frame(rules.body, style='Card.TFrame')
+        row.pack(fill='x', pady=(S(8), 0))
+        ttk.Label(row, text='Bluetooth adapter holds', style='Card.TLabel', width=32).pack(side='left')
+        self.bt_limit = tk.StringVar(value=str(setup.bluetooth_limit(saved)))
+        Stepper(row, self.bt_limit, 1, 12, 1, unit='devices', width=4,
+                onchange=lambda *_a: self._save_bluetooth_limit()).pack(side='left')
+        wrap_label(rules.body, 'How many Bluetooth devices connect at once; the checklist warns above it. Set it '
+                               'to what the adapter test (cap) held. PiShock uses Wi-Fi and doesn\'t count.',
+                   style='Faint.Card.TLabel', fill='x', pady=(S(4), 0))
+        row = ttk.Frame(rules.body, style='Card.TFrame')
+        row.pack(fill='x', pady=(S(8), 0))
+        ttk.Label(row, text='Spoken safeword', style='Card.TLabel', width=32).pack(side='left')
+        self.safeword = tk.StringVar(value=' '.join(saved.get('spoken_stop_words', ['red'])))
+        entry = ttk.Entry(row, textvariable=self.safeword, width=14)
+        entry.pack(side='left')
+        entry.bind('<FocusOut>', lambda e: self._save_safeword())
+        entry.bind('<Return>', lambda e: self._save_safeword())
+        row = ttk.Frame(rules.body, style='Card.TFrame')
+        row.pack(fill='x', pady=(S(6), 0))
+        ttk.Label(row, text='What is said goes to the Master', style='Card.TLabel', width=32).pack(side='left')
+        self.heard = tk.BooleanVar(value=saved.get('heard_to_master', True))
+        Switch(row, self.heard, command=lambda: self._save(heard_to_master=self.heard.get())).pack(side='left')
+        wrap_label(rules.body, 'Always on, whatever is set here: B1 stops everything at once (B1 twice: a pause '
+                               'instead); the spoken safeword or a stop word typed in the chat stop; losing B1 or '
+                               'B2 pauses. After a stop, your typed sentence with "continue" leads into a pause; '
+                               'from a pause, hold B2 2 s (or say "continue" and press B2). The game that was '
+                               'broken off starts again. There are no check-ins: the Master asks yes/no questions '
+                               'instead. Changes here apply at once, during a session too.',
+                   style='Faint.Card.TLabel', fill='x', pady=(S(10), 0))
+
+        self.gap()
+
         # ------------------------------------------------------------ checklist
         check = Card(self.body, 'Checklist', 'Filled in from what the bridge knows: paired PawPrints, remembered '
                                              'DG-LAB devices, PiShock shockers. B1, B2 and the Master are needed.')
@@ -134,86 +216,6 @@ class SessionPage(Page):
             combo.bind('<<ComboboxSelected>>', lambda e, k=label: self._pick_button(k))
             self.button_vars[label], self.button_combos[label] = var, combo
         self.gap()
-
-        # ------------------------------------------------------------ outputs
-        outs = Card(self.body, 'Outputs', 'Every output the session may drive, with the name the Master uses and '
-                                          'its ceiling. The session never goes above a ceiling.')
-        outs.pack(fill='x')
-        self.output_rows = ttk.Frame(outs.body, style='Card.TFrame')
-        self.output_rows.pack(fill='x')
-        self.gap()
-
-        # ------------------------------------------------------------ rules
-        rules = Card(self.body, 'Rules', 'The safety rules themselves are fixed; these are the numbers around them.')
-        rules.pack(fill='x')
-        saved = app.settings.session or {}
-        grid = ttk.Frame(rules.body, style='Card.TFrame')
-        grid.pack(fill='x')
-        self.rule_vars = {}
-        for row, (key, label, low, high, step, unit, default) in enumerate((
-                ('pulse_intensity', 'Zap when the Master names no strength', 0, 100, 5, '%', 10),
-                ('pulse_seconds', 'Zap when the Master names no length', 0.1, 15, 0.1, 's', 0.3),
-                ('debt_threshold', 'Punishment available at debt', 1, 1000, 1, '', 5),
-                ('points_threshold', 'Praise round at points', 1, 1000, 1, '', 10),
-                ('truth_window_s', "Answer window for the Master's questions", 10, 120, 5, 's', 30),
-                ('update_every_s', 'Tell the Master at least every', 0, 300, 5, 's', 30),
-                ('master_max_tokens', 'The Master answers at most', 128, 16384, 128, 'tokens', 1500))):
-            ttk.Label(grid, text=label, style='Card.TLabel', width=28).grid(row=row, column=0, sticky='w', pady=S(3))
-            var = tk.StringVar(value=str(saved.get(key, default)))
-            self.rule_vars[key] = var
-            Stepper(grid, var, low, high, step, unit=unit, width=5,
-                    onchange=lambda *_a, k=key: self._save_rule(k)).grid(row=row, column=1, sticky='w')
-        row = ttk.Frame(rules.body, style='Card.TFrame')
-        row.pack(fill='x', pady=(S(8), 0))
-        ttk.Label(row, text='Debt and points', style='Card.TLabel', width=28).pack(side='left')
-        self.ledger_text = tk.StringVar(value='')
-        ttk.Label(row, textvariable=self.ledger_text, style='Card.TLabel').pack(side='left')
-        ttk.Button(row, text='Reset debt and points', style='Ghost.TButton',
-                   command=self.reset_ledger).pack(side='left', padx=(S(10), 0))
-        self._show_ledger()
-        row = ttk.Frame(rules.body, style='Card.TFrame')
-        row.pack(fill='x', pady=(S(8), 0))
-        ttk.Label(row, text='Your pattern files', style='Card.TLabel', width=28).pack(side='left')
-        from ...session.library import wav_folder_path
-        self.wav_folder = tk.StringVar(value=str(saved.get('wav_folder') or wav_folder_path('')))
-        folder_entry = ttk.Entry(row, textvariable=self.wav_folder, width=40)
-        folder_entry.pack(side='left')
-        folder_entry.bind('<FocusOut>', lambda e: self._save_folder())
-        folder_entry.bind('<Return>', lambda e: self._save_folder())
-        ttk.Button(row, text='Open folder', style='Ghost.TButton',
-                   command=self.open_folder).pack(side='left', padx=(S(8), 0))
-        wrap_label(rules.body, 'Audio files (WAV, MP3, FLAC, OGG) in this folder become e-stim patterns the Master '
-                               'can pick, by file name, next to the standard library.',
-                   style='Faint.Card.TLabel', fill='x', pady=(S(4), 0))
-        row = ttk.Frame(rules.body, style='Card.TFrame')
-        row.pack(fill='x', pady=(S(8), 0))
-        ttk.Label(row, text='Bluetooth adapter holds', style='Card.TLabel', width=28).pack(side='left')
-        self.bt_limit = tk.StringVar(value=str(setup.bluetooth_limit(saved)))
-        Stepper(row, self.bt_limit, 1, 12, 1, unit='devices', width=4,
-                onchange=lambda *_a: self._save_bluetooth_limit()).pack(side='left')
-        wrap_label(rules.body, 'How many Bluetooth devices connect at once; the checklist warns above it. Set it '
-                               'to what the adapter test (cap) held. PiShock uses Wi-Fi and doesn\'t count.',
-                   style='Faint.Card.TLabel', fill='x', pady=(S(4), 0))
-        row = ttk.Frame(rules.body, style='Card.TFrame')
-        row.pack(fill='x', pady=(S(8), 0))
-        ttk.Label(row, text='Spoken safeword', style='Card.TLabel', width=28).pack(side='left')
-        self.safeword = tk.StringVar(value=' '.join(saved.get('spoken_stop_words', ['red'])))
-        entry = ttk.Entry(row, textvariable=self.safeword, width=14)
-        entry.pack(side='left')
-        entry.bind('<FocusOut>', lambda e: self._save_safeword())
-        entry.bind('<Return>', lambda e: self._save_safeword())
-        row = ttk.Frame(rules.body, style='Card.TFrame')
-        row.pack(fill='x', pady=(S(6), 0))
-        ttk.Label(row, text='What is said goes to the Master', style='Card.TLabel', width=28).pack(side='left')
-        self.heard = tk.BooleanVar(value=saved.get('heard_to_master', True))
-        Switch(row, self.heard, command=lambda: self._save(heard_to_master=self.heard.get())).pack(side='left')
-        wrap_label(rules.body, 'Always on, whatever is set here: B1 stops everything at once (B1 twice: a pause '
-                               'instead); the spoken safeword or a stop word typed in the chat stop; losing B1 or '
-                               'B2 pauses. After a stop, your typed sentence with "continue" leads into a pause; '
-                               'from a pause, hold B2 2 s (or say "continue" and press B2). The game that was '
-                               'broken off starts again. There are no check-ins: the Master asks yes/no questions '
-                               'instead. Changes here apply at once, during a session too.',
-                   style='Faint.Card.TLabel', fill='x', pady=(S(10), 0))
 
         app.on('session', self.on_session)
         self.rescan()
@@ -558,7 +560,7 @@ class SessionPage(Page):
         self.chat_button.configure(state='normal' if snap.get('chat_url') else 'disabled')
         if state == 'NONE':
             self.state_text.set('No session.')
-            self.detail_text.set('Pick a template, check the list below, then Start.')
+            self.detail_text.set('Check the outputs and the checklist below, then Start.')
             self.result_text.set('')
             return
         clock = snap.get('session_s') or 0
@@ -576,7 +578,8 @@ class SessionPage(Page):
         if snap.get('stop_reason'):
             parts.append(f"Stopped: {snap['stop_reason']}")
         if snap.get('game'):
-            parts.append(f"Game {snap['game']} ({snap.get('game_left_s', 0)} s left)")
+            left = snap.get('game_left_s')
+            parts.append(f"Game {snap['game']} (" + (f'{left} s left)' if left is not None else 'count-in)'))
         levels = ', '.join(f'{k} {v} %' for k, v in (snap.get('levels') or {}).items())
         if levels:
             parts.append(f'Levels: {levels}')
@@ -592,6 +595,12 @@ class SessionPage(Page):
         if snap.get('misses'):
             master += f", {snap['misses']} unanswered"
         parts.append(master)
+        voice = snap.get('voice')
+        if voice and voice.get('result') in ('failed', 'cut off'):
+            parts.append(f"Voice: \"{voice['text'][:40]}\" not heard ({voice['result']}"
+                         + (f": {voice['why']}" if voice.get('why') else '') + ')')
+        elif voice:
+            parts.append(f"Voice: last line {voice['result']}")
         if snap.get('error'):
             parts.append(snap['error'])
         self.detail_text.set(' · '.join(parts))

@@ -46,7 +46,8 @@ UNMUTE_TOLERANCE_S = max(0.002, time.get_clock_info("monotonic").resolution)
 SYNTH_TIMEOUT_S = 120.0     # Chatterbox on a CPU is slow
 TICK_UNMUTE_S = 0.12
 NUMBER_WORDS = ("One.", "Two.", "Three.", "Four.", "Five.", "Six.", "Seven.", "Eight.", "Nine.", "Ten.")
-START_BANK = ([(word, "command") for word in NUMBER_WORDS]
+ZERO_WORD = "Zero."
+START_BANK = ([(word, "command") for word in NUMBER_WORDS + (ZERO_WORD,)]
               + [("Check-in. Press two.", "neutral"), ("Good.", "praise"), ("Good. That's the one.", "praise"),
                  ("Again.", "command"), ("Hold.", "command"), ("Hold. Don't let go.", "command"),
                  ("Release.", "command"), ("That's a miss.", "scold"), ("Almost.", "tease")])
@@ -72,6 +73,18 @@ def worker_path() -> Path:
         return stable
     except OSError:
         return bundled
+
+
+def trim_start(samples, rate, keep_s: float = 0.01):
+    """A counted number without the silence before it, so it is heard on its second, not a little after."""
+    loud = np.abs(samples)
+    if loud.ndim > 1:
+        loud = loud.max(axis=1)
+    peak = float(loud.max()) if len(loud) else 0.0
+    if peak <= 0:
+        return samples, rate
+    first = int(np.argmax(loud >= 0.05 * peak))
+    return samples[max(0, first - int(keep_s * rate)):], rate
 
 
 async def _spawn(argv: list[str], env: dict | None = None):
@@ -212,6 +225,10 @@ class Player:
         Lines being prepared in the background carry on (nothing is heard from them)."""
         return self._call(self._stop_audio)
 
+    def skip(self, ids) -> bool:
+        """Drop these lines if they are still playing or waiting; every other line is left alone."""
+        return self._call(self._skip, {int(i) for i in ids})
+
     def reject(self, speech_id: int | None = None) -> dict:
         """Delete the take a line was played with (the last line when no id) and record a new one."""
         if not self._played:
@@ -274,7 +291,11 @@ class Player:
             self._run(self._cancel("_metro_task"))
         return {"running": self.metronome_running}
 
-    def countdown(self, action: str = "start", start=3, interval_s=1.0, voice: bool = True) -> dict:
+    def countdown(self, action: str = "start", start=3, interval_s=1.0, voice: bool = True,
+                  zero: bool = False, wait_s: float = 0.0) -> dict:
+        """Count down. ``zero``: also say "Zero" at zero (else the count just ends one interval after "One").
+        ``wait_s``: let a line that is playing finish first, at most this long. Lines asked for during the count
+        wait until it is over: a number would cut them off."""
         if action not in ("start", "stop"):
             raise ValueError("action must be start or stop")
         if action == "stop":
@@ -285,7 +306,7 @@ class Player:
             raise ValueError("start must be 1..10")
         if not 0.5 <= interval_s <= 5:
             raise ValueError("interval_s must be 0.5..5")
-        self._run(self._countdown_start(start, interval_s, bool(voice)))
+        self._run(self._countdown_start(start, interval_s, bool(voice), bool(zero), max(0.0, min(5.0, float(wait_s)))))
         return {"running": True}
 
     def mic(self, action: str = "state") -> dict:
@@ -411,6 +432,10 @@ class Player:
         self._cues_playing = 0
         self._cue_done = asyncio.Event()
         self._cue_done.set()
+        self._count_over = asyncio.Event()           # no count-in is running: lines may play
+        self._count_over.set()
+        self._skipped: set = set()                   # lines dropped before they were made or played
+        self._speaking_id = None
         self._tts_settled = asyncio.Event()          # the speech worker is ready, or failed to start
         self._active = 0
         self._quiet_at = 0.0
@@ -663,6 +688,10 @@ class Player:
         if epoch != self._epoch:
             self._spoken(speech_id, error="stopped")
             return
+        if speech_id in self._skipped:
+            self._skipped.discard(speech_id)
+            self._spoken(speech_id, error="skipped")
+            return
         self._played[speech_id] = (key, Path(path).name, text, tone_name, voice)
         while len(self._played) > 200:
             self._played.popitem(last=False)
@@ -691,6 +720,19 @@ class Player:
             self._note(f"Audio: could not prepare {text!r} ({type(exc).__name__}: {exc})"[:300], "warn")
 
     # ------------------------------------------------------------ output and mute
+    def _skip(self, ids: set) -> None:
+        if self._speaking_id in ids:
+            self._skipped.add(self._speaking_id)
+            self._interrupt.set()
+        for item in [i for i in self._live if i[0] in ids]:
+            self._live.remove(item)
+            self._spoken(item[0], error="skipped")
+            ids.discard(item[0])
+        # the rest is being made or waits in the play queue: dropped when its turn comes
+        self._skipped |= ids
+        while len(self._skipped) > 200:
+            self._skipped.pop()
+
     def _stop_audio(self) -> None:
         self._epoch += 1
         dropped = 0
@@ -713,12 +755,19 @@ class Player:
     async def _play_loop(self) -> None:
         while True:
             speech_id, text, tone, voice, cached, samples, rate, epoch = await self._play_q.get()
-            await self._cue_done.wait()                  # never start a line over a cue
+            while not (self._cue_done.is_set() and self._count_over.is_set()):
+                await self._count_over.wait()            # the next number would cut the line off
+                await self._cue_done.wait()              # never start a line over a cue
             if epoch != self._epoch:
                 self._spoken(speech_id, error="stopped")
                 continue
+            if speech_id in self._skipped:
+                self._skipped.discard(speech_id)
+                self._spoken(speech_id, error="skipped")
+                continue
             self._interrupt.clear()
             self._speech_playing = True
+            self._speaking_id = speech_id
             self._safe_publish("play.speaking", {"id": speech_id, "text": text, "tone": tone, "voice": voice,
                                                  "cached": cached})
             interrupted, error = False, None
@@ -736,8 +785,12 @@ class Player:
                 self._note(f"Audio: playback failed ({error})", "warn")
             finally:
                 self._speech_playing = False
+                self._speaking_id = None
                 self._interrupt.clear()
                 self._finish(float(self.cfg.unmute_delay_s))
+            if speech_id in self._skipped:
+                self._skipped.discard(speech_id)
+                error = error or "skipped"
             self._spoken(speech_id, interrupted=interrupted, error=error)
 
     async def _play_cue(self, cue, volume: float = 1.6) -> None:
@@ -824,27 +877,38 @@ class Player:
             self.metronome_running = False
             self._safe_publish("play.metronome", {"running": False, "bpm": bpm, "played": count})
 
-    async def _countdown_start(self, start, interval_s, voice) -> None:
+    async def _countdown_start(self, start, interval_s, voice, zero=False, wait_s=0.0) -> None:
         await self._cancel("_count_task")
-        self._count_task = self._task(self._countdown(start, interval_s, voice))
+        self._count_over.clear()
+        self._count_task = self._task(self._countdown(start, interval_s, voice, zero, wait_s))
+        self._count_task.add_done_callback(self._count_ended)
 
-    async def _countdown(self, start, interval_s, voice) -> None:
-        begin = self.loop.time() + 0.05
+    def _count_ended(self, task) -> None:
+        if self._count_task is task:                     # also when it was cancelled before it ran
+            self._count_over.set()
+
+    async def _countdown(self, start, interval_s, voice, zero=False, wait_s=0.0) -> None:
         try:
-            for step, number in enumerate(range(start, 0, -1)):
+            give_up = self.loop.time() + wait_s
+            while self._speech_playing and self.loop.time() < give_up:
+                await asyncio.sleep(0.02)
+            begin = self.loop.time() + 0.05
+            for step, number in enumerate(range(start, -1 if zero else 0, -1)):
                 await asyncio.sleep(max(0.0, begin + step * interval_s - self.loop.time()))
                 cue, volume, spoken = self.cues["count"], 1.6, False
                 if voice and self.cache is not None:
-                    key, _tone, params, _entry = self._line(NUMBER_WORDS[number - 1], "command", self.voice)
+                    key, _tone, params, _entry = self._line(NUMBER_WORDS[number - 1] if number else ZERO_WORD, "command",
+                                                              self.voice)
                     path = self.cache.pick(key)
                     if path is not None:
                         try:
-                            cue, volume, spoken = self.load_wav(path), params.get("volume", 1.0), True
+                            cue, volume, spoken = trim_start(*self.load_wav(path)), params.get("volume", 1.0), True
                         except Exception:
                             pass
                 self._safe_publish("play.countdown", {"n": number, "spoken": spoken})
                 self._task(self._play_cue(cue, volume=volume))
-            await asyncio.sleep(interval_s)
+            if not zero:
+                await asyncio.sleep(interval_s)
             self._safe_publish("play.countdown", {"done": True})
         except asyncio.CancelledError:
             self._safe_publish("play.countdown", {"done": False, "stopped": True})
