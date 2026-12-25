@@ -43,6 +43,8 @@ from .paths import voice_home
 READY_TIMEOUT_S = 600.0     # first model load can be slow (and may download)
 # How close to the quiet time counts as "over": one tick of the clock the event loop uses (15.6 ms on Windows).
 UNMUTE_TOLERANCE_S = max(0.002, time.get_clock_info("monotonic").resolution)
+GOOD_TAKE = 0.45            # a Chatterbox take scored worse than this is recorded again (see cache.take_score)
+MOST_TAKES = 3
 SYNTH_TIMEOUT_S = 120.0     # Chatterbox on a CPU is slow
 TICK_UNMUTE_S = 0.12
 NUMBER_WORDS = ("One.", "Two.", "Three.", "Four.", "Five.", "Six.", "Seven.", "Eight.", "Nine.", "Ten.")
@@ -638,7 +640,7 @@ class Player:
             return Path(reply["path"])
         try:
             samples, rate = self.load_wav(reply["path"])
-            speed = params.get("speed", 1.0) if self.cfg.engine == "kokoro" else 1.0
+            speed = params.get("speed", 1.0) if self.cfg.engine == "kokoro" else 0.8 if tone_name == "soft" else 1.0
             meta["score"] = take_score(samples, rate, text, speed)
         except Exception:
             pass
@@ -703,11 +705,18 @@ class Player:
             self._played.popitem(last=False)
         await self._play_q.put((speech_id, text, tone_name, voice, cached, samples, rate, epoch))
 
+    def _enough(self, key: str, takes: int) -> bool:
+        """Enough takes of a prepared line. Chatterbox sometimes rushes or drags one: then it gets another try."""
+        have = self.cache.takes(key)
+        if have < takes:
+            return False
+        return self.cfg.engine != "chatterbox" or have >= max(MOST_TAKES, takes) or self.cache.best_score(key) <= GOOD_TAKE
+
     async def _prepare_one(self, job, request_id) -> None:
         text, tone, voice, takes = job
         try:
             key, tone_name, params, entry = self._line(text, tone, voice)
-            if self.cache is None or self.cache.takes(key) >= takes:
+            if self.cache is None or self._enough(key, takes):
                 self._prep.popleft()
                 return
             if not self.tts_ready:
@@ -716,7 +725,7 @@ class Player:
                     self._prep.clear()
                     return
             await self._render(key, text, tone_name, params, voice, entry, request_id)
-            if self.cache.takes(key) >= takes:
+            if self._enough(key, takes):
                 self._prep.popleft()
                 self._safe_publish("play.prepared", {"text": text, "tone": tone_name, "voice": voice,
                                                      "takes": self.cache.takes(key), "pending": len(self._prep)})

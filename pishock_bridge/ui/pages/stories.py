@@ -29,6 +29,7 @@ class StoriesPage(Page):
         self.gap()
         self._build_toys()
         self.app.on('session', self.on_session)
+        self.app.on('audio', self.on_audio)
         self.rescan()
 
     # ------------------------------------------------------------ a story
@@ -52,6 +53,14 @@ class StoriesPage(Page):
         self.skip_button.pack(side='left', padx=(S(8), 0))
         self.state_text = tk.StringVar()
         wrap_label(card.body, textvariable=self.state_text, style='Card.TLabel', fill='x', pady=(S(8), 0))
+        row = ttk.Frame(card.body, style='Card.TFrame')
+        row.pack(fill='x', pady=(S(8), 0))
+        self.record_button = ttk.Button(row, text='Record the voice', command=self.record)
+        self.record_button.pack(side='left')
+        self.voice_text = tk.StringVar()
+        ttk.Label(row, textvariable=self.voice_text, style='Card.TLabel').pack(side='left', padx=(S(10), 0))
+        self.voice_note = tk.StringVar()
+        wrap_label(card.body, textvariable=self.voice_note, style='Faint.Card.TLabel', fill='x', pady=(S(4), 0))
         self.check_text = tk.StringVar()
         wrap_label(card.body, textvariable=self.check_text, fill='x', pady=(S(4), 0))
         row = ttk.Frame(card.body, style='Card.TFrame')
@@ -89,8 +98,37 @@ class StoriesPage(Page):
 
     on_show = rescan
 
+    def record(self):
+        try:
+            self.show_voice(self.app.hub.story_voice(self.title.get(), record=True))
+        except Exception as exc:
+            self.app.set_error(f'The voice can\'t be recorded now: {exc}')
+
+    def show_voice(self, state=None):
+        title = self.title.get()
+        try:
+            state = state or self.app.hub.story_voice(title)
+        except Exception:
+            self.voice_text.set('')
+            return
+        total, ready = state['total'], state['ready']
+        name = {'chatterbox': 'Chatterbox', 'kokoro': 'Kokoro'}.get(state.get('engine'), 'No voice')
+        self.voice_text.set(f'{name}: all {total} lines recorded' if ready == total
+                            else f'{name}: {ready} of {total} lines recorded')
+        self.record_button.configure(state='disabled' if ready == total else 'normal')
+        slow = state.get('engine') == 'chatterbox' and state.get('device') == 'cpu' and ready < total
+        self.voice_note.set(
+            'It runs on the processor now, which is slow. Unload the AI model, then switch the engine to Cues only and '
+            'back to Chatterbox on the Voice page.' if slow
+            else '' if ready == total or state.get('tts') else str(state.get('detail') or 'The voice is not ready.'))
+
+    def on_audio(self, topic, _data):
+        if topic in ('play.prepared', 'play.state', 'play.voice'):
+            self.show_voice()
+
     def check(self):
         title = self.title.get()
+        self.show_voice()
         entry = storyplay.notes().get(title, {})
         self.note.set(entry.get('note', ''))
         verdict = {'keep': 'You kept it.', 'change': 'You want it changed.'}.get(entry.get('verdict'), '')

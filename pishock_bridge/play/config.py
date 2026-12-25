@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass, field
 
 ENGINES = ("chatterbox", "kokoro", "none")
-TONES = ("scold", "praise", "command", "tease", "neutral")
+TONES = ("scold", "praise", "command", "tease", "soft", "neutral")
 # Tones the relay may send, mapped onto the table.
 TONE_ALIASES = {"cold": "neutral", "flat": "neutral", "playful": "tease"}
 CUES = ("checkin", "tick", "count", "stop")
@@ -30,6 +30,7 @@ DEFAULT_TONES = {
     "praise":  {"speed": 0.9,  "volume": 0.5, "exaggeration": 0.4, "cfg_weight": 0.5},
     "command": {"speed": 1.0,  "volume": 1.0, "exaggeration": 0.6, "cfg_weight": 0.45},
     "tease":   {"speed": 1.0,  "volume": 1.0, "exaggeration": 0.75, "cfg_weight": 0.35},
+    "soft":    {"speed": 0.85, "volume": 0.6, "exaggeration": 0.35, "cfg_weight": 0.3},      # close and slow
     "neutral": {"speed": 1.0,  "volume": 1.0, "exaggeration": 0.5, "cfg_weight": 0.5},
 }
 LIMITS = {"speed": (0.5, 2.0), "volume": (0.0, 2.0), "exaggeration": (0.0, 2.0), "cfg_weight": (0.0, 1.0)}

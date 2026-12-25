@@ -109,6 +109,10 @@ class VoiceCache:
         with self.lock:
             return len(self.entries.get(key, ()))
 
+    def best_score(self, key: str) -> float:
+        with self.lock:
+            return min((t.get("score", 0.0) for t in self.entries.get(key, ())), default=0.0)
+
     def pick(self, key: str, mode: str = "best") -> Path | None:
         """The best take of this line (lowest score). mode "vary": any take, not the one played last."""
         with self.lock:

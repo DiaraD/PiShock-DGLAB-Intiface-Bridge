@@ -56,6 +56,7 @@ class LiveRun:
         self._speaking: dict[int, float] = {}               # id -> when it began
         self._level: deque = deque(maxlen=3000)             # (time, dB, muted)
         self._heard: list[str] = []
+        self.heard_at: deque = deque(maxlen=200)            # (time, what was heard)
         self._stop = threading.Event()
         self._queue: queue.Queue | None = None
         self.thread: threading.Thread | None = None
@@ -148,6 +149,7 @@ class LiveRun:
         elif topic == "hear.text":
             text = str(data.get("text", ""))
             self._heard.append(text)
+            self.heard_at.append((now, text.lower()))
             if set(text.lower().replace(",", " ").replace(".", " ").split()) & set(self.cfg.spoken_stop_words):
                 self.stop("stopped by the safeword")
 

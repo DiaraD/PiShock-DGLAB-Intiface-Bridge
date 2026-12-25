@@ -1427,3 +1427,23 @@ def test_graphics_memory_readout():
         time.sleep(0.01)
     m.stop()
     assert m.value == (3, 4)
+
+
+@pytest.mark.parametrize("engine, seconds, made", [("chatterbox", [5.5, 2.4], 2), ("chatterbox", [5.5] * 9, 3),
+                                                   ("chatterbox", [2.4], 1), ("kokoro", [5.5], 1)])
+def test_a_prepared_chatterbox_line_that_came_out_wrong_is_made_again(make, engine, seconds, made):
+    lengths, requests = iter(seconds), []
+
+    def respond(proc, line):
+        request = json.loads(line)
+        if request.get("op") == "quit":
+            return
+        requests.append(request)
+        path = os.path.join(proc.arg("--outdir"), f"{request['id']}.wav")
+        sf.write(path, speech_like(next(lengths)), RATE)
+        proc.send({"id": request["id"], "path": path})
+    player, rec, _ = make(tts=lambda: FakeProc(respond=respond), engine=engine)
+    player.prepare([("There's the pull. That's the one.", "tease")], takes=1)
+    assert rec.wait_for(lambda t, d: t == "play.prepared", timeout=5)
+    time.sleep(0.2)
+    assert len(requests) == made

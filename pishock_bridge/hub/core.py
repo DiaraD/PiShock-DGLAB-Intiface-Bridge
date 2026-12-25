@@ -397,6 +397,18 @@ class Hub:
         if isinstance(self.device_test, StoryRun) and self.device_test.running:
             self.device_test.skip = True
 
+    def story_voice(self, title: str, record: bool = False) -> dict:
+        """How many lines of a story are recorded with the voice chosen now; ``record`` makes the missing ones."""
+        from ..session import story
+        from ..session.storyplay import every_line
+        lines = every_line(story.load(title))
+        missing = [i for i in lines if self.play_line_file(i['text'], i['tone']) is None]
+        if record:
+            for start in range(0, len(missing), 100):
+                self.play_prepare(missing[start:start + 100], takes=1)
+        return {'total': len(lines), 'ready': len(lines) - len(missing), **{
+            k: self.play_status().get(k) for k in ('engine', 'device', 'tts', 'detail', 'pending')}}
+
     def story_check(self, title: str) -> dict:
         from ..session import story, toys
         cfg = self.session_config()

@@ -15,6 +15,19 @@ ON_PENIS = ("tip", "base")
 INSIDE_TOYS = ("dildo", "plug", "love balls")
 
 
+# Patterns a story may ask for on any toy; the device families call them differently.
+FEELINGS = {"tide": {"opossum": "Surf Wave"}, "wave": {"opossum": "Undertow", "coyote": "Ripple"},
+            "soothe": {"coyote": "Breathing"}, "rub": {"opossum": "Curve Press", "coyote": "Quick Rub"},
+            "storm": {"opossum": "Aftershock", "coyote": "Rainfall"}}
+
+
+def pattern_for(patterns: dict, family: str, name: str):
+    """(label, key, audio) of a pattern on this device family, or None."""
+    from .library import find_pattern
+    return find_pattern(patterns, family, name) or find_pattern(
+        patterns, family, FEELINGS.get(name.strip().lower(), {}).get(family, ""))
+
+
 def path():
     return models.config_directory() / "toys.json"
 

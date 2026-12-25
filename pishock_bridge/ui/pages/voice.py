@@ -86,7 +86,9 @@ class VoicePage(Page):
         ttk.Entry(test, textvariable=self.test_text, width=36).pack(side='left', fill='x', expand=True)
         self.test_tone = Segmented(test, [(t, t) for t in TONES], 'praise', None, bg=C.surface)
         self.test_tone.pack(side='left', padx=(S(8), 0))
-        ttk.Button(test, text='Speak', command=self.speak).pack(side='left', padx=(S(8), 0))
+        test = ttk.Frame(speech.body, style='Card.TFrame')          # its own row: six tones fill the first
+        test.pack(fill='x', pady=(S(8), 0))
+        ttk.Button(test, text='Speak', command=self.speak).pack(side='left')
         ttk.Button(test, text='Bad take', style='Ghost.TButton', command=self.reject).pack(side='left',
                                                                                          padx=(S(8), 0))
         self.speak_status = tk.StringVar(value='')

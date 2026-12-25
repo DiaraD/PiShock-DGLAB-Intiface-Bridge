@@ -20,11 +20,11 @@ from .live import load_json
 from .ready import POSITIONS, results_path
 
 EVENTS = {  # what a story can wait for -> positions it needs (None: always there)
-    "press": None, "tug": None, "loud": None, "legs": None,
+    "press": None, "tug": None, "loud": None, "legs": None, "said": None,
     "left": ("hands-up",), "right": ("hands-up",), "moved": tuple(POSITIONS), "fidget": ("hands-up", "kneel", "flat"),
 }
 HEADERS = ("title", "about", "needs", "refusal", "refused", "minutes")
-SAID = {"legs": r"\b(leg|thigh|knee)", "left": r"\bleft\b", "right": r"\bright\b", "tug": r"\b(pull|tug)", "press": r"\bpress"}   # what a task must name
+SAID = {"said": r"\b(say|beg|tell)", "legs": r"\b(leg|thigh|knee)", "left": r"\bleft\b", "right": r"\bright\b", "tug": r"\b(pull|tug)", "press": r"\bpress"}   # what a task must name
 WORDS_S = 0.42              # seconds a spoken word takes, for the estimated length
 MAX_CHARS = 340
 ZAP_MARK = re.compile(r"\{\s*zap(?:\s+(\d+))?\s*\}", re.I)
@@ -54,6 +54,7 @@ class Scene:
     most: int = 0                       # played at most this often ...
     then: str = ""                      # ... then this scene instead
     calls: dict = field(default_factory=dict)      # breath: "taunt" and "hurry" -> [Step]
+    words: tuple = ()                   # "listen": the words the event "said" waits for
     idea: str = ""                      # "try:" - an experiment, and what to call it when asking about it
 
     def way_out(self) -> str:
@@ -142,6 +143,10 @@ def zap_marks(text: str) -> list[tuple[float, float]]:
         out.append((min(1.0, (match.start() - before) / total), float(match.group(1) or 30)))
         before += len(match.group(0))
     return out
+
+
+def plain(text: str) -> str:
+    return re.sub(r"[^a-z0-9']+", " ", text.lower()).strip()
 
 
 def slug(name: str) -> str:
@@ -249,7 +254,10 @@ def _step(line: str, number: int, scene: Scene) -> Step | None:
         name, colon, text = rest.partition(":")
         if not colon or not name.strip():
             raise ValueError("write it as \"voice vibe: text\"")
-        return Step(number, "voice", name=name.strip().lower(), text=_line_text(text, verb), tone="tease")
+        name, _space, tone = name.strip().lower().rpartition(" ")
+        if not name or tone not in TONES:
+            name, tone = f"{name} {tone}".strip(), "tease"
+        return Step(number, "voice", name=name, text=_line_text(text, verb), tone=tone)
     if verb == "ask":
         question, bar, answers = rest.lstrip(": ").partition("|")
         if not bar:
@@ -264,13 +272,13 @@ def _step(line: str, number: int, scene: Scene) -> Step | None:
             raise ValueError("write it as \"level vibe 40\"")
         return Step(number, "level", name=name.strip().lower(), number=_number(value, 0, 100, "level"))
     if verb == "climb":
-        found = re.fullmatch(r"(.+?)\s+(?:from\s+)?([\d.]+)\s*%?\s+to\s+([\d.]+)\s*%?\s+in\s+([\d.]+)\s*s?", rest.strip(),
-                             re.I)
+        found = re.fullmatch(r"(.+?)\s+(?:from\s+)?([\d.]+)\s*%?\s+to\s+([\d.]+)\s*%?\s+"
+                             r"(?:in\s+([\d.]+)\s*s?|to\s+the\s+end)", rest.strip(), re.I)
         if not found:
-            raise ValueError("write it as \"climb vibe 20 to 70 in 60\" (the last number is seconds)")
+            raise ValueError("write it as \"climb vibe 20 to 70 in 60\" (seconds) or \"climb vibe 20 to 70 to the end\"")
         step = Step(number, "climb", name=found.group(1).lower(), number=_number(found.group(2), 0, 100, "climb"),
                     number2=_number(found.group(3), 0, 100, "climb"))
-        step.targets = {"seconds": _number(found.group(4), 1, 3600, "climb seconds")}
+        step.more = {"in": _number(found.group(4), 1, 3600, "climb seconds") if found.group(4) else 0}
         return step
     if verb == "pattern":
         name, _space, pattern = rest.strip().partition(" ")
@@ -278,11 +286,12 @@ def _step(line: str, number: int, scene: Scene) -> Step | None:
             raise ValueError("write it as \"pattern estim Tide\"")
         return Step(number, "pattern", name=name.lower(), text=pattern.strip())
     if verb == "zaps":
-        found = re.fullmatch(r"(\d+)(?:\s+at\s+(\d+))?\s+in\s+(\d+)", rest.strip(), re.I)
+        found = re.fullmatch(r"(\d+)(?:\s+at\s+(\d+))?\s+(?:in\s+(\d+)|to\s+the\s+end)", rest.strip(), re.I)
         if not found:
-            raise ValueError("write it as \"zaps 3 at 40 in 60\" (how many, how strong, within how many seconds)")
+            raise ValueError("write it as \"zaps 3 at 40 in 60\" (how many, how strong, within how many seconds), or "
+                             "\"zaps 3 at 40 to the end\"")
         return Step(number, "zaps", number=_number(found.group(1), 1, 50, "zaps"), more={
-            "at": _number(found.group(2) or "30", 1, 100, "zaps"), "in": _number(found.group(3), 1, 1800, "zaps")})
+            "at": _number(found.group(2) or "30", 1, 100, "zaps"), "in": _number(found.group(3), 1, 1800, "zaps") if found.group(3) else 0})
     if verb == "zap":
         return Step(number, "zap", number=_number(rest, 1, 100, "zap") if rest else 30)
     if verb == "punish":
@@ -332,6 +341,25 @@ def _step(line: str, number: int, scene: Scene) -> Step | None:
                         "cap": float(found.group(3) or 1800), "zaps": int(zaps.group(1)) if zaps else 0,
                         "at": float((zaps and zaps.group(2)) or 40),
                         "squirm": float(squirm.group(1) or 40) if squirm else 0})
+    if verb == "recall":
+        found = re.fullmatch(r"(\d+)(?:\s+to\s+(\d+)\s+(?:in\s+(\d+)|to\s+the\s+end))?", rest.strip(), re.I)
+        if not found:
+            raise ValueError("write it as \"recall 60\" or \"recall 60 to 100 in 40\"")
+        low = _number(found.group(1), 0, 100, "recall")
+        return Step(number, "recall", number=low, number2=_number(found.group(2) or str(low), 0, 100, "recall"), more={
+            "in": _number(found.group(3), 1, 3600, "recall seconds") if found.group(3) else 0,
+            "climbs": found.group(2) is not None})
+    if verb == "if":
+        found = re.fullmatch(r"(kept|clean)\s*->\s*(" + NAME + r")\s*[,|]\s*else\s*->\s*(" + NAME + ")", rest.strip(), re.I)
+        if not found:
+            raise ValueError("write it as \"if kept -> scene, else -> scene\" (kept or clean)")
+        return Step(number, "if", name=found.group(1).lower(), targets={"yes": found.group(2).strip().lower(),
+                                                                        "no": found.group(3).strip().lower()})
+    if verb == "listen":
+        scene.words = tuple(w.strip().lower() for w in re.split(r"[,|]", rest.lstrip(": ")) if w.strip())
+        if not scene.words:
+            raise ValueError("write it as \"listen please, more\" (the words that count)")
+        return None
     if verb == "try":
         scene.idea = _line_text(rest.lstrip(": "), verb)[:120].rstrip(".")
         return None
@@ -386,12 +414,12 @@ def _names(story: Story, problems: list) -> None:
             problems.append(f"line {scene.line}: [{scene.name}] is empty")
             continue
         for step in scene.steps[:-1]:
-            if step.verb in ("go", "end", "ask", "mix") or (step.verb == "wait" and "time" in step.targets):
+            if step.verb in ("go", "end", "ask", "mix", "if") or (step.verb == "wait" and "time" in step.targets):
                 problems.append(f"line {step.line}: nothing after this line in [{scene.name}] can ever play")
         last = scene.steps[-1]
         if last.verb == "mix" and not story.ideas():
             problems.append(f"line {last.line}: nothing to mix in: no scene has a try: line")
-        if not (last.verb in ("go", "end", "ask", "mix") or (last.verb == "wait" and "time" in last.targets)):
+        if not (last.verb in ("go", "end", "ask", "mix", "if") or (last.verb == "wait" and "time" in last.targets)):
             problems.append(f"line {last.line}: [{scene.name}] has no way out: finish it with \"-> scene\" or \"end\"")
 
 
@@ -465,17 +493,21 @@ def _walk(story: Story, problems: list, hints: list) -> set:
                 if not re.search(r"\bhold(ing)?\b[^.]*\bbutton", tasks):
                     problems.append(f"{where} waits for held breath, but the task: line doesn't say to hold button two")
                 live = live | {step.name}
+            elif step.verb == "recall":
+                live = live | {"all"}
             elif step.verb in ("level", "climb"):
                 on = step.number if step.verb == "level" else max(step.number, step.number2)
                 live = (live | {step.name}) if on else (frozenset() if step.name == "all" else live - {step.name})
             elif step.verb == "voice" and not live:
                 hints.append(f"{where} the voice as vibration starts from zero: it will use 40")
+            if "said" in events and not scene.words:
+                problems.append(f"{where} waits for \"said\", but no \"listen word, word\" says which words count")
             for event, target in events.items():
                 if not (told or (step.verb == "on" and tasked)):
                     problems.append(f"{where} waits for \"{event}\", but no task: line before it says what to do")
                 elif event in SAID and not re.search(SAID[event], tasks):
                     problems.append(f"{where} waits for \"{event}\", but the task: line doesn't tell him to "
-                                    f"{ {'tug': 'pull', 'legs': 'do anything with his legs', 'press': 'press button two'}.get(event, f'lower his {event} hand') }")
+                                    f"{ {'tug': 'pull', 'legs': 'do anything with his legs', 'said': 'say something', 'press': 'press button two'}.get(event, f'lower his {event} hand') }")
                 needs = EVENTS[event]
                 if needs and position not in needs:
                     problems.append(f"{where} uses \"{event}\", but on one way here Diara isn't in position "
@@ -504,10 +536,9 @@ def _gear(story: Story, cfg, toys: dict, patterns, problems: list, hints: list) 
                 elif step.name != "all" and not toybox.outputs_at(toys, cfg, step.name):
                     problems.append(f"line {step.line}: nothing is set up at \"{step.name}\" (see Toys)")
             if step.verb == "pattern" and patterns:
-                from .library import find_pattern
                 families = {cfg.kinds.get(o.id) for o in toybox.outputs_at(toys, cfg, step.name)}
-                if families and not any(find_pattern(patterns, f, step.text) for f in families):
-                    problems.append(f"line {step.line}: there is no pattern called \"{step.text}\"")
+                if families and not any(toybox.pattern_for(patterns, f, step.text) for f in families):
+                    hints.append(f"line {step.line}: there is no pattern called \"{step.text}\": the one before goes on")
     verbs = {s.verb for scene in story.scenes.values() for s in scene.steps}
     marked = any(ZAP_MARK.search(s.text) for scene in story.scenes.values() for s in scene.steps)
     if (verbs & {"zap", "zaps", "punish"} or marked) and not toybox.outputs_at(toys, cfg, "all", "pulse"):
@@ -569,7 +600,7 @@ def _play(story: Story, dice: random.Random) -> float:
                 following = dice.choice(sorted(here.values()))
                 break
             seconds += took
-            if step.verb == "ask":
+            if step.verb in ("ask", "if"):
                 following = step.targets[dice.choice(("yes", "no"))]
             elif step.verb == "mix":
                 fresh = sorted(set(story.ideas()) - mixed)

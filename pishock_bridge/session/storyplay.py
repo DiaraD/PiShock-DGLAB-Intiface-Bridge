@@ -14,7 +14,6 @@ import time
 from . import story as book
 from . import toys as toybox
 from .ledger import Ledger
-from .library import find_pattern
 from .live import LiveRun, Stopped, angle_gap, load_json, middle, save_json
 from .ready import POSITIONS, results_path, swings
 
@@ -136,6 +135,8 @@ class StoryRun(LiveRun):
         self.began = time.monotonic()
         self.log_lines: list = []
         self.verdict = ""
+        self.kept: dict = {}                            # what ran when Diara pulled B3: {"levels", "patterns"}
+        self.slips = 0                                  # how often a hand came down
         self.last_version: dict[int, str] = {}
         self.mixed: list[str] = []                      # the experiments of this evening
         self.chosen: dict[str, tuple] = {}              # output id -> the pattern the story picked
@@ -167,6 +168,8 @@ class StoryRun(LiveRun):
         if topic == "pawprint.button" and data.get("pressed") and self.state == "playing" \
                 and self._label(data.get("sensor")) == "B3" and "tug" not in self.watch and self.position != "hook":
             self.note("liked", levels={self.cfg.output_name(o): v for o, v in self.levels.items() if v})
+            if any(self.levels.values()):
+                self.kept = {"levels": dict(self.levels), "patterns": dict(self.chosen)}
 
     def _listen(self, now: float) -> None:
         """Note when Diara gets louder: how loud, never what."""
@@ -237,8 +240,7 @@ class StoryRun(LiveRun):
 
     def _prepare_voice(self) -> None:
         """Make every line first, so nothing in the story has to wait for the voice."""
-        lines = [{"text": t, "tone": tone} for t, tone in self.story.lines()]
-        lines += [{"text": self._idea_question(i), "tone": "neutral"} for i in self.story.ideas().values()]
+        lines = every_line(self.story)
         for start in range(0, len(lines), 100):
             self.hub.play_prepare(lines[start:start + 100], takes=1)
 
@@ -252,7 +254,7 @@ class StoryRun(LiveRun):
             now = missing()
             if now != left:
                 left, moved = now, time.monotonic()
-            elif time.monotonic() - moved > 90:
+            elif time.monotonic() - moved > 240:
                 self.note("voice", missing=left)         # the rest is made while playing
                 break
 
@@ -288,10 +290,15 @@ class StoryRun(LiveRun):
             why = "skipped" if self.skip else "refused"
             self.skip, self.free = False, False
             raise Jump(scene.way_out() or "end", why)
+        pulled = max((b for label, b, _h in self.presses[-6:] if label == "B3"), default=-1e9)
         for event, (target, since) in list(self.watch.items()):
+            if event in ("moved", "left", "right") and ("B3" in self._down or now - pulled < 1.5):
+                self.away.clear()                        # pulling the ring moves the hands: that is no slip
+                continue
             if self._happened(event, since, now):
                 self.free = False
                 if event in ("moved", "left", "right"):
+                    self.slips += event == "moved"
                     self.position = ""                   # a new "ready" is needed before it counts again
                 raise Jump(target, event)
 
@@ -314,6 +321,9 @@ class StoryRun(LiveRun):
             return self._loud(since, now)
         if event == "legs":
             return self._squirms(since, now)
+        if event == "said":
+            words = self.story.scenes[self.scene].words
+            return any(t >= since and any(f" {w} " in f" {book.plain(text)} " for w in words) for t, text in self.heard_at)
         if not self.position or now < self.settled:
             return False
         if event == "fidget":
@@ -509,10 +519,20 @@ class StoryRun(LiveRun):
         text = self._version(step)
         self.speak(book.spoken(step, text), step.tone, book.zap_marks(text))
 
-    def _do_task(self, step, _scene) -> None:
+    def _do_task(self, step, scene) -> None:
         text = self._version(step)
         self.task = book.spoken(step, text)
         self.speak(self.task, step.tone, book.zap_marks(text))
+        # What the task asks for counts from now on, also while the next lines are still being said.
+        for later in scene.steps[scene.steps.index(step) + 1:]:
+            if later.verb in ("ready", "ask", "breath", "task"):
+                break
+            if later.verb == "wait" and later.targets:
+                for event, target in later.targets.items():
+                    if event != "time":
+                        self.watch[event] = (target, time.monotonic())
+                self.away.clear()
+                break
 
     def _do_voice(self, step, _scene) -> None:
         outs = self._outputs(step.name)
@@ -543,13 +563,56 @@ class StoryRun(LiveRun):
             self.climbs.pop(output.id, None)
             self._set(output, step.number)
 
-    def _do_climb(self, step, _scene) -> None:
+    def _rest_of(self, scene, step) -> float:
+        """Seconds until this scene ends if nothing happens, with the real length of every recorded line. So a climb
+        "to the end" fits whichever voice speaks."""
+        total = 0.0
+        for later in scene.steps[scene.steps.index(step) + 1:]:
+            if later.verb in ("say", "voice", "task"):
+                options = book.versions(later.text)
+                total += sum(self._length(book.spoken(later, o), later.tone) for o in options) / len(options) + 0.3
+            elif later.verb == "wait":
+                total += (later.number + max(later.number, later.number2)) / 2
+            elif later.verb == "punish":
+                total += 3
+            elif later.verb in ("ready", "breath"):
+                break
+        return max(5.0, total)
+
+    def _do_climb(self, step, scene) -> None:
+        seconds = step.more["in"] or self._rest_of(scene, step)
         for output in self._outputs(step.name):
-            self.climbs[output.id] = (step.number, step.number2, time.monotonic(), step.targets["seconds"] * self.pace)
+            self.climbs[output.id] = (step.number, step.number2, time.monotonic(), seconds * self.pace)
+
+    def _do_recall(self, step, scene) -> None:
+        """Bring back the mix that ran when Diara pulled B3 last: the same patterns, the same balance."""
+        outs = self._outputs("all")
+        levels = self.kept.get("levels") or {o.id: 1 for o in outs}
+        most = max(levels.values()) or 1
+        seconds = (step.more["in"] or self._rest_of(scene, step)) if step.more["climbs"] else 0
+        for output in outs:
+            pattern = (self.kept.get("patterns") or {}).get(output.id)
+            if pattern:
+                try:
+                    self.hub.session_pattern(output.id, *pattern)
+                    self.chosen[output.id] = pattern
+                except Exception as exc:
+                    self.note("pattern failed", why=str(exc)[:80])
+            share = levels.get(output.id, 0) / most
+            self.climbs.pop(output.id, None)
+            if seconds:
+                self.climbs[output.id] = (step.number * share, step.number2 * share, time.monotonic(), seconds * self.pace)
+            else:
+                self._set(output, step.number * share)
+        self.note("recalled", kept=bool(self.kept))
+
+    def _do_if(self, step, _scene) -> str:
+        true = bool(self.kept) if step.name == "kept" else self.slips == 0
+        return step.targets["yes" if true else "no"]
 
     def _do_pattern(self, step, _scene) -> None:
         for output in self._outputs(step.name):
-            found = find_pattern(self.patterns, self.cfg.kinds.get(output.id, ""), step.text)
+            found = toybox.pattern_for(self.patterns, self.cfg.kinds.get(output.id, ""), step.text)
             if found is None:
                 continue
             try:
@@ -563,9 +626,9 @@ class StoryRun(LiveRun):
 
     def _do_zaps(self, step, scene) -> None:
         """Some zaps at moments nobody knows, within the next seconds, as long as this scene lasts."""
-        now = time.monotonic()
+        now, within = time.monotonic(), step.more["in"] or self._rest_of(scene, step)
         for _ in range(int(step.number)):
-            zap = self._order_zap(step.more["at"], now + self.dice.uniform(0.05, 1) * step.more["in"] * self.pace, "surprise")
+            zap = self._order_zap(step.more["at"], now + self.dice.uniform(0.05, 1) * within * self.pace, "surprise")
             zap["scene"] = (scene.name, self.visits.get(scene.name))
 
     def _do_punish(self, step, _scene) -> None:
@@ -606,8 +669,9 @@ class StoryRun(LiveRun):
     def _do_wait(self, step, _scene) -> str:
         extra = {e: t for e, t in step.targets.items() if e != "time"}
         for event, target in extra.items():
-            self.watch[event] = (target, time.monotonic())
-        self.away.clear()
+            if self.watch.get(event, ("",))[0] != target:        # else it counts since the task
+                self.watch[event] = (target, time.monotonic())
+                self.away.clear()
         seconds = self.dice.uniform(step.number, step.number2) if step.number2 else step.number
         self.left_until = time.monotonic() + seconds * self.pace
         self.counting = "" if step.number2 or not step.targets else "wait"     # a surprise shows no clock
@@ -749,10 +813,6 @@ class StoryRun(LiveRun):
         self.note("idea", name=idea, played=played + 1)
         return idea
 
-    @staticmethod
-    def _idea_question(idea: str) -> str:
-        return f"{idea[:1].upper() + idea[1:]}. Do you want that again another time? One press for yes, two presses for no."
-
     def _do_end(self, _step, _scene) -> str:
         return "end"
 
@@ -790,7 +850,7 @@ class StoryRun(LiveRun):
         for scene in self.mixed:
             idea = self.story.ideas()[scene]
             self.task = f"{idea[:1].upper() + idea[1:]}: again?   Yes: 1 press.   No: 2 presses."
-            wanted = self.yes(self._idea_question(idea))
+            wanted = self.yes(idea_question(idea))
             if wanted is not None:
                 note_idea(self.story.title, scene, again="yes" if wanted else "no")
             self.note("again", idea=scene, answer=wanted)
@@ -802,6 +862,16 @@ class StoryRun(LiveRun):
             set_verdict(self.story.title, self.verdict)
             self.speak({"keep": "It stays.", "change": "Write down on the screen what should change.",
                         "remove": "It is gone."}[self.verdict], "neutral")
+
+
+def idea_question(idea: str) -> str:
+    return f"{idea[:1].upper() + idea[1:]}. Do you want that again another time? One press for yes, two presses for no."
+
+
+def every_line(story) -> list[dict]:
+    """All a story says: its own lines and the questions afterwards."""
+    return ([{"text": t, "tone": tone} for t, tone in story.lines()]
+            + [{"text": idea_question(i), "tone": "neutral"} for i in story.ideas().values()])
 
 
 def report() -> str:

@@ -482,3 +482,74 @@ def test_versions_random_waits_and_zaps_that_nobody_can_foresee(play, shub):  # 
     step = book.scenes["start"].steps[2]
     said = [run._version(step) for _ in range(6)]
     assert all(a != b for a, b in zip(said, said[1:]))
+
+
+def test_the_story_brings_back_what_he_liked(play, shub):  # noqa: F811
+    text = ("title: K\n[start]\ntask: Press button two.\nready hands-up\nlevel tip 60\nlevel base 30\npattern tip Tide\nwait 30\n"
+            "level all 0\nif kept -> kept, else -> none\n[none]\nsay: Nothing.\n-> clean\n"
+            "[kept]\nrecall 50 to 100 to the end\nsay soft: Back.\nwait 30\nif clean -> clean, else -> end\n"
+            "[clean]\nvoice vibe soft: Never down.\nend")
+    assert story.check(story.parse(text))["ok"]
+    assert "write it as" in problems(text.replace("recall 50 to 100 to the end", "recall all"))
+    assert ("Never down.", "soft") in story.parse(text).lines()
+    story.keep(text)
+    run = play(title="K")
+    out = {o.name: o.id for o in run.cfg.outputs}
+    assert wait_until(lambda: run.levels.get(out["vibe-b"]) == 30, 20)
+    run.person.angle[1] = run.person.DOWN                  # reaching for the ring moves a hand: no slip
+    run.person.tap(3)
+    assert wait_until(lambda: run.scene == "kept" and run.levels.get(out["vibe-a"], 0) > 60, 20)
+    a, b = run.levels[out["vibe-a"]], run.levels[out["vibe-b"]]
+    assert abs(b * 2 - a) <= 2 and not run.levels.get(out["estim-a"])         # the same mix, stronger
+    assert ended(run) and run.slips == 0 and "Never down." in shub.audio.lines
+    run = play(title="K")
+    assert ended(run) and "none" in [e[1] for e in happened(run, "scene")]
+
+
+def test_a_word_he_says_leads_on(play, shub):  # noqa: F811
+    text = ("title: W\n[start]\ntask: Say please.\nlisten please, yes sir\nwait 60: said -> yes, time -> no\n[yes]\nsay: Good.\nend\n"
+            "[no]\nend")
+    assert story.check(story.parse(text))["ok"]
+    assert "which words count" in problems(text.replace("listen please, yes sir\n", ""))
+    story.keep(text)
+    run = play(title="W")
+    assert wait_until(lambda: run.counting == "wait", 20)
+    shub.bus.publish("hear.text", {"text": "Pleased to meet you.", "confidence": 0.9})
+    time.sleep(0.3)
+    assert run.scene == "start"
+    shub.bus.publish("hear.text", {"text": "Oh, PLEASE!", "confidence": 0.9})
+    assert ended(run) and [e[1] for e in happened(run, "scene")] == ["start", "yes"]
+
+
+def test_a_climb_to_the_end_fits_the_voice(play, shub, monkeypatch):  # noqa: F811
+    story.keep("title: C\n[start]\ntask: Press button two.\nready press\nclimb vibe 10 to 90 to the end\nsay: One.\nwait 4 to 6\n"
+               "say: Two.\nend")
+    run = play(title="C")
+    scene = run.story.scenes["start"]
+    monkeypatch.setattr(run, "_length", lambda text, tone: 10.0)               # a slow voice
+    assert run._rest_of(scene, scene.steps[2]) == pytest.approx(25.6)
+    monkeypatch.setattr(run, "_length", lambda text, tone: 3.0)
+    assert run._rest_of(scene, scene.steps[2]) == pytest.approx(11.6)
+    assert ended(run)
+
+
+def test_recording_a_story_makes_only_what_is_missing(play, shub):  # noqa: F811
+    story.keep(MIXED)
+    asked = []
+    shub.audio = Voice(shub, Person(shub))
+    shub.audio.person.over = True
+    shub.audio.line_file = lambda text, tone: "x.wav" if text == "A." else None
+    shub.audio.prepare = lambda lines, voice=None, takes=None: asked.extend(lines)
+    state = shub.story_voice("M", record=True)
+    assert state["ready"] == 1 and len(asked) == state["total"] - 1
+    assert any("again another time" in line["text"] for line in asked)
+
+
+def test_an_answer_counts_from_the_task_on_not_only_when_he_waits(play, shub):  # noqa: F811
+    story.keep("title: E\n[start]\ntask: Say please, or press button two.\nlisten please\nsay: A long tease.\nwait 6\n"
+               "wait 60: said -> yes, press -> yes, time -> no\n[yes]\nend\n[no]\nend")
+    run = play(title="E")
+    assert wait_until(lambda: "said" in run.watch, 20)
+    assert run.counting == ""                                    # still teasing
+    shub.bus.publish("hear.text", {"text": "please", "confidence": 0.9})
+    assert ended(run) and [e[1] for e in happened(run, "scene")] == ["start", "yes"]

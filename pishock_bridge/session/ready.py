@@ -123,9 +123,8 @@ class GettingReady(PartsRun):
         return out
 
     def slow(self, flow: dict) -> list[str]:
-        gap = GAP_OK * max(self.pace, 0.2)
         return [f"{label} sent only {rate:g} readings a second" if rate < RATE_OK else f"{label} was silent for {gap_s:g} s"
-                for label, (rate, gap_s) in flow.items() if rate < RATE_OK or gap_s > gap]
+                for label, (rate, gap_s) in flow.items() if rate < RATE_OK or gap_s > GAP_OK]
 
     # ------------------------------------------------------------ positions
     def _part_hands_up(self) -> None:

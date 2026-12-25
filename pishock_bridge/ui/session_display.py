@@ -24,6 +24,7 @@ from .theme import F
 TONE_COLOURS = {
     "praise": ("#2fbf71", "#04140b"), "scold": ("#e5484d", "#ffffff"), "command": ("#f5a524", "#1a1000"),
     "tease": ("#f7d046", "#1a1600"), "playful": ("#f7d046", "#1a1600"), "cold": ("#8b8d98", "#0b0b0f"),
+    "soft": ("#8e6bd8", "#ffffff"),
     "flat": ("#8b8d98", "#0b0b0f"), "neutral": ("#f2f2f2", "#111111"), "ooc": ("#3b82f6", "#ffffff"),
 }
 TONE_WORDS = {"ooc": "BRIDGE (OUT OF CHARACTER)"}

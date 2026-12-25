@@ -33,12 +33,12 @@ Lines that start with # are notes.
 | Write | What happens |
 |---|---|
 | `task: text` | Says what to do and keeps it on the screen, large. One plain sentence or two: what, with what, until when. |
-| `say TONE: text` | Says a line. Tones: tease, praise, scold, command, neutral. |
+| `say TONE: text` | Says a line. Tones: tease, praise, scold, command, neutral, and soft: close, slow and quiet. |
 | `say tease: Such a good {zap} toy.` | The zap comes in the middle of the line. `{zap 60}` sets its strength. |
-| `voice vibe: text` | The line is heard and felt as vibration at once. |
+| `voice vibe: text` | The line is heard and felt as vibration at once. `voice vibe soft: text` sets the tone. |
 | `level NAME 40` | Sets a strength, until something changes it. 0 is off. |
-| `climb NAME 20 to 70 in 60` | Grows (or falls) over that many seconds while the scene goes on. |
-| `pattern NAME Tide` | Changes how it feels. |
+| `climb NAME 20 to 70 to the end` | Grows (or falls) until this scene ends, however long the voice takes. `in 60` instead of `to the end` means 60 seconds. Works for `zaps` too. |
+| `pattern NAME Tide` | Changes how it feels. On every toy: Steady, Pulse, Breathing, Heartbeat, Tide, Wave, Soothe, Rub, Storm. |
 | `zap 30` | One zap, now, while the scene goes on. |
 | `zaps 3 at 40 in 60` | Three zaps at moments nobody knows, within the next 60 seconds of this scene. |
 | `punish 50: reason` | A zap that always arrives. The scene waits for it. |
@@ -57,6 +57,9 @@ Lines that start with # are notes.
 | `breath 90 plus 10 per debt up to 240: climb all 40 to 100, zaps 8 at 50, squirm 40` | He pays with held breath: he holds button two for as long as he holds his breath. Only then do the clock, the climb and the zaps run; in between the strength stays. `squirm` zaps moving legs. Paying clears his debt. Letting go to breathe never sets anything off, and no line shames him for it. |
 | `taunt TONE: text` | For `breath`: a line said while he holds. Write as many as you like. |
 | `hurry TONE: text` | For `breath`: a line said while he breathes. |
+| `recall 25 to 100 to the end` | Brings back the mix he pulled the ring for (button three), and lets it grow. `recall 60` holds it. |
+| `if kept -> a, else -> b` | `kept`: he pulled the ring at least once. `clean`: his hands never came down against the rules. |
+| `listen please, yes sir` | The words the event `said` waits for in this scene. |
 | `end` | The story is over: everything goes off, and he says whether he liked it. |
 
 NAME is a place (tip, base, balls, ring, inside), a group (vibe, estim) or all. The bridge knows what sits where.
@@ -74,6 +77,7 @@ NAME is a place (tip, base, balls, ring, inside), a group (vibe, estim) or all. 
 | `press` | A short press of button two, for example "I'm close" | always |
 | `tug` | A pull on the cuffs (button three) | always |
 | `legs` | His legs squirm (button four on the thigh) | always |
+| `said` | He says one of the words after `listen` | always, with the microphone on |
 | `loud` | A moan, or any loud sound | always, with the microphone on |
 
 Positions for `ready`: `hands-up` (lying, a button in each hand), `kneel` (button four on the shin), `flat` (button
