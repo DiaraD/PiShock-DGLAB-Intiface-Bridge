@@ -136,6 +136,7 @@ class StoryRun(LiveRun):
         self.began = time.monotonic()
         self.log_lines: list = []
         self.verdict = ""
+        self.last_version: dict[int, str] = {}
         self.mixed: list[str] = []                      # the experiments of this evening
         self.chosen: dict[str, tuple] = {}              # output id -> the pattern the story picked
         self.no_refusing = False                        # B2 means something else in this scene
@@ -430,8 +431,9 @@ class StoryRun(LiveRun):
                 zap["future"] = None
                 self._zap_answer(zap, ok, str(text), now)
                 continue
-            if zap.get("held") and not self.holding:
-                self.zaps.remove(zap)                    # he breathes: this one doesn't come any more
+            here = (self.scene, self.visits.get(self.scene))
+            if (zap.get("held") and not self.holding) or zap.get("scene", here) != here:
+                self.zaps.remove(zap)                    # he breathes, or the scene is over: it doesn't come any more
                 continue
             output = self._zapper()
             if now < zap["due"] or output is None:
@@ -496,16 +498,26 @@ class StoryRun(LiveRun):
         except Exception:
             return len(text.split()) * book.WORDS_S
 
+    def _version(self, step) -> str:
+        """One of the versions of a line, not the one said last time."""
+        options = book.versions(step.text)
+        fresh = [o for o in options if o != self.last_version.get(step.line)] or options
+        self.last_version[step.line] = text = self.dice.choice(fresh)
+        return text
+
     def _do_say(self, step, _scene) -> None:
-        self.speak(book.spoken(step), step.tone, book.zap_marks(step.text))
+        text = self._version(step)
+        self.speak(book.spoken(step, text), step.tone, book.zap_marks(text))
 
     def _do_task(self, step, _scene) -> None:
-        self.task = book.spoken(step)
-        self.speak(self.task, step.tone, book.zap_marks(step.text))
+        text = self._version(step)
+        self.task = book.spoken(step, text)
+        self.speak(self.task, step.tone, book.zap_marks(text))
 
     def _do_voice(self, step, _scene) -> None:
         outs = self._outputs(step.name)
-        text = book.spoken(step)
+        version = self._version(step)
+        text = book.spoken(step, version)
         path = self.hub.play_line_file(text, step.tone)
         quiet = [o for o in outs if not self.levels.get(o.id)]
         for output in outs if path else ():
@@ -516,7 +528,7 @@ class StoryRun(LiveRun):
         for output in quiet:
             self._set(output, 40)
         try:
-            self.speak(text, step.tone, book.zap_marks(step.text))
+            self.speak(text, step.tone, book.zap_marks(version))
         finally:
             for output in quiet:
                 self._set(output, 0)
@@ -548,6 +560,13 @@ class StoryRun(LiveRun):
 
     def _do_zap(self, step, _scene) -> None:
         self._order_zap(step.number, time.monotonic())
+
+    def _do_zaps(self, step, scene) -> None:
+        """Some zaps at moments nobody knows, within the next seconds, as long as this scene lasts."""
+        now = time.monotonic()
+        for _ in range(int(step.number)):
+            zap = self._order_zap(step.more["at"], now + self.dice.uniform(0.05, 1) * step.more["in"] * self.pace, "surprise")
+            zap["scene"] = (scene.name, self.visits.get(scene.name))
 
     def _do_punish(self, step, _scene) -> None:
         """Always arrives: tried three times, then as e-stim, then as debt."""
@@ -589,11 +608,12 @@ class StoryRun(LiveRun):
         for event, target in extra.items():
             self.watch[event] = (target, time.monotonic())
         self.away.clear()
-        self.left_until = time.monotonic() + step.number * self.pace
-        self.counting = "wait"
+        seconds = self.dice.uniform(step.number, step.number2) if step.number2 else step.number
+        self.left_until = time.monotonic() + seconds * self.pace
+        self.counting = "" if step.number2 or not step.targets else "wait"     # a surprise shows no clock
         self._publish()
         try:
-            self.pump(None, step.number * self.pace)
+            self.pump(None, seconds * self.pace)
         finally:
             self.counting = ""
         for event in extra:
@@ -665,7 +685,7 @@ class StoryRun(LiveRun):
             self.outcome(speech)
 
     def _start_line(self, step):
-        text = book.spoken(step)
+        text = book.spoken(step, self._version(step))
         self.line, self.say_text = {"tone": step.tone, "text": text}, text
         answer = self.hub.play_speak(text, step.tone)
         return answer.get("speech") if isinstance(answer, dict) else None

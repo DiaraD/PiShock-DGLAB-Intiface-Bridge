@@ -40,9 +40,11 @@ Lines that start with # are notes.
 | `climb NAME 20 to 70 in 60` | Grows (or falls) over that many seconds while the scene goes on. |
 | `pattern NAME Tide` | Changes how it feels. |
 | `zap 30` | One zap, now, while the scene goes on. |
+| `zaps 3 at 40 in 60` | Three zaps at moments nobody knows, within the next 60 seconds of this scene. |
 | `punish 50: reason` | A zap that always arrives. The scene waits for it. |
 | `debt 2: reason` | Adds debt. A minus takes some off. |
-| `wait 20` | Nothing new for 20 seconds. |
+| `wait 20` | Nothing new for 20 seconds. `wait 8 to 20` waits a random time in between. |
+| `say tease: One line. \|\| Another one.` | Several versions: each time another one is said. |
 | `wait 20: left -> a, right -> b, time -> c` | Waits for him, up to 20 seconds. |
 | `on moved -> caught` | From here to the end of the scene: whenever this happens, go there at once. |
 | `ask: Question? \| yes -> a, no -> b` | He answers with button two. Yes or no only. `none -> c` is for no answer. |

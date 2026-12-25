@@ -463,3 +463,22 @@ def test_legs_that_squirm_lead_on(play):
     assert not happened(run, "event")
     run.person.legs = 60
     assert ended(run) and [e[1] for e in happened(run, "scene")] == ["start", "caught", "out"]
+
+
+def test_versions_random_waits_and_zaps_that_nobody_can_foresee(play, shub):  # noqa: F811
+    text = ("title: V\n[start]\ntask: Press button two.\nready press\nsay: One. || Two. {zap 40} Three.\nwait 1 to 4\n-> b\n"
+            "[b]\nsay: Now.\nzaps 2 at 60 in 20\nwait 40\n-> c\n[c]\nzaps 5 at 60 in 600\nwait 3\nend")
+    book = story.parse(text)
+    assert story.check(book)["ok"] and {("One.", "tease"), ("Two. Three.", "tease")} <= set(book.lines())
+    assert "write it as" in problems(text.replace("zaps 2 at 60 in 20", "zaps many"))
+    for output in shub.settings.session["outputs"]:
+        output["gap_s"] = 1
+    story.keep(text)
+    run = play(title="V")
+    assert ended(run)
+    surprises = [e for e in happened(run, "zap") if e[3]["how"] == "surprise"]
+    assert len([e for e in surprises if e[1] == "b"]) == 2          # and those of [c] end with their scene
+    assert len(surprises) < 7 and not run.zaps
+    step = book.scenes["start"].steps[2]
+    said = [run._version(step) for _ in range(6)]
+    assert all(a != b for a, b in zip(said, said[1:]))

@@ -105,14 +105,15 @@ class Story:
         return {s.name: s.idea for s in self.scenes.values() if s.idea}
 
     def lines(self) -> list[tuple[str, str]]:
-        """Every line the voice will need: (text, tone), without the zap marks, each once."""
+        """Every line the voice will need: (text, tone), without the zap marks, each once, every version of it."""
         out = []
         for scene in self.scenes.values():
             for step in (*scene.steps, *(c for calls in scene.calls.values() for c in calls)):
                 if step.verb in ("say", "task", "voice", "ask", "taunt", "hurry"):
-                    item = (spoken(step), step.tone)
-                    if item not in out:
-                        out.append(item)
+                    for version in versions(step.text):
+                        item = (spoken(step, version), step.tone)
+                        if item not in out:
+                            out.append(item)
         return out
 
 
@@ -123,8 +124,13 @@ def clean(text: str) -> str:
     return text.strip()
 
 
-def spoken(step: Step) -> str:
-    text = re.sub(r"\s{2,}", " ", ZAP_MARK.sub(" ", step.text)).strip()
+def versions(text: str) -> list[str]:
+    """"One line || another" is two versions: each time one of them is said."""
+    return [part.strip() for part in text.split("||") if part.strip()] or [text]
+
+
+def spoken(step: Step, text: str | None = None) -> str:
+    text = re.sub(r"\s{2,}", " ", ZAP_MARK.sub(" ", versions(step.text)[0] if text is None else text)).strip()
     return text + " One press for yes, two presses for no." if step.verb == "ask" else text
 
 
@@ -210,8 +216,8 @@ def _line_text(text: str, verb: str) -> str:
         raise ValueError(f"{verb} has no text")
     if re.search(r"[{}]", ZAP_MARK.sub("", text)):
         raise ValueError("only {zap} or {zap 60} can stand in braces")
-    if len(text) > MAX_CHARS:
-        raise ValueError(f"{verb} is too long to say in one go ({len(text)} characters, at most {MAX_CHARS}): "
+    if max(len(part) for part in versions(text)) > MAX_CHARS:
+        raise ValueError(f"{verb} is too long to say in one go ({max(map(len, versions(text)))} characters, at most {MAX_CHARS}): "
                          "split it into two lines")
     return text
 
@@ -271,6 +277,12 @@ def _step(line: str, number: int, scene: Scene) -> Step | None:
         if not pattern.strip():
             raise ValueError("write it as \"pattern estim Tide\"")
         return Step(number, "pattern", name=name.lower(), text=pattern.strip())
+    if verb == "zaps":
+        found = re.fullmatch(r"(\d+)(?:\s+at\s+(\d+))?\s+in\s+(\d+)", rest.strip(), re.I)
+        if not found:
+            raise ValueError("write it as \"zaps 3 at 40 in 60\" (how many, how strong, within how many seconds)")
+        return Step(number, "zaps", number=_number(found.group(1), 1, 50, "zaps"), more={
+            "at": _number(found.group(2) or "30", 1, 100, "zaps"), "in": _number(found.group(3), 1, 1800, "zaps")})
     if verb == "zap":
         return Step(number, "zap", number=_number(rest, 1, 100, "zap") if rest else 30)
     if verb == "punish":
@@ -287,7 +299,10 @@ def _step(line: str, number: int, scene: Scene) -> Step | None:
         return Step(number, "ready", name=name)
     if verb == "wait":
         seconds, colon, events = rest.partition(":")
-        step = Step(number, "wait", number=_number(seconds, 0.1, 1800, "wait"))
+        shortest, _to, longest = seconds.lower().partition(" to ")
+        step = Step(number, "wait", number=_number(shortest, 0.1, 1800, "wait"))
+        if _to:
+            step.number2 = _number(longest, step.number, 1800, "wait")
         if colon:
             step.targets = _targets(events, (*EVENTS, "time"))
         return step
@@ -495,7 +510,7 @@ def _gear(story: Story, cfg, toys: dict, patterns, problems: list, hints: list) 
                     problems.append(f"line {step.line}: there is no pattern called \"{step.text}\"")
     verbs = {s.verb for scene in story.scenes.values() for s in scene.steps}
     marked = any(ZAP_MARK.search(s.text) for scene in story.scenes.values() for s in scene.steps)
-    if (verbs & {"zap", "punish"} or marked) and not toybox.outputs_at(toys, cfg, "all", "pulse"):
+    if (verbs & {"zap", "zaps", "punish"} or marked) and not toybox.outputs_at(toys, cfg, "all", "pulse"):
         problems.append("it zaps, but no output is set to Pulse on the Session page")
     if any(s.verb == "breath" for scene in story.scenes.values() for s in scene.steps) and "zap" not in verbs:
         verbs.add("zap")
@@ -541,7 +556,7 @@ def _play(story: Story, dice: random.Random) -> float:
         armed, following = {}, ""
         for step in scene.steps:
             took = len(spoken(step).split()) * WORDS_S + 0.6 if step.verb in ("say", "task", "voice", "ask") else 0
-            took += {"ready": 6, "ask": 3, "punish": 4, "wait": step.number,
+            took += {"ready": 6, "ask": 3, "punish": 4, "wait": max(step.number, step.number2),
                      "breath": min(step.more.get("cap", 0), step.number + 4 * step.number2) * 1.7}.get(step.verb, 0)
             here = dict(armed)
             if step.verb == "on":
