@@ -75,7 +75,7 @@ class StoryDisplay:
         breath = snap.get('counting') == 'breath'
         if breath:
             self.state.configure(text='HOLDING' if snap.get('holding') else 'BREATHE', fg=OK if snap.get('holding') else ALERT)
-        self.foot.configure(text='Hold B1: stop.' if breath else 'Hold B2 two seconds: refuse.   Hold B1: stop.')
+        self.foot.configure(text='B2 three times: I came.   Hold B1: stop.' if breath else 'Hold B2 two seconds: refuse.   B2 three times: I came.   Hold B1: stop.')
         ready = snap.get('counting') == 'ready'
         left = snap.get('left_s')
         self.count.configure(text='PRESS B2' if ready else f'{left // 60}:{left % 60:02d}' if left is not None else '',
@@ -91,7 +91,8 @@ class StoryDisplay:
         bg, fg = TONE_COLOURS.get(line.get('tone'), TONE_COLOURS['neutral'])
         self.line.configure(text='' if same else line.get('text', ''), bg=BG if same or not line.get('text') else bg,
                             fg=fg)
-        self.levels.configure(text='     '.join(f'{k} {v}' for k, v in (snap.get('levels') or {}).items()))
+        self.levels.configure(text='     '.join(f'{k} {v}' for k, v in (snap.get('levels') or {}).items())
+                              + ''.join(f'     {name}: no connection' for name in snap.get('gone') or ()))
 
     def close(self) -> None:
         if not self.closed:

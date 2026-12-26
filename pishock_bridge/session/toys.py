@@ -11,6 +11,7 @@ PLACES = ("not used", "tip", "base", "balls", "inside", "ring", "thigh", "leg", 
           "somewhere else")
 HAND_TOYS = ("magic wand", "onahole", "handy", "dildo", "plug", "love balls", "cage", "cuffs", "hook")
 DEFAULT = {"vibe-a": "tip", "vibe-b": "base", "estim-a": "balls", "estim-b": "ring", "shock": "thigh"}
+STRENGTHS = (40, 50, 60, 70, 80, 90, 100)       # percent of what a story asks for, for vibes and e-stim
 ON_PENIS = ("tip", "base")
 INSIDE_TOYS = ("dildo", "plug", "love balls")
 
@@ -34,7 +35,9 @@ def path():
 
 def load() -> dict:
     data = load_json(path())
-    return {"places": dict(data.get("places") or {}), "today": [t for t in data.get("today") or [] if t in HAND_TOYS]}
+    strength = data.get("strength", 100)
+    return {"places": dict(data.get("places") or {}), "today": [t for t in data.get("today") or [] if t in HAND_TOYS],
+            "strength": strength if strength in STRENGTHS else 100}
 
 
 def save(toys: dict) -> None:

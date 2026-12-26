@@ -126,5 +126,8 @@ For anything that failed: what you did, what happened, and the matching lines fr
 
 - [ ] *Stories → Toys*: set where each output sits; outputs you don't use to *not used*.
 - [ ] *Get ready → Measure all*: follow the voice. Parts you can't do now: hold B2 for two seconds.
+- [ ] PiShock page → *Max shock*: set it, then *Get ready → Zaps that sting → Only this*. The number shown is now what is sent.
+- [ ] In bed, everything connected, no play: roll around for two minutes and look at the DG-LAB page. Nothing should drop.
+- [ ] During *Test round*, press B2 three times: everything goes off and it ends gently.
 - [ ] *Story → Test round → Start*: do what it says, but once let your hands come down when they should stay up.
 - [ ] *Copy the report* and paste it into the chat, with anything that felt off.

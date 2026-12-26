@@ -24,7 +24,11 @@ LOST_WAIT_S = 180.0
 READY_AGAIN_S = 45.0
 ROUGH_LIMIT = 45            # angle units, until the position has been measured
 ROUGH_FIDGET = 12
-LOUD_DB = 10
+LOUD_DB = 14
+QUIET_DB = -55              # a headset that mutes silence reads far lower: then this is the quiet
+CAME_S = 2.5                # three presses of B2 within this time: he came
+CAME_WORDS = ("i came", "i just came", "i have come", "i finished")   # not "I'm coming": nothing goes off in that moment
+RAMP_S = 10.0               # an output that comes back climbs to its level again
 BURST_S = 1.5
 ROUGH_LEGS = 15
 IDLE_S = 180.0              # breath: this long without a hold and nobody seems to be there
@@ -136,6 +140,11 @@ class StoryRun(LiveRun):
         self.log_lines: list = []
         self.verdict = ""
         self.kept: dict = {}                            # what ran when Diara pulled B3: {"levels", "patterns"}
+        self.muted = False                              # finished early in a story that has no scene of its own for it
+        self.finished = False                           # he came, or the story is on its way out
+        self.offline: dict[str, bool] = {}              # output id -> gone right now
+        self.back: dict[str, float] = {}                # output id -> when it came back
+        self.looked = 0.0
         self.slips = 0                                  # how often a hand came down
         self.last_version: dict[int, str] = {}
         self.mixed: list[str] = []                      # the experiments of this evening
@@ -155,7 +164,8 @@ class StoryRun(LiveRun):
                 "error": self.error, "left_s": self._left(), "holding": self.holding,
                 "counting": self.counting, "levels": {self.cfg.output_name(o): v for o, v in self.levels.items() if v},
                 "debt": self.ledger.debt, "position": self.position, "zaps": dict(self.zap_count),
-                "verdict": self.verdict}
+                "verdict": self.verdict,
+                "gone": [o.name for o in self.cfg.outputs if self.offline.get(o.id)]}
 
     def _left(self) -> int | None:
         if self.counting == "breath":
@@ -213,9 +223,13 @@ class StoryRun(LiveRun):
             except Jump as jump:
                 following = jump.scene
                 if jump.why == "lost":
-                    self._come_back(before)
-                    self.visits[scene.name] -= 1
-                    following = scene.name
+                    if self._come_back(before):
+                        self.visits[scene.name] -= 1
+                        following = scene.name
+                    else:
+                        following = self._came("the story ended there")
+                elif jump.why == "came":
+                    following = self._came("came")
                 else:
                     self.hub.play_stop()
                     self.note("event", event=jump.why, to=following)
@@ -275,12 +289,20 @@ class StoryRun(LiveRun):
         self._move_zaps(now)
         if now - self._published >= 0.4:
             self._publish()
+        self._watch_outputs(now)
         if self.state == "playing":
             self._listen(now)
         if not self.free:
             return
+        if self._has_come(now):
+            self.free = False
+            raise Jump(self.scene, "came")
         lost = self._lost(now)
-        if lost:
+        if lost and self.finished:                       # nothing to pause any more: quiet, and the last words go on
+            if any(self.levels.values()) or self.zaps:
+                self.zaps.clear()
+                self._all_zero()
+        elif lost:
             self.free = False
             self.lost_label = lost
             raise Jump(self.scene, "lost")
@@ -301,6 +323,51 @@ class StoryRun(LiveRun):
                     self.slips += event == "moved"
                     self.position = ""                   # a new "ready" is needed before it counts again
                 raise Jump(target, event)
+
+    def _has_come(self, now: float) -> bool:
+        """Three brief presses of B2 in a row, or saying it. Counts once, and not after he was told to come."""
+        if self.finished or self.state not in ("playing", "paused"):
+            return False
+        taps = self.pressed("B2", now - max(CAME_S * self.pace, 0.6))
+        said = any(t >= now - 3 and any(f" {w} " in f" {book.plain(text)} " for w in CAME_WORDS) for t, text in self.heard_at)
+        return len(taps) >= 3 or said
+
+    def _came(self, why: str) -> str:
+        """Everything off at once, and on to how the story ends for that. Without such a scene, a few kind words."""
+        self.finished = True
+        self.hub.play_stop()
+        self.zaps.clear()
+        self._all_zero()
+        self.note("finished early", why=why, scene=self.scene)
+        self.state = "playing"
+        self.muted = not self.story.headers.get("came")
+        if self.story.came:
+            return self.story.came
+        self.speak("That's it. Everything is off. Lie still and breathe.", "soft")
+        self.wait(8)
+        return "end"
+
+    def _watch_outputs(self, now: float) -> None:
+        """An output that drops out is silent; back again it climbs from zero, never straight to where it was."""
+        if now - self.looked < 0.3:
+            return
+        self.looked = now
+        for output in self.cfg.outputs:
+            if output.role != "level" or output.ceiling <= 0 or not output.id.startswith("dglab:"):
+                continue
+            gone = not self.hub.output_connected(output.id)
+            was = self.offline.get(output.id)
+            self.offline[output.id] = gone
+            if gone and was is False:
+                self.note("output lost", output=output.name)
+                self._send(output, 0)
+            elif was and not gone:
+                self.note("output back", output=output.name)
+                self.back[output.id] = now
+            if output.id in self.back and self.levels.get(output.id):
+                self._set(output, self.levels[output.id])
+                if now - self.back[output.id] > RAMP_S:
+                    self.back.pop(output.id)
 
     def _lost(self, now: float) -> str:
         labels = {"B1", "B2"} | set(POSITIONS[self.position][1] if self.position else ())
@@ -366,14 +433,15 @@ class StoryRun(LiveRun):
         fresh = [db for t, db, muted in self._level if t >= max(since, now - 0.6) and not muted]
         if len(recent) < 10 or len(fresh) < 3:
             return False
-        floor = sorted(recent)[len(recent) // 5]
+        floor = max(QUIET_DB, sorted(recent)[len(recent) // 5])
         return sorted(fresh)[len(fresh) // 2] >= floor + LOUD_DB
 
     # ------------------------------------------------------------ strengths
     def _percent(self, output, strength: float) -> int:
-        """A story's 0..100 in Diara's own range for this output."""
+        """A story's 0..100 in Diara's own range for this output, with today's strength."""
         if strength <= 0:
             return 0
+        strength = max(1, strength * self.toys["strength"] / 100)
         ceiling = int(output.ceiling)
         if self.cfg.kinds.get(output.id) == "coyote":
             feel = (self.ready_data.get("estim", {}).get("numbers", {}).get("feel") or {}).get(output.name)
@@ -386,13 +454,26 @@ class StoryRun(LiveRun):
 
     def _zap_percent(self, output, strength: float) -> int:
         ceiling = int(output.ceiling)
-        sting = self.ready_data.get("zaps", {}).get("numbers", {}).get("sting") or self.cfg.pulse_intensity
+        measured = self.ready_data.get("zaps", {}).get("numbers", {})
+        # Numbers from before "real" were cut by the PiShock page without anyone knowing: they mean nothing.
+        sting = (measured.get("sting") if measured.get("real") else 0) or self.cfg.pulse_intensity
         sting = min(int(sting), ceiling)
         return round(sting + (ceiling - sting) * (max(1, min(100, strength)) - 1) / 99)
+
+    def _zap_seconds(self, output) -> float:
+        """As long as the zap that stung when it was measured."""
+        measured = self.ready_data.get("zaps", {}).get("numbers", {})
+        seconds = (measured.get("seconds") if measured.get("real") else 0) or self.cfg.pulse_seconds
+        return min(float(seconds), float(output.max_seconds))
 
     def _set(self, output, strength: float) -> None:
         self.levels[output.id] = round(strength)
         percent = self._percent(output, strength)
+        if output.id in self.back:
+            percent = round(percent * min(1.0, (time.monotonic() - self.back[output.id]) / RAMP_S))
+        self._send(output, 0 if self.muted or self.offline.get(output.id) else percent)
+
+    def _send(self, output, percent: int) -> None:
         if self.sent.get(output.id) == percent:
             return
         try:
@@ -454,8 +535,7 @@ class StoryRun(LiveRun):
             self.last_zap = zap["at"] = now
             percent = self._zap_percent(output, zap["strength"])
             try:
-                zap["future"] = self.hub.session_pulse(output.id, percent, min(float(self.cfg.pulse_seconds),
-                                                                               float(output.max_seconds)))
+                zap["future"] = self.hub.session_pulse(output.id, percent, self._zap_seconds(output))
                 zap["percent"] = percent
                 if zap["future"] is None:
                     self._zap_answer(zap, True, "", now)
@@ -824,18 +904,23 @@ class StoryRun(LiveRun):
         self.speak(self.story.headers.get("refused") or "Refused. That goes on your debt.", "scold")
         self.pump(lambda: "B2" not in self._down, 10.0)
 
-    def _come_back(self, levels: dict) -> None:
+    def _come_back(self, levels: dict) -> bool:
         label, position = self.lost_label, self.position
+        paused = time.monotonic()
         number = {"B1": "one", "B2": "two", "B3": "three", "B4": "four"}[label]
         self._all_zero()
         self.hub.play_stop()
         self.note("button lost", button=label)
         self.state = "paused"
-        self.speak(f"Pause. Button {number} is gone, and everything is off. Bring it back.", "neutral")
+        self.speak(f"Pause. Button {number} is gone, and everything is off. Press and hold it for a few seconds to wake it."
+                   + ("" if label == "B2" else " Or press button two three times if you are done."), "neutral")
         rows = self.readings[label]
-        if not self.pump(lambda: bool(rows) and time.monotonic() - rows[-1][0] < 1.0, LOST_WAIT_S * self.pace):
-            self.stop(f"stopped: button {number} did not come back")
-            raise Stopped
+
+        def here():
+            return bool(rows) and rows[-1][0] > paused and time.monotonic() - rows[-1][0] < 1.0
+        self.pump(lambda: here() or self._has_come(time.monotonic()), LOST_WAIT_S * self.pace)
+        if not here():
+            return False                                 # done, or it stays gone: the story still ends well
         self.state = "playing"
         self.note("button back", button=label)
         if position:
@@ -844,6 +929,7 @@ class StoryRun(LiveRun):
         for key, strength in levels.items():
             if self.cfg.output(key) is not None:
                 self._set(self.cfg.output(key), strength)
+        return True
 
     def _debrief(self) -> None:
         self.state = "debrief"

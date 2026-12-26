@@ -23,7 +23,7 @@ EVENTS = {  # what a story can wait for -> positions it needs (None: always ther
     "press": None, "tug": None, "loud": None, "legs": None, "said": None,
     "left": ("hands-up",), "right": ("hands-up",), "moved": tuple(POSITIONS), "fidget": ("hands-up", "kneel", "flat"),
 }
-HEADERS = ("title", "about", "needs", "refusal", "refused", "minutes")
+HEADERS = ("title", "about", "needs", "refusal", "refused", "minutes", "came")
 SAID = {"said": r"\b(say|beg|tell)", "legs": r"\b(leg|thigh|knee)", "left": r"\bleft\b", "right": r"\bright\b", "tug": r"\b(pull|tug)", "press": r"\bpress"}   # what a task must name
 WORDS_S = 0.42              # seconds a spoken word takes, for the estimated length
 MAX_CHARS = 340
@@ -80,6 +80,11 @@ class Story:
     @property
     def needs(self) -> list[str]:
         return [n.strip().lower() for n in self.headers.get("needs", "").split(",") if n.strip()]
+
+    @property
+    def came(self) -> str:
+        """Where it goes on when Diara finishes early (three presses, or saying it): `came:`, else a scene [down]."""
+        return self.headers.get("came", "").lower() or ("down" if "down" in self.scenes else "")
 
     @property
     def first(self) -> str:
@@ -406,6 +411,8 @@ def _exits(scene: Scene) -> list[tuple[int, str]]:
 
 
 def _names(story: Story, problems: list) -> None:
+    if story.came and story.came not in story.scenes:
+        problems.append(f"line 1: came: there is no scene [{story.came}]")
     for scene in story.scenes.values():
         for line, target in _exits(scene):
             if target != "end" and target not in story.scenes:
@@ -478,6 +485,8 @@ def _walk(story: Story, problems: list, hints: list) -> set:
             go(target, "" if event in ("moved", "left", "right") else pos, on)
         if scene.refuse:
             go(scene.refuse, position, live)
+        if story.came:
+            go(story.came, position, frozenset())
         for step in scene.steps:
             where = f"line {step.line}: [{name}]"
             events = {e: t for e, t in step.targets.items() if e in EVENTS} if step.verb in ("wait", "on") else {}
@@ -546,6 +555,9 @@ def _gear(story: Story, cfg, toys: dict, patterns, problems: list, hints: list) 
     if any(s.verb == "breath" for scene in story.scenes.values() for s in scene.steps) and "zap" not in verbs:
         verbs.add("zap")
     ready = load_json(results_path())
+    zaps = ready.get("zaps", {}).get("numbers", {})
+    if ("zap" in verbs or "zaps" in verbs or "punish" in verbs) and not (zaps.get("real") and zaps.get("sting")):
+        hints.append("\"Zaps that sting\" must be measured (again): until then every zap has your default strength")
     if story.uses_legs():
         if not cfg.buttons.get("B4"):
             problems.append("it notices his legs, but B4 is not set up")

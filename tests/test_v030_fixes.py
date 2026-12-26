@@ -583,6 +583,22 @@ def test_reconnects_space_out_for_a_device_that_is_not_there():
     assert [retry_delay(12, n) for n in (0, 1, 2, 3, 4, 5, 6, 9)] == [12, 12, 12, 24, 48, 96, 120, 120]
 
 
+def test_buttons_that_something_needs_come_back_first():
+    import queue
+    from pishock_bridge.dglab_connection import WAITING_FIRST, DGConnectionManager
+    button, coyote = DGConnectionManager(queue.Queue()), DGConnectionManager(queue.Queue())
+    button.failures = coyote.failures = 6
+    assert button._wait() == 120
+    button.prefer(2)
+    coyote.prefer(1)
+    button.failures = coyote.failures = 6
+    assert (button._wait(), coyote._wait()) == (2.0, 15.0)
+    assert button._my_turn(3) and not coyote._my_turn(20) and coyote._my_turn(61)   # never shut out for good
+    button.prefer(0)
+    coyote.prefer(0)
+    assert coyote._my_turn(1) and button._wait() == 120 and not WAITING_FIRST
+
+
 def test_release_lets_go_and_stays_off_until_reconnect():
     links = []
 

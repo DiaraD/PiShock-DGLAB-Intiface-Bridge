@@ -277,7 +277,7 @@ def test_a_punishment_arrives_even_when_the_pishock_does_not(play, shub):  # noq
 
 def test_strengths_stay_inside_diaras_range(play, shub):  # noqa: F811
     from pishock_bridge.session.live import save_json
-    save_json(ready.results_path(), {"zaps": {"state": "pass", "numbers": {"sting": 12}},
+    save_json(ready.results_path(), {"zaps": {"state": "pass", "numbers": {"sting": 12, "real": True}},
                                      "estim": {"state": "pass", "numbers": {"feel": {"estim-a": {
                                          "felt": 5, "good": 15, "top": 25}}}}})
     story.keep("title: S\n[start]\ntask: Press button two.\nready press\nwait 60\nend")
@@ -553,3 +553,109 @@ def test_an_answer_counts_from_the_task_on_not_only_when_he_waits(play, shub):  
     assert run.counting == ""                                    # still teasing
     shub.bus.publish("hear.text", {"text": "please", "confidence": 0.9})
     assert ended(run) and [e[1] for e in happened(run, "scene")] == ["start", "yes"]
+
+
+LONG = ("title: Q\n{came}[start]\ntask: Press button two.\nready press\nlevel vibe 60\n-> on\n"
+        "[on]\ntask: Keep still.\nwait 60\nend\n[calm]\nsay soft: Well done.\nend")
+
+
+def test_three_presses_end_it_softly_wherever_he_is(play, shub):  # noqa: F811
+    story.keep(LONG.format(came="came: calm\n"))
+    run = play(title="Q")
+    assert wait_until(lambda: run.scene == "on" and run.levels, 20)
+    time.sleep(0.8)
+    run.person.tap(2, 3)
+    assert wait_until(lambda: run.scene == "calm" or not run.running, 10) and not run.levels
+    assert ended(run, 20) and run.error == ""
+    assert [e[1] for e in happened(run, "scene")] == ["start", "on", "calm"] and run.ledger.debt == run.debt_before
+    assert "no scene [calm]" in problems(LONG.format(came="came: calm\n").split("[calm]")[0])
+
+
+def test_a_story_without_a_scene_for_it_still_ends_kindly_when_he_says_it(play, shub):  # noqa: F811
+    story.keep(LONG.format(came=""))
+    run = play(title="Q")
+    assert wait_until(lambda: run.scene == "on" and run.levels, 20)
+    run.heard_at.append((time.monotonic(), "I'm coming"))
+    time.sleep(0.5)
+    assert run.scene == "on" and run.levels                     # nothing goes off in that moment
+    run.heard_at.append((time.monotonic(), "I came."))
+    assert ended(run, 20) and run.error == "" and happened(run, "finished early")
+
+
+def test_a_button_that_never_comes_back_still_gets_an_ending(play, shub, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(storyplay, "LOST_S", 0.5)
+    monkeypatch.setattr(storyplay, "LOST_WAIT_S", 5)
+    story.keep(LONG.format(came="came: calm\n"))
+    run = play(title="Q")
+    assert wait_until(lambda: run.scene == "on" and run.levels, 20)
+    run.person.over = True
+    assert ended(run, 40) and run.error == ""
+    assert [e[1] for e in happened(run, "scene")] == ["start", "on", "calm"]
+
+
+def test_an_output_that_drops_out_is_seen_and_climbs_back(play, shub, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(storyplay, "RAMP_S", 1.5)
+    story.keep(LONG.format(came=""))
+    run = play(title="Q")
+    key = next(o.id for o in run.cfg.outputs if o.name == "vibe-a")
+    assert wait_until(lambda: run.sent.get(key), 20)
+    full = run.sent[key]
+    time.sleep(0.5)
+    shub.dg_status[OPOSSUM_A] = "Disconnected"
+    assert wait_until(lambda: "vibe-a" in run.snapshot()["gone"], 5)
+    assert run.sent[key] == 0 and run.levels[key] == 60
+    shub.dg_status[OPOSSUM_A] = "Connected"
+    assert wait_until(lambda: 0 < run.sent[key] < full, 5)
+    assert wait_until(lambda: run.sent[key] == full, 5) and not run.snapshot()["gone"]
+    assert happened(run, "output lost") and happened(run, "output back")
+
+
+def test_a_zap_is_what_really_arrives(play, shub):  # noqa: F811
+    from pishock_bridge.session.live import save_json
+    for output in shub.settings.session["outputs"]:
+        if output["id"].startswith("pishock:"):
+            output["ceiling"] = 60
+    shub.settings.max_shock_percent = 20
+    assert next(o for o in shub.session_config().outputs if o.name == "shock").ceiling == 20
+    run = play("ready", parts=["zaps"], stings_at=1000)
+    assert ended(run) and "Max shock on the PiShock page (now 20 %)" in run.results["zaps"]["detail"]
+    shub.settings.max_shock_percent = 100
+    story.keep(LONG.format(came=""))
+    save_json(ready.results_path(), {"zaps": {"state": "pass", "numbers": {"sting": 50, "seconds": 4.0}}})
+    run = play(title="Q")
+    shock = next(o for o in run.cfg.outputs if o.name == "shock")
+    assert run._zap_percent(shock, 1) == min(60, run.cfg.pulse_intensity)        # an old measurement means nothing
+    run.ready_data["zaps"]["numbers"]["real"] = True
+    assert run._zap_percent(shock, 1) == 50 and run._zap_seconds(shock) == min(4.0, shock.max_seconds)
+
+
+def test_strength_today_turns_everything_down(play, shub):  # noqa: F811
+    toys.save({**toys.load(), "strength": 50})
+    story.keep(LONG.format(came=""))
+    run = play(title="Q")
+    vibe = next(o for o in run.cfg.outputs if o.name == "vibe-a")
+    assert run._percent(vibe, 100) == round(vibe.ceiling / 2)
+
+
+def test_quiet_noise_is_not_loud(play):
+    run = play()
+    now = time.monotonic()
+    level = [(now - 20 + i * 0.1, -90.0, False) for i in range(190)] + [(now - 0.5 + i * 0.1, -50.0, False) for i in range(5)]
+    run._level = level
+    assert not run._loud(0, now)                                  # a headset that sends silence, then a breath
+    run._level = level[:-5] + [(t, -30.0, False) for t, _db, _m in level[-5:]]
+    assert run._loud(0, now)
+
+
+def test_a_scene_called_down_is_the_ending_and_everything_stays_off(play, shub):  # noqa: F811
+    story.keep(LONG.format(came="").replace("[calm]\n", "[down]\nclimb all 25 to 0 in 12\n"))
+    run = play(title="Q")
+    assert wait_until(lambda: run.scene == "on" and run.levels, 20)
+    time.sleep(0.8)
+    run.person.tap(2, 3)
+    assert wait_until(lambda: run.scene == "down", 10)
+    loudest = 0
+    while run.running:
+        loudest = max([loudest, *run.sent.values()])
+        time.sleep(0.02)
+    assert loudest == 0 and run.error == ""

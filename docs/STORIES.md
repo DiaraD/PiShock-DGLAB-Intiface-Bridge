@@ -13,6 +13,7 @@ mistake with its line number.
     needs: vibe, zap, magic wand
     refusal: 2
     refused: The line said when he refuses.
+    came: his-own-end
 
     [start]
     task: What to do, with what, until when.
@@ -25,7 +26,12 @@ mistake with its line number.
     end
 
 The first scene plays first. Scene names are yours. Every scene ends with `-> scene`, `end`, an `ask`, or a `wait`
-that has `time ->`. `needs`, `about`, `refusal` (debt for a refusal, 1 if left out) and `refused` are optional.
+that has `time ->`. `needs`, `about`, `refusal` (debt for a refusal, 1 if left out), `refused` and `came` are optional.
+
+**Finishing early:** Diara can press B2 three times, or say "I came", at any moment. Everything goes off at once and the
+story goes on at the scene named in `came:`. Write that scene for exactly this: he came without your word. Without
+`came:` it uses a scene called `[down]`, with all toys kept off; without that too, a short kind line ends it.
+
 Lines that start with # are notes.
 
 ## Commands

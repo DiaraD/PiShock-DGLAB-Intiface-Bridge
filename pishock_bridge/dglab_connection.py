@@ -186,6 +186,7 @@ async def connect_paired_windows(address: str):
 # One connection attempt at a time, across every device: parallel attempts from several workers are the
 # hardest thing for a Windows Bluetooth adapter, and a busy adapter drops links it already holds.
 CONNECT_GATE = threading.Lock()
+WAITING_FIRST: set = set()  # managers that go before every other reconnect (B1 and B2 while something runs)
 CONNECT_LIMIT_S = 12.0      # the most one BLE connect may take, service discovery included
 
 
@@ -202,6 +203,16 @@ def _cancelled_from_outside() -> bool:
     call without that is the Windows stack giving up on a connect: a failed attempt, not a reason to stop."""
     task = asyncio.current_task()
     return task is not None and task.cancelling() > 0
+
+
+def link_details(client) -> str:
+    """How Windows 11 set this link up, for the log. "" when it can't be read; never raises."""
+    try:
+        now = client._backend._requester.get_connection_parameters()
+        return (f"link every {now.connection_interval * 1.25:g} ms, latency {now.connection_latency}, given up after "
+                f"{now.link_timeout / 100:g} s")
+    except Exception:
+        return ""
 
 
 async def pair_initial(address: str, scanner=None, client_factory=None, *, bond: bool = True):
@@ -289,6 +300,7 @@ class DGConnectionManager:
         self.connector = connector or reconnect_remembered
         self.pairer = pairer or pair_initial
         self.retry_seconds = retry_seconds
+        self.preferred = 0         # 1: needed right now, retried often; 2: also before every other device
         self.failures = 0          # reconnects that failed in a row: they space out (retry_delay)
         self.output_config = {'enabled': {'A': False, 'B': False},
                               'url': 'ws://127.0.0.1:54817', 'options': None,
@@ -348,6 +360,25 @@ class DGConnectionManager:
         self.actions.put(("pair", candidate))
         self._ensure_running()
 
+    def _wait(self) -> float:
+        """Seconds between two tries."""
+        delay = retry_delay(self.retry_seconds, self.failures)
+        return min(delay, {2: 2.0, 1: 15.0}.get(self.preferred, delay))
+
+    def _my_turn(self, waited: float) -> bool:
+        """B1 and B2 go first, but a button that stays away doesn't keep the rest waiting longer than a minute."""
+        if self.preferred == 2:
+            WAITING_FIRST.add(id(self))
+            return True
+        return not WAITING_FIRST or waited > 60
+
+    def prefer(self, level: int) -> None:
+        self.preferred = level
+        if level < 2:
+            WAITING_FIRST.discard(id(self))
+        if level:
+            self.failures = 0
+
     def reconnect(self):
         self.actions.put(("reconnect", None))
         self._ensure_running()
@@ -380,6 +411,7 @@ class DGConnectionManager:
 
     def shutdown(self):
         self._stop.set()
+        WAITING_FIRST.discard(id(self))
         self.actions.put(("quit", None))
 
     def _thread_main(self):
@@ -571,8 +603,8 @@ class DGConnectionManager:
                     self.events.put(("status", f"{label}: Bluetooth disconnected; " + (
                         "reconnect pending" if self.auto_connect else "press Reconnect to connect it again")))
                 if (current is None and self.remembered is not None and (self.auto_connect or self.once) and
-                        time.monotonic() - attempted >= (0.0 if self.once else
-                                                        retry_delay(self.retry_seconds, self.failures))
+                        time.monotonic() - attempted >= (0.0 if self.once else self._wait())
+                        and self._my_turn(time.monotonic() - attempted)
                         and CONNECT_GATE.acquire(blocking=False)):
                     attempted = time.monotonic()
                     self.events.put(("status", f"Reconnecting {self.remembered.label} without pairing mode…"))
@@ -591,14 +623,18 @@ class DGConnectionManager:
                         self.once = False
                         self.failures = 0
                         self.events.put(("device-status", (active.address, "Connected")))
+                        WAITING_FIRST.discard(id(self))
                         self.events.put(("status", f"Connected: {active.label} using {method}"))
+                        note = link_details(current)
+                        if note:
+                            self.events.put(("status", f"{active.label}: {note}"))
                     except (Exception, asyncio.CancelledError) as exc:
                         if isinstance(exc, asyncio.CancelledError) and _cancelled_from_outside():
                             raise
                         current = None
                         self.once = False
                         self.failures += 1
-                        wait = retry_delay(self.retry_seconds, self.failures)
+                        wait = self._wait()
                         self.events.put(("device-status", (self.remembered.address, "Retry pending")))
                         self.events.put(("status", f"{self.remembered.label}: Reconnection unsuccessful "
                                          f"({type(exc).__name__}: {str(exc)[:140]}); "
@@ -815,6 +851,12 @@ class DGMultiConnectionManager:
 
     def is_remembered(self, address: str) -> bool:
         return address.upper().replace('-', ':') in self.devices
+
+    def prefer(self, needed: dict) -> None:
+        """{address: 1 or 2}: devices something needs right now; everything else goes back to normal."""
+        for address, manager in self.managers.items():
+            if hasattr(manager, 'prefer'):
+                manager.prefer(needed.get(address.upper(), 0))
 
     def reconnect(self, address: str | None = None):
         if address is None:

@@ -34,7 +34,7 @@ class StoriesPage(Page):
 
     # ------------------------------------------------------------ a story
     def _build_story(self):
-        card = Card(self.body, 'Story', 'Written before, played by the bridge. Hold B2 for two seconds to refuse, '
+        card = Card(self.body, 'Story', 'Hold B2 for two seconds to refuse, press it three times when you come, '
                                         'hold B1 to stop.')
         card.pack(fill='x')
         self.stop_button = ttk.Button(card.actions, text='Stop', style='Danger.TButton', command=self.stop)
@@ -351,6 +351,15 @@ class StoriesPage(Page):
             combo.grid(row=row, column=1, sticky='w', pady=S(2))
             combo.bind('<<ComboboxSelected>>', lambda e: self.save_toys())
             self.place_vars[output.name] = var
+        ttk.Label(self.toy_rows, text='Strength today', style='Card.TLabel').grid(row=98, column=0, sticky='w',
+                                                                                  pady=(S(8), 0))
+        self.strength = tk.StringVar(value=f"{toys['strength']} %")
+        combo = ttk.Combobox(self.toy_rows, textvariable=self.strength, values=[f'{s} %' for s in toybox.STRENGTHS],
+                             state='readonly', width=18)
+        combo.grid(row=98, column=1, sticky='w', pady=(S(8), 0))
+        combo.bind('<<ComboboxSelected>>', lambda e: self.save_toys())
+        ttk.Label(self.toy_rows, text='Vibes and e-stim in every story. Lower lasts longer.',
+                  style='Faint.Card.TLabel').grid(row=98, column=2, sticky='w', padx=(S(10), 0), pady=(S(8), 0))
         ticks = ttk.Frame(self.toy_rows, style='Card.TFrame')
         ticks.grid(row=99, column=0, columnspan=3, sticky='w', pady=(S(8), 0))
         ttk.Label(ticks, text='Here today:', style='Card.TLabel').grid(row=0, column=0, sticky='w', padx=(0, S(8)))
@@ -363,7 +372,8 @@ class StoriesPage(Page):
 
     def save_toys(self):
         toys = {'places': {**toybox.load()['places'], **{k: v.get() for k, v in self.place_vars.items()}},
-                'today': [k for k, v in self.today_vars.items() if v.get()]}
+                'today': [k for k, v in self.today_vars.items() if v.get()],
+                'strength': int(self.strength.get().rstrip(' %'))}
         toybox.save(toys)
         self.toy_note.set(' '.join(toybox.clashes(toys, self._toy_config())))
         self.check()

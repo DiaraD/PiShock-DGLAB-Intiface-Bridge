@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — after the first real story (log 2026-12-25)
+
+- **Fix: every zap was sent at 20 %.** *Max shock* on the PiShock page (20 % unless changed) cut every zap of stories, measurements and sessions, while they showed 40 to 60 %. That limit is now part of what they count with, and *Zaps that sting* says which one to raise. Older measurements of it are ignored: measure it again. A story's zap now also lasts as long as the one that was measured.
+- **Finishing early is part of the story:** B2 three times, or saying "I came", at any moment. Everything goes off and it goes to a gentle ending (`came:` or `[down]`), no debt.
+- **A toy that loses its connection** is shown on the big screen and noted in the report, and climbs back over ten seconds instead of staying silent or jumping to full.
+- **A lost button:** the voice says to hold it to wake it. If it doesn't come back in three minutes the story goes to its ending instead of just stopping.
+- **Reconnecting while something runs:** B1 and B2 are tried first and every two seconds, the toys in use every 15 seconds (it had grown to two minutes). The log shows how each Bluetooth link is set up.
+- **Strength today** on the Toys card turns vibes and e-stim down for every story, zaps not.
+- "Louder" is less sensitive: a headset that sends silence between breaths no longer counts as loud all the time.
+
 ## Unreleased — stories (Diara, 2026-12-22, after the device test passed)
 
 - **New page: Stories.** Pre-written, branching stories that the bridge plays by itself. Writers' guide: `docs/STORIES.md`. A copied story is added with one button and checked at once: every way through it, with line numbers for mistakes. It must always end, and must say what to do before it waits for it.

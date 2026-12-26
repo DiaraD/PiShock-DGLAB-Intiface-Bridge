@@ -114,6 +114,7 @@ class LiveRun:
                 self.hub.log(f"{self.name}: {type(exc).__name__}: {exc}", source="session", level="error")
             self.running, self.say_text = False, ""
             self.hub.bus.unsubscribe(self._queue)
+            self.hub.live_ended()
             self.hub.push()                   # the buttons' saved mode and the outputs' permission come back
             self._publish()
 

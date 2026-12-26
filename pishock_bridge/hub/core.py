@@ -285,6 +285,11 @@ class Hub:
             cfg.api_key = load_secret("openwebui")
         except Exception:
             cfg.api_key = ""
+        # Max shock on the PiShock page cuts every zap. What a session, a measurement or a story counts on must be
+        # what really arrives (once: 60 % asked, 20 % sent, and "it doesn't sting" was right).
+        for output in cfg.outputs:
+            if output.id.startswith('pishock:') and output.id.endswith(':shock'):
+                output.ceiling = min(output.ceiling, int(self.settings.max_shock_percent))
         return cfg.validate()
 
     def start_session(self, conductor=None, template=None, **runner_options) -> dict:
@@ -348,6 +353,10 @@ class Hub:
         self.device_test = run
         run.running = True
         self.push()
+        needed = {b.split(':', 1)[-1].upper(): 2 if label in ('B1', 'B2') else 1
+                  for label, b in run.buttons.items() if b and label in run.raw_labels}
+        needed.update({OutputId.parse(o.id).device.upper(): 1 for o in cfg.outputs if o.id.startswith('dglab:')})
+        self.ble_manager.prefer(needed)              # these come back fast when a link drops, B1 and B2 first
         run.start()
         return run.snapshot()
 
@@ -369,6 +378,9 @@ class Hub:
         """Stop whichever of them runs."""
         if self.device_test is not None and self.device_test.running:
             self.device_test.stop()
+
+    def live_ended(self) -> None:
+        self.ble_manager.prefer({})
 
     def _watch_live(self, now: float) -> None:
         """A test or story whose thread hangs or died must not leave a level on."""

@@ -479,7 +479,13 @@ Plan:
   hidden.
 - **Get ready:** measures your positions, the zap that stings and the e-stim range, about 10 minutes for everything. Hold
   B2 for two seconds to skip a part, *Only this* repeats one.
-- **Toys:** where each output sits today, and what else is within reach.
+- **Toys:** where each output sits today, what else is within reach, and *Strength today* for vibes and e-stim (not zaps).
+
+**You came early?** Press B2 three times, or say "I came". Everything goes off and the story ends gently, with no debt.
+**A toy drops out:** the big screen says *no connection*, the story goes on, and it climbs back over ten seconds when it
+returns. **A button drops out:** hold it for a few seconds to wake it. If it stays away for three minutes, the story goes
+to its ending. **Zaps** can never be stronger than *Max shock* on the PiShock page; measure *Zaps that sting* again after
+changing it.
 
 It shares the device test's rules: B1 held for half a second stops, the spoken safeword stops, no output goes above its
 Max, and it doesn't run next to a session. Files are in `%APPDATA%\PiShockIntifaceBridge`: `ready.json`, `toys.json`,

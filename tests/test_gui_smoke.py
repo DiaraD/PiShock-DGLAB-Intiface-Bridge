@@ -581,7 +581,7 @@ def test_stories_page_checks_adds_and_shows_a_story(window, tmp_path, monkeypatc
     page.place_vars["vibe-a"].set("base")
     page.today_vars["cage"].set(True)
     page.save_toys()
-    assert toys.load() == {"places": {k: v.get() for k, v in page.place_vars.items()}, "today": ["cage"]}
+    assert toys.load() == {"places": {k: v.get() for k, v in page.place_vars.items()}, "today": ["cage"], "strength": 100}
     assert "cage" in page.toy_note.get()
     app.root.clipboard_clear()
     app.root.clipboard_append("title: Mine\n[start]\nsay: Hello.\n-> gone")

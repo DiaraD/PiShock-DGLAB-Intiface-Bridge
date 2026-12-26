@@ -290,14 +290,19 @@ class GettingReady(PartsRun):
                     sure += 1
                     if sure == 2:
                         return self._result("zaps", "pass", f"{level} % for {seconds:g} s stings, twice in a row",
-                                            sting=level, seconds=seconds)
+                                            sting=level, seconds=seconds, real=True)
                 elif level >= top:
                     return self._result("zaps", "fail", f"your highest setting ({top} % for {seconds:g} s) doesn't "
-                                        "sting: raise Max or the zap length on the Session page", sting=top,
-                                        seconds=seconds)
+                                        f"sting: raise {self._zap_limit(output)}, or the zap length on the Session page",
+                                        sting=top, seconds=seconds, real=True)
                 else:
                     sure, level = 0, min(top, level + ZAP_STEP)
             self.wait(max(1.0, float(output.gap_s) - (time.monotonic() - last)))
+
+    def _zap_limit(self, output) -> str:
+        own = next((o.ceiling for o in self.cfg.from_settings(self.hub.settings.session).outputs if o.id == output.id), 0)
+        page = int(self.hub.settings.max_shock_percent)
+        return f"Max shock on the PiShock page (now {page} %)" if page < own else "Max on the Session page"
 
     @staticmethod
     def _at(place: str) -> str:

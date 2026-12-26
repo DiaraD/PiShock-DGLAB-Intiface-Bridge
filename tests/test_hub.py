@@ -57,6 +57,9 @@ class FakeDevice:
 
 
 class FakeDG:
+    def prefer(self, needed):
+        self.preferred = dict(needed)
+
     def __init__(self, events, remembered=None, auto_connect=True):
         self.events = events
         self.devices = {d.address: d for d in remembered or []}
