@@ -371,7 +371,8 @@ class DGOutputDriver:
                 if self._again:
                     self._again, self._last_levels = False, None
                 silent = not a and not b and self._last_levels == (0, 0)
-                if silent and self._zeros >= IDLE_AFTER and time.monotonic() - self._written < IDLE_SECONDS:
+                # Not a Coyote: three of four drops came while it got only one message a second.
+                if silent and self.kind == OPOSSUM and self._zeros >= IDLE_AFTER and time.monotonic() - self._written < IDLE_SECONDS:
                     await asyncio.sleep(TICK_SECONDS)      # a new level still goes out within one tick
                     continue
                 self._zeros = self._zeros + 1 if silent else 0

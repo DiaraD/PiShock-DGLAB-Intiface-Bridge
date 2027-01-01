@@ -9,6 +9,7 @@ import pishock_bridge.dglab_connection as dc
 from pishock_bridge.dglab_connection import DGMultiConnectionManager, RememberedDevice
 from pishock_bridge.dglab_pawprint import PAWPRINT
 
+STILL_HELD: set = set()          # thinks it is connected: doesn't advertise, answers when asked by address
 ADDRESSES = [f"AA:BB:CC:DD:EE:1{n}" for n in range(1, 5)]
 
 
@@ -19,6 +20,10 @@ class Button:
 
     async def connect(self):
         assert not isinstance(self.device, str), "an address makes Bleak search once more"
+        if getattr(self.device, "details", "") is None and self.device.address not in STILL_HELD:
+            await asyncio.sleep(0.1)
+            raise OSError("nobody there")
+        STILL_HELD.discard(self.device.address)
         self.is_connected = True
 
     async def disconnect(self):
@@ -50,7 +55,10 @@ def air(monkeypatch):
         return None
 
     def client(device, **kw):
-        links.setdefault(device.address, []).append(Button(device, **kw))
+        made = Button(device, **kw)
+        if getattr(device, "details", "") is None and device.address not in STILL_HELD:
+            return made                                          # a try by address that won't work
+        links.setdefault(device.address, []).append(made)
         awake.discard(device.address)
         return links[device.address][-1]
     real = dc.reconnect_remembered
@@ -62,7 +70,8 @@ def air(monkeypatch):
     monkeypatch.setattr(dc, "reconnect_remembered", connect)
     monkeypatch.setattr(dc, "EAGER_GAP_S", 0.2)
     monkeypatch.setattr(dc, "EAGER_BUSY_GAP_S", 0.2)
-    for table in (dc.WANTED, dc.SEEN, dc.MISSED):
+    STILL_HELD.clear()
+    for table in (dc.WANTED, dc.SEEN, dc.MISSED, dc.JUST_LOST):
         table.clear()
     dc.WAITING_FIRST.clear()
     manager = DGMultiConnectionManager(queue.Queue(), [RememberedDevice(a, PAWPRINT, f"B{n}")
@@ -117,3 +126,17 @@ def test_reconnect_still_replaces_a_link_that_is_dead(air):
     air.awake.add(ADDRESSES[1])
     air.manager.reconnect(ADDRESSES[1])
     assert until(lambda: first.closed and len(air.links[ADDRESSES[1]]) == 2 and up(air, ADDRESSES[1]), 5)
+
+
+def test_a_button_that_thinks_it_is_still_connected_comes_back_without_being_restarted(air):
+    """Diara's B2: the link broke, the button went on blinking as if nothing was, and no search could find it."""
+    b2 = ADDRESSES[1]
+    air.awake.add(b2)
+    assert until(lambda: up(air, b2), 5)
+    STILL_HELD.add(b2)
+    air.links[b2][0].is_connected = False                        # the bridge's side is gone, the button's isn't
+    assert until(lambda: len(air.links[b2]) == 2 and up(air, b2), 3)
+    air.links[b2][1].is_connected = False                        # this time it can only be asked for later on
+    time.sleep(1.5)
+    STILL_HELD.add(b2)
+    assert until(lambda: len(air.links[b2]) == 3 and up(air, b2), 8)

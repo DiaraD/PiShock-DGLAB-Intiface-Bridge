@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — a button that thinks it is still connected (Diara, after *Pull 5*)
+
+- **A lost button could be impossible to find.** B2 broke off, still blinked and reacted as if it were connected, and so never advertised: 25 searches found nothing, and only restarting it by hand would have helped. Right after a drop, and after every second search in vain, the bridge now asks Windows for the device by its address, without a search.
+- A Coyote with nothing to play gets its ten messages a second again: three of its four last drops came while it got only one.
+- The log names the right version also when the bridge is started without a build.
+
 ## Unreleased — what the Coyote really gives (Diara, 2027-01-01)
 
 - **The Coyote has a strength limit of its own,** set in the DG-LAB app and kept when it is switched off. It never goes above it, and the bridge didn't know: *Try* at 78 and 100 could feel like 20. Worse, above it there was nothing at all: Diara's gave 99 for 99 and 0 for 107, so the strongest parts of a story were silent. The bridge now finds that limit when it is reached and stays at it. *Strengths → Try* shows what was asked and what the Coyote says it gives (of 200). The bridge never changes that limit.

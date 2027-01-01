@@ -40,7 +40,7 @@ def test_a_silent_toy_gets_one_message_a_second_and_a_new_level_goes_out_at_once
         zeros = [1 for t, _ in client.writes if t > off]
         client.is_connected = False
         await task
-        assert 1 <= idle <= 3, idle
+        assert 1 <= idle <= 3 if kind == OPOSSUM else idle >= 15, idle     # the Coyote keeps its full rate
         assert busy[0] - since < 0.2 and len(busy) >= 7
         assert len(zeros) >= 5                       # off is said several times, never in one packet
     asyncio.run(go(OPOSSUM))

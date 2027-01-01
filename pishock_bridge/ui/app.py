@@ -36,6 +36,25 @@ from .theme import C, F, S
 from .widgets import NavButton, StatusPill
 
 # (settings key, label, unit, low, high, step, group, help)
+def running_version() -> str:
+    """The commit this is: written by build_windows.bat into a build, else read from the git folder."""
+    import sys
+    from pathlib import Path
+    try:
+        if getattr(sys, 'frozen', False):
+            from .._build import COMMIT
+            return COMMIT
+        git = Path(__file__).resolve().parents[2] / '.git'
+        head = (git / 'HEAD').read_text().strip()
+        if head.startswith('ref: '):
+            loose = git / head[5:]
+            head = (loose.read_text().strip() if loose.exists() else next(
+                line.split()[0] for line in (git / 'packed-refs').read_text().splitlines() if line.endswith(head[5:])))
+        return f'{head[:7]}, not a build'
+    except Exception:
+        return 'version unknown'
+
+
 TIMING_FIELDS = (
     ('shock_ms', 'Shock duration', 's', 0, 15, .1, 'Durations',
      'Sent once per accepted trigger as a single PiShock shock with this duration (d). '
@@ -145,10 +164,7 @@ class MainWindow:
             self.dg_selected = next(iter(self.ble_manager.devices))
 
         self.build_ui()
-        try:
-            from .._build import COMMIT          # written by build_windows.bat
-        except ImportError:
-            COMMIT = 'not a build'
+        COMMIT = running_version()
         self.log(f'PiShock · DG-LAB Bridge {__version__} ({COMMIT}) started. Log file: {config_directory() / "bridge.log"}',
                  source='app')
         if settings_warning:
