@@ -225,26 +225,27 @@ async def test_connected_multimanager_exposes_channels_without_pishock():
 
 
 def test_the_coyotes_own_limit_is_noticed_and_said_once():
-    said, frames = [], []
+    said, frames, given = [], [], []
 
     class Coyote(MockBLE):
-        limit_b = 30
+        limit_b = 30                                  # like Diara's: above it there is nothing at all
 
         async def write_gatt_char(self, char, value, response=False):
             await super().write_gatt_char(char, value, response)
             if value[1]:
-                self.notifications[0][1](None, bytes((0xB1, value[1] >> 4, value[2], min(value[3], self.limit_b))))
+                self.notifications[0][1](None, bytes((0xB1, value[1] >> 4, value[2], value[3] if value[3] <= self.limit_b else 0)))
 
     async def go():
         ble = Coyote(limit=10_000)
         driver = DGOutputDriver(ble, COYOTE3, said.append, OutputOptions(200, 80, 30), on_frame=frames.append)
         task = asyncio.create_task(driver.run())
-        for level in (2, 16, 20):
+        for level in (2, 16, 20, 0):
             driver.update('B', level)
-            await asyncio.sleep(0.7)
+            await asyncio.sleep(1.5)
+            given.append(driver.actual[1])
         ble.is_connected = False
         await task
     asyncio.run(go())
     limited = [text for text in said if 'limit' in text]
-    assert len(limited) == 1 and 'channel B was asked for 160 of 200 and gives 30' in limited[0]
-    assert frames[-1]['asked'] == (0, 200) and frames[-1]['actual'] == (0, 30)
+    assert len(limited) == 1 and 'channel B gives at most 30 of 200' in limited[0]
+    assert given == [20, 30, 30, 0]                  # held at the limit instead of silence; off is off

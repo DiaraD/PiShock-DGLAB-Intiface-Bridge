@@ -256,6 +256,9 @@ class DGOutputDriver:
         self.asked = (0, 0)     # Coyote 3.0: the strengths sent last (0..200), and ...
         self.actual: tuple | None = None      # ... what it says it really gives (B1)
         self._sequence = 0
+        self._sent = (0, 0)     # what really went out: never above the limit once it is known
+        self._limits = {'A': [0, 201], 'B': [0, 201]}     # [highest strength it took, lowest it refused]
+        self._again = False     # the strength has to go out once more (answers can come while a write still runs)
         self._told: set = set()
         self._zeros = 0         # zero frames in a row
         self._written = 0.0
@@ -288,12 +291,29 @@ class DGOutputDriver:
         if self.kind == COYOTE3 and len(frame) >= 4 and frame[0] == 0xB1:
             self.actual = (frame[2], frame[3])
             if frame[1] == self._sequence:
-                for channel, asked, gives in zip('AB', self.asked, self.actual):
-                    if gives < asked and (channel, gives) not in self._told:
-                        self._told.add((channel, gives))
-                        self.emit(f'{self.kind}: channel {channel} was asked for {asked} of 200 and gives {gives}. '
-                                  'That is the limit stored in the Coyote itself (DG-LAB app)')
+                for channel, sent, gives, asked in zip('AB', self._sent, self.actual, self.asked):
+                    self._learn_limit(channel, sent, gives, asked)
         # No inferred command changes, autonomous stops, or waveform adjustments.
+
+    def _learn_limit(self, channel: str, sent: int, gives: int, asked: int):
+        """The Coyote keeps a limit of its own (DG-LAB app). A strength above it isn't held at the limit: Diara's
+        gave 99 for 99 and 0 for 107, so everything stronger was silence. Find it in a few steps, from below."""
+        limit = self._limits[channel]
+        if gives < sent:
+            limit[1] = min(limit[1], sent)
+        limit[0] = max(limit[0], min(gives, limit[1] - 1))
+        if asked < limit[1]:
+            return
+        if limit[1] - limit[0] > 1 or gives != limit[0]:
+            self._again = True                           # not there yet: send the next step
+        elif channel not in self._told:
+            self._told.add(channel)
+            self.emit(f'{self.kind}: channel {channel} gives at most {limit[0]} of 200. That limit is stored in the '
+                      f'Coyote itself (DG-LAB app); {asked} was asked for and it stays at {limit[0]}')
+
+    def _within_limit(self, channel: str, asked: int) -> int:
+        low, high = self._limits[channel]
+        return asked if asked < high else (low + high) // 2 if high - low > 1 else low
 
     def _pattern_samples(self, channel: str, level: int) -> tuple:
         """The channel's 4x25 ms envelope slots; all zero while the input level is 0.
@@ -348,6 +368,8 @@ class DGOutputDriver:
         try:
             while self.client.is_connected:
                 a, b = self.levels['A'], self.levels['B']
+                if self._again:
+                    self._again, self._last_levels = False, None
                 silent = not a and not b and self._last_levels == (0, 0)
                 if silent and self._zeros >= IDLE_AFTER and time.monotonic() - self._written < IDLE_SECONDS:
                     await asyncio.sleep(TICK_SECONDS)      # a new level still goes out within one tick
@@ -393,7 +415,8 @@ class DGOutputDriver:
                     if packet[1]:            # a new strength: with a number on it the Coyote answers what it really gives
                         self._sequence = self._sequence % 15 + 1
                         self.asked, self.actual = (packet[2], packet[3]), None
-                        packet = bytes((packet[0], self._sequence << 4 | packet[1])) + packet[2:]
+                        self._sent = (self._within_limit('A', packet[2]), self._within_limit('B', packet[3]))
+                        packet = bytes((packet[0], self._sequence << 4 | packet[1], *self._sent)) + packet[4:]
                     await self._write(packet)
                 self._last_levels = (a, b)
                 self.packet_count += 1

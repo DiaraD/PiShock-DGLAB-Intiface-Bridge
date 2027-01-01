@@ -2,7 +2,7 @@
 
 ## Unreleased — what the Coyote really gives (Diara, 2027-01-01)
 
-- **The Coyote has a strength limit of its own,** set in the DG-LAB app and kept when it is switched off. It never goes above it, and the bridge didn't know: *Try* at 78 and 100 could feel like 20. *Strengths → Try* now shows what was asked and what the Coyote says it gives (of 200), and the log says when its limit holds it back. Nothing gets stronger by this, and the bridge still doesn't change that limit.
+- **The Coyote has a strength limit of its own,** set in the DG-LAB app and kept when it is switched off. It never goes above it, and the bridge didn't know: *Try* at 78 and 100 could feel like 20. Worse, above it there was nothing at all: Diara's gave 99 for 99 and 0 for 107, so the strongest parts of a story were silent. The bridge now finds that limit when it is reached and stays at it. *Strengths → Try* shows what was asked and what the Coyote says it gives (of 200). The bridge never changes that limit.
 
 ## Unreleased — room on the radio (log of 2027-01-01, *Pull 5*)
 
