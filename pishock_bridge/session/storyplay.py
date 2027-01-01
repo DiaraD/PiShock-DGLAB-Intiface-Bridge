@@ -15,8 +15,9 @@ from .. import link_load
 from . import story as book
 from . import toys as toybox
 from .ledger import Ledger
-from .live import LiveRun, Stopped, angle_gap, load_json, middle, save_json
+from .live import BRIEF_MAX_S, LiveRun, Stopped, angle_gap, load_json, middle, save_json
 from .ready import POSITIONS, results_path, swings
+from .strengths import numbers, zap_numbers
 
 REFUSE_S = 2.0
 CONFIRM_S = 0.6             # a hand must stay away this long: a quick swing is free
@@ -30,11 +31,31 @@ LOUD_DB = 14
 QUIET_DB = -55              # a headset that mutes silence reads far lower: then this is the quiet
 CAME_S = 2.5                # three presses of B2 within this time: he came
 CAME_WORDS = ("i came", "i just came", "i have come", "i finished")   # not "I'm coming": nothing goes off in that moment
+CLOSE_S = (12.0, 20.0)      # "I am close": everything is off this long ...
+CLOSE_BACK_S = 15.0         # ... and climbs back this slowly ...
+CLOSE_KEEPS = 0.7           # ... but only to this share of where it was too much ...
+CLOSE_FLOOR = 25.0          # ... and never below this top ...
+CLOSE_GIVES = 3.0           # ... which comes back by this much a minute
+TAP_S = 0.4                 # in the breath round a hold is a breath, so only a real tap means "I am close"
 RAMP_S = 10.0               # an output that comes back climbs to its level again
 BURST_S = 1.5
 ROUGH_LEGS = 15
 IDLE_S = 180.0              # breath: this long without a hold and nobody seems to be there
 VERDICTS = {1: "keep", 2: "change", 3: "remove"}
+
+
+HOW_WAS_IT = ("The story is over, and everything is off. How was it? One press: keep it. Two: change it. Three: "
+              "remove it.")
+HOW_STRONG = "How strong was it? One press: just right. Two: too strong. Three: too weak."
+WEAKER = "Noted. Next time it is weaker."
+STRONGER = "Noted. Next time it is stronger."
+AT_THE_TOP = "It already used your strongest numbers. Raise them on the Strengths card."
+ANSWERS = {"keep": "It stays.", "change": "Write down on the screen what should change.", "remove": "It is gone."}
+SOFT_END = "That's it. Everything is off. Lie still and breathe."
+STOPPED = "Stopped. Everything is off."
+# What the bridge itself says around every story: recorded with it, so nothing needs the voice model while playing.
+OWN_LINES = (*((t, "neutral") for t in (HOW_STRONG, WEAKER, STRONGER, AT_THE_TOP, HOW_WAS_IT)), *((t, "neutral") for t in ANSWERS.values()), (SOFT_END, "soft"),
+             (STOPPED, "neutral"))
 
 
 class Jump(Exception):
@@ -107,8 +128,12 @@ class StoryRun(LiveRun):
         report = book.check(self.story, cfg, self.toys, self.patterns, rounds=20)
         if not report["ok"]:
             raise ValueError("it can't be played yet: " + "; ".join(report["problems"][:3]))
-        if not (hub.play_status() or {}).get("tts"):
-            raise RuntimeError("the voice isn't ready (Voice page)")
+        # Recorded lines need no voice model, so a full graphics card is no reason not to play.
+        self.can_record = bool((hub.play_status() or {}).get("tts"))
+        if not self.can_record:
+            missing = sum(1 for text, tone in self.story.lines() if hub.play_line_file(text, tone) is None)
+            if missing:
+                raise RuntimeError(f"{missing} lines are not recorded and the voice isn't ready (Voice page)")
         labels = {"B1", "B2"} | {b for p in self.story.positions() if p != "press" for b in POSITIONS[p][1]}
         if self.story.uses_legs():
             labels.add("B4")
@@ -149,6 +174,12 @@ class StoryRun(LiveRun):
         self.offline: dict[str, bool] = {}              # output id -> gone right now
         self.back: dict[str, float] = {}                # output id -> when it came back
         self.looked = 0.0
+        self.top = 100.0                                # the strongest a story gets, after "I am close"
+        self.topped = time.monotonic()
+        self.close_from = time.monotonic()              # presses before this meant something else
+        self.close_until = 0.0
+        self.close_last = ""
+        self.asking = False
         self.slips = 0                                  # how often a hand came down
         self.last_version: dict[int, str] = {}
         self.mixed: list[str] = []                      # the experiments of this evening
@@ -169,7 +200,7 @@ class StoryRun(LiveRun):
                 "counting": self.counting, "levels": {self.cfg.output_name(o): v for o, v in self.levels.items() if v},
                 "debt": self.ledger.debt, "position": self.position, "zaps": dict(self.zap_count),
                 "verdict": self.verdict,
-                "gone": [o.name for o in self.cfg.outputs if self.offline.get(o.id)]}
+                "close": self.close_until > time.monotonic(), "gone": [o.name for o in self.cfg.outputs if self.offline.get(o.id)]}
 
     def _left(self) -> int | None:
         if self.counting == "breath":
@@ -276,7 +307,7 @@ class StoryRun(LiveRun):
         self.state = "over"
         self.watch, self.free, self.counting = {}, False, ""
         if self.error.startswith("stopped"):
-            self.hub.play_speak("Stopped. Everything is off.", "neutral")
+            self.hub.play_speak(STOPPED, "neutral")
         self.note("over", why=self.error or "finished")
         self._save_run()
         self.hub.log(f"Story \"{self.story.title}\": {self.error or 'finished'}; zaps {self.zap_count['sent']} sent, "
@@ -284,6 +315,8 @@ class StoryRun(LiveRun):
 
     def _prepare_voice(self) -> None:
         """Make every line first, so nothing in the story has to wait for the voice."""
+        if not self.can_record:
+            return
         lines = every_line(self.story)
         for start in range(0, len(lines), 100):
             self.hub.play_prepare(lines[start:start + 100], takes=1)
@@ -320,6 +353,7 @@ class StoryRun(LiveRun):
         if now - self._published >= 0.4:
             self._publish()
         self._watch_outputs(now)
+        self._watch_close(now)
         if self.state == "playing":
             self._listen(now)
         if not self.free:
@@ -349,10 +383,57 @@ class StoryRun(LiveRun):
                 continue
             if self._happened(event, since, now):
                 self.free = False
+                if event == "press" and self._backs_off(target):
+                    self._learn_top("press")
                 if event in ("moved", "left", "right"):
                     self.slips += event == "moved"
                     self.position = ""                   # a new "ready" is needed before it counts again
                 raise Jump(target, event)
+
+    # ------------------------------------------------------------ "I am close"
+    def _watch_close(self, now: float) -> None:
+        """One brief press of B2 that nothing waits for: he is close. Everything goes off, then climbs back to a
+        little less than what was too much. Each one teaches the story where his edge is tonight."""
+        if self.finished or self.state != "playing" or self.counting == "ready" or self.asking or "press" in self.watch:
+            self.close_from = now
+        else:
+            most = TAP_S if self.counting == "breath" else BRIEF_MAX_S
+            if any(held <= most for held in self.pressed("B2", self.close_from)):
+                self.close_from = now
+                if now >= self.close_until:
+                    self._learn_top("close")
+                    self._close_line()
+                self.close_until = now + self.dice.uniform(*CLOSE_S) * self.pace
+                for key in self.levels:
+                    self._send(self.cfg.output(key), 0)
+        if self.top < 100:
+            self.top = min(100.0, self.top + CLOSE_GIVES * (now - self.topped) / 60)
+        self.topped = now
+        if self.top < 100 or now < self.close_until + CLOSE_BACK_S * self.pace:
+            for key, strength in list(self.levels.items()):
+                self._set(self.cfg.output(key), strength)
+
+    def _learn_top(self, how: str) -> None:
+        at = min(self.top, max(self.levels.values(), default=0))
+        self.note("close", at=round(at), how=how)
+        if at > 0:
+            self.top = min(self.top, max(CLOSE_FLOOR, at * CLOSE_KEEPS))
+
+    def _close_line(self) -> None:
+        if not self.story.headers.get("close"):
+            return
+        options = book.versions(self.story.headers["close"])
+        self.close_last = self.dice.choice([o for o in options if o != self.close_last] or options)
+        self.hub.play_speak(self.close_last, "tease")
+
+    def _backs_off(self, scene: str) -> bool:
+        """A scene that turns everything off: the story's own answer to "I am close"."""
+        return any(s.verb == "level" and s.name == "all" and s.number == 0
+                   for s in getattr(self.story.scenes.get(scene), "steps", ()))
+
+    def _may_come(self) -> bool:
+        """In a scene where a press means "I came", nothing holds back any more."""
+        return bool(self.story.came) and self.watch.get("press", ("",))[0] == self.story.came
 
     def _has_come(self, now: float) -> bool:
         """Three brief presses of B2 in a row, or saying it. Counts once, and not after he was told to come."""
@@ -373,7 +454,7 @@ class StoryRun(LiveRun):
         self.muted = not self.story.headers.get("came")
         if self.story.came:
             return self.story.came
-        self.speak("That's it. Everything is off. Lie still and breathe.", "soft")
+        self.speak(SOFT_END, "soft")
         self.wait(8)
         return "end"
 
@@ -478,7 +559,11 @@ class StoryRun(LiveRun):
             return 0
         strength = max(1, strength * self.toys["strength"] / 100)
         ceiling = int(output.ceiling)
-        if self.cfg.kinds.get(output.id) == "coyote":
+        if self.cfg.kinds.get(output.id) != "coyote":
+            if output.name in (self.ready_data.get("vibes", {}).get("numbers", {}).get("feel") or {}):
+                mine = numbers(self.ready_data, self.cfg, output)
+                return round(mine["felt"] + (mine["top"] - mine["felt"]) * (max(1, strength) - 1) / 99)
+        else:
             feel = (self.ready_data.get("estim", {}).get("numbers", {}).get("feel") or {}).get(output.name)
             if feel:
                 felt, good, top = feel["felt"], feel["good"], feel["top"]
@@ -488,22 +573,21 @@ class StoryRun(LiveRun):
         return min(ceiling, max(5, round(ceiling * strength / 100)))
 
     def _zap_percent(self, output, strength: float) -> int:
-        ceiling = int(output.ceiling)
-        measured = self.ready_data.get("zaps", {}).get("numbers", {})
-        # Numbers from before "real" were cut by the PiShock page without anyone knowing: they mean nothing.
-        sting = (measured.get("sting") if measured.get("real") else 0) or self.cfg.pulse_intensity
-        sting = min(int(sting), ceiling)
-        return round(sting + (ceiling - sting) * (max(1, min(100, strength)) - 1) / 99)
+        mine = zap_numbers(self.ready_data, self.cfg, output)
+        return round(mine["felt"] + (mine["top"] - mine["felt"]) * (max(1, min(100, strength)) - 1) / 99)
 
     def _zap_seconds(self, output) -> float:
         """As long as the zap that stung when it was measured."""
-        measured = self.ready_data.get("zaps", {}).get("numbers", {})
-        seconds = (measured.get("seconds") if measured.get("real") else 0) or self.cfg.pulse_seconds
-        return min(float(seconds), float(output.max_seconds))
+        return zap_numbers(self.ready_data, self.cfg, output)["seconds"]
 
     def _set(self, output, strength: float) -> None:
         self.levels[output.id] = round(strength)
-        percent = self._percent(output, strength)
+        now = time.monotonic()
+        percent = self._percent(output, strength if self._may_come() else min(strength, self.top))
+        if now < self.close_until:
+            percent = 0
+        elif now < self.close_until + CLOSE_BACK_S * self.pace:
+            percent = round(percent * (now - self.close_until) / (CLOSE_BACK_S * self.pace))
         if output.id in self.back:
             percent = round(percent * min(1.0, (time.monotonic() - self.back[output.id]) / RAMP_S))
         self._send(output, 0 if self.muted or self.offline.get(output.id) else percent)
@@ -870,13 +954,17 @@ class StoryRun(LiveRun):
         return answer.get("speech") if isinstance(answer, dict) else None
 
     def _do_ask(self, step, _scene) -> str:
-        for attempt in range(2):
-            self.speak(book.spoken(step) if attempt == 0 else "One press for yes, two presses for no.", "neutral")
-            count = self.answer(8.0)
-            if count in (1, 2):
-                answer = "yes" if count == 1 else "no"
-                self.note("answer", answer=answer)
-                return step.targets[answer]
+        self.asking = True
+        try:
+            for attempt in range(2):
+                self.speak(book.spoken(step) if attempt == 0 else "One press for yes, two presses for no.", "neutral")
+                count = self.answer(8.0)
+                if count in (1, 2):
+                    answer = "yes" if count == 1 else "no"
+                    self.note("answer", answer=answer)
+                    return step.targets[answer]
+        finally:
+            self.asking = False
         self.note("answer", answer="none")
         return step.targets.get("none", step.targets["no"])
 
@@ -966,6 +1054,21 @@ class StoryRun(LiveRun):
                 self._set(self.cfg.output(key), strength)
         return True
 
+    def _how_strong(self) -> None:
+        """His word on the strength sets the next story: 10 points down or up, 20 down when it ended too early."""
+        self.task = "Just right: 1 press.   Too strong: 2 presses.   Too weak: 3 presses."
+        self.speak(HOW_STRONG, "neutral")
+        answer = {1: "right", 2: "too strong", 3: "too weak"}.get(self.answer(12.0), "")
+        before = toybox.load()["strength"]
+        change = {"too strong": -20 if self.muted or self.finished else -10, "too weak": 10}.get(answer, 0)
+        after = max(toybox.STRENGTHS[0], min(toybox.STRENGTHS[-1], before + change))
+        self.note("strength", answer=answer, was=before, next=after)
+        if after != before:
+            toybox.save({**toybox.load(), "strength": after})
+            self.speak(WEAKER if after < before else STRONGER, "neutral")
+        elif answer == "too weak":
+            self.speak(AT_THE_TOP, "neutral")
+
     def _debrief(self) -> None:
         self.state = "debrief"
         for scene in self.mixed:
@@ -975,14 +1078,13 @@ class StoryRun(LiveRun):
             if wanted is not None:
                 note_idea(self.story.title, scene, again="yes" if wanted else "no")
             self.note("again", idea=scene, answer=wanted)
+        self._how_strong()
         self.task = "Keep: 1 press.   Change: 2 presses.   Remove: 3 presses."
-        self.speak("The story is over, and everything is off. How was it? One press: keep it. Two: change it. Three: "
-                   "remove it.", "neutral")
+        self.speak(HOW_WAS_IT, "neutral")
         self.verdict = VERDICTS.get(self.answer(12.0), "")
         if self.verdict:
             set_verdict(self.story.title, self.verdict)
-            self.speak({"keep": "It stays.", "change": "Write down on the screen what should change.",
-                        "remove": "It is gone."}[self.verdict], "neutral")
+            self.speak(ANSWERS[self.verdict], "neutral")
 
 
 def idea_question(idea: str) -> str:
@@ -992,7 +1094,8 @@ def idea_question(idea: str) -> str:
 def every_line(story) -> list[dict]:
     """All a story says: its own lines and the questions afterwards."""
     return ([{"text": t, "tone": tone} for t, tone in story.lines()]
-            + [{"text": idea_question(i), "tone": "neutral"} for i in story.ideas().values()])
+            + [{"text": idea_question(i), "tone": "neutral"} for i in story.ideas().values()]
+            + [{"text": t, "tone": tone} for t, tone in (*story.side_lines(), *OWN_LINES)])
 
 
 def report() -> str:

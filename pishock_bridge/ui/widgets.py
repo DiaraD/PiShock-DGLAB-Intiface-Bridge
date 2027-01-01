@@ -76,6 +76,10 @@ class ScrollFrame(ttk.Frame):
         self.canvas.coords(self._window, x, 0)
 
     def _bind_wheel(self, _event=None):
+        # Scrolling the page must not turn the number or choice that happens to lie under the pointer.
+        for kind in ('TSpinbox', 'TCombobox'):
+            for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+                self.canvas.unbind_class(kind, sequence)
         self.canvas.bind_all('<MouseWheel>', self._wheel)
         self.canvas.bind_all('<Button-4>', self._wheel)
         self.canvas.bind_all('<Button-5>', self._wheel)

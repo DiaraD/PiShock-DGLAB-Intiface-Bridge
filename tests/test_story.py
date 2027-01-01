@@ -164,6 +164,8 @@ class Player(Person):
             threading.Timer(0.1, self.hold, (2, 0.6)).start()
         elif text.startswith("The story is over"):
             self.tap(2, self.verdict)
+        elif "How strong was it" in text:
+            self.tap(2, getattr(self, "strong", 1))
         elif "again another time" in text:
             self.tap(2, getattr(self, "idea", 1))
         elif "every instruction" in text:
@@ -704,3 +706,105 @@ def test_a_button_windows_reports_gone_pauses_at_once(play, shub):  # noqa: F811
     shub._dg_event("device-status", (PAWS[1], "Disconnected"))
     assert wait_until(lambda: happened(run, "button lost"), 2)
     ended(run)
+
+
+# ---------------------------------------------------------------- strengths by hand, and "I am close"
+def strengths_of(shub):  # noqa: F811
+    cfg = shub.session_config()
+    cfg.kinds = {o.id: shub._output_family(o.id) for o in cfg.outputs}
+    return cfg, {o.name: o for o in cfg.outputs}
+
+
+def test_strengths_typed_by_hand_are_what_a_story_uses(play, shub):  # noqa: F811
+    from pishock_bridge.session import strengths
+    cfg, out = strengths_of(shub)
+    assert strengths.put(cfg, out["vibe-a"], top=30) == {"felt": 5, "top": 30}
+    assert strengths.put(cfg, out["vibe-a"], felt=40)["top"] == min(40, out["vibe-a"].ceiling)   # kept in order
+    strengths.put(cfg, out["vibe-a"], felt=10, top=30)
+    strengths.put(cfg, out["estim-a"], felt=4, good=9, top=14)
+    zap = strengths.put(cfg, out["shock"], felt=11, top=14, seconds=99)
+    assert zap == {"felt": 11, "top": 14, "seconds": out["shock"].max_seconds}
+    assert strengths.put(cfg, out["vibe-b"], top=500)["top"] == out["vibe-b"].ceiling            # never above Max
+    story.keep(LONG.format(came=""))
+    run = play(title="Q")
+    mine = {o.name: o for o in run.cfg.outputs}
+    assert [run._percent(mine["vibe-a"], s) for s in (0, 1, 100)] == [0, 10, 30]
+    assert [run._percent(mine["estim-a"], s) for s in (1, 50, 100)] == [4, 9, 14]
+    assert [run._zap_percent(mine["shock"], s) for s in (1, 100)] == [11, 14]
+    assert run._zap_seconds(mine["shock"]) == out["shock"].max_seconds
+
+
+def test_one_number_can_be_felt_without_buttons_or_voice(play, shub):  # noqa: F811
+    cfg, out = strengths_of(shub)
+    shub.start_try(out["vibe-a"].id, 20, 1.0)
+    manager = shub.ble_manager.managers[OPOSSUM_A]
+    channel = out["vibe-a"].id[-1].upper()
+    assert wait_until(lambda: manager.level(channel), 3)
+    assert ended(shub.device_test, 5) and not manager.level(channel)
+    shub.start_try(out["shock"].id, 500, 0.5)
+    assert ended(shub.device_test, 8) and shub.device_test.error == ""
+    assert shub.service.pulses[-1][2] == out["shock"].ceiling
+    shub.dg_status[COYOTE] = "Disconnected"
+    with pytest.raises(RuntimeError, match="not connected"):
+        shub.start_try(out["estim-a"].id, 5)
+
+
+def test_one_press_means_close_and_it_comes_back_lower(play, shub, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(storyplay, "CLOSE_GIVES", 0.0)
+    story.keep(LONG.format(came="came: calm\nclose: Not yet.\n").replace("level vibe 60", "level vibe 80"))
+    run = play(title="Q")
+    key = next(o.id for o in run.cfg.outputs if o.name == "vibe-a")
+    assert wait_until(lambda: run.scene == "on" and run.sent.get(key), 20)
+    full = run.sent[key]
+    time.sleep(0.8)
+    run.person.tap(2)
+    assert wait_until(lambda: run.sent[key] == 0, 2) and run.snapshot()["close"] and run.scene == "on"
+    assert wait_until(lambda: run.sent[key] > 0, 10)
+    assert wait_until(lambda: run.sent[key] == run._percent(run.cfg.output(key), 56), 10)        # 70 % of 80
+    assert run.sent[key] < full and run.levels[key] == 80 and run.scene == "on"
+    assert happened(run, "close")[0][3] == {"at": 80, "how": "close"}
+    run.person.tap(2, 3)                                         # three are still "I came"
+    assert ended(run, 20) and [e[1] for e in happened(run, "scene")][-1] == "calm"
+
+
+def test_a_press_that_means_something_else_is_not_close(play, shub):  # noqa: F811
+    story.keep("title: W\n[start]\ntask: Press button two.\nready press\nlevel vibe 90\n-> up\n[up]\non press -> edge\n"
+               "task: One press when you are close.\nwait 60\nend\n[edge]\nlevel all 0\nwait 2\n-> last\n"
+               "[last]\non press -> down\nlevel vibe 100\ntask: One press when you have come.\nwait 60\nend\n"
+               "[down]\nsay soft: Good.\nend")
+    run = play(title="W")
+    key = next(o.id for o in run.cfg.outputs if o.name == "vibe-a")
+    assert wait_until(lambda: run.scene == "up" and "press" in run.watch, 20)
+    assert not happened(run, "close")                            # the press for "ready" meant ready
+    time.sleep(0.3)
+    run.person.tap(2)
+    assert wait_until(lambda: run.scene == "last" and "press" in run.watch and run.sent.get(key), 20)
+    assert happened(run, "close")[0][3]["how"] == "press" and run.top < 80                       # learned from it
+    assert wait_until(lambda: run.sent[key] == run._percent(run.cfg.output(key), 100), 5)        # now he may come
+    run.person.tap(2)
+    assert ended(run, 20) and len(happened(run, "close")) == 1
+
+
+def test_recorded_lines_play_without_the_voice_model(play, shub, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(Voice, "status", lambda self: {"mic": True, "tts": False})
+    story.keep(LONG.format(came=""))
+    run = play(title="Q")
+    assert wait_until(lambda: run.scene == "on", 20)
+    run.stop()
+    run.thread.join(5)
+    monkeypatch.setattr(Voice, "line_file", lambda self, text, tone="neutral": None)
+    with pytest.raises(RuntimeError, match="not recorded"):
+        play(title="Q")
+
+
+@pytest.mark.parametrize("presses, before, after", [(1, 100, 100), (2, 100, 90), (3, 80, 90), (3, 100, 100), (2, 40, 40)])
+def test_his_word_on_the_strength_sets_the_next_story(play, shub, presses, before, after):  # noqa: F811
+    toys.save({**toys.load(), "strength": before})
+    story.keep("title: Z\n[start]\nsay: Hello.\nend")
+    Player.strong = presses
+    try:
+        run = play(title="Z")
+        assert ended(run, 20) and toys.load()["strength"] == after
+        assert happened(run, "strength")[0][3]["next"] == after and run.verdict == "keep"
+    finally:
+        del Player.strong

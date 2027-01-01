@@ -583,6 +583,17 @@ def test_stories_page_checks_adds_and_shows_a_story(window, tmp_path, monkeypatc
     page.save_toys()
     assert toys.load() == {"places": {k: v.get() for k, v in page.place_vars.items()}, "today": ["cage"], "strength": 100}
     assert "cage" in page.toy_note.get()
+    from pishock_bridge.session import strengths
+    page.fill_strengths()
+    output = next(o for o in page._strength_config().outputs if o.name == "vibe-a")
+    page.strength_vars[("vibe-a", "top")].set("35")
+    assert page.save_strength(output, "top")["top"] == 35
+    assert strengths.load()["vibes"]["numbers"]["feel"]["vibe-a"]["top"] == 35
+    page.strength_vars[("vibe-a", "top")].set("lots")
+    assert page.save_strength(output, "top") is None and page.strength_vars[("vibe-a", "top")].get() == "35"
+    page.strength.set("60 %")
+    page.save_toys()
+    assert toys.load()["strength"] == 60
     app.root.clipboard_clear()
     app.root.clipboard_append("title: Mine\n[start]\nsay: Hello.\n-> gone")
     page.paste()

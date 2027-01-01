@@ -3,6 +3,7 @@ about: About four minutes. Tries every part a story uses, with plain lines.
 needs: vibe, zap
 refusal: 1
 refused: Refused. One more on your debt.
+close: Good that you told me. Now it stops, until I say so. || Not yet. Breathe.
 
 [start]
 task: Lie on your back. Hold button one in your left hand and button two in your right, and raise both hands above your head. Press button two when you are there.

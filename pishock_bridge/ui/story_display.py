@@ -75,7 +75,10 @@ class StoryDisplay:
         breath = snap.get('counting') == 'breath'
         if breath:
             self.state.configure(text='HOLDING' if snap.get('holding') else 'BREATHE', fg=OK if snap.get('holding') else ALERT)
-        self.foot.configure(text='B2 three times: I came.   Hold B1: stop.' if breath else 'Hold B2 two seconds: refuse.   B2 three times: I came.   Hold B1: stop.')
+        self.foot.configure(text='Tap B2: I am close.   Three times: I came.   Hold B1: stop.' if breath else
+                            'B2 once: I am close.   Three times: I came.   Hold two seconds: refuse.   Hold B1: stop.')
+        if snap.get('close'):
+            self.state.configure(text='CLOSE: EVERYTHING WAITS', fg=ALERT)
         ready = snap.get('counting') == 'ready'
         left = snap.get('left_s')
         self.count.configure(text='PRESS B2' if ready else f'{left // 60}:{left % 60:02d}' if left is not None else '',

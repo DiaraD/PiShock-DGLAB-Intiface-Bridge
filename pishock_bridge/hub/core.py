@@ -371,6 +371,11 @@ class Hub:
         from ..session.ready import GettingReady
         return self.start_live(GettingReady, parts, **options)
 
+    def start_try(self, output_id: str, percent, seconds: float = 4.0, **options) -> dict:
+        """Feel one number of the Strengths card: one output for a few seconds, or one zap."""
+        from ..session.strengths import TryOut
+        return self.start_live(TryOut, output_id, percent, seconds, **options)
+
     def start_story(self, name: str, scene: str = '', **options) -> dict:
         from ..session.storyplay import StoryRun
         return self.start_live(StoryRun, name, scene, **options)

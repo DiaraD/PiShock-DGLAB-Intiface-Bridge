@@ -24,7 +24,7 @@ EVENTS = {  # what a story can wait for -> positions it needs (None: always ther
     "left": ("hands-up",), "right": ("hands-up",), "moved": tuple(POSITIONS), "fidget": ("hands-up", "kneel", "flat"),
 }
 MOVES = {"left", "right", "moved", "fidget"}       # seen in a button's angle or movement
-HEADERS = ("title", "about", "needs", "refusal", "refused", "minutes", "came")
+HEADERS = ("title", "about", "needs", "refusal", "refused", "minutes", "came", "close")
 SAID = {"said": r"\b(say|beg|tell)", "legs": r"\b(leg|thigh|knee)", "left": r"\bleft\b", "right": r"\bright\b", "tug": r"\b(pull|tug)", "press": r"\bpress"}   # what a task must name
 WORDS_S = 0.42              # seconds a spoken word takes, for the estimated length
 MAX_CHARS = 340
@@ -158,6 +158,11 @@ class Story:
     def ideas(self) -> dict[str, str]:
         """scene -> what the experiment is called"""
         return {s.name: s.idea for s in self.scenes.values() if s.idea}
+
+    def side_lines(self) -> list[tuple[str, str]]:
+        """What is only said when Diara refuses or is too close: the story plays without them, too."""
+        return ([(self.headers["refused"], "scold")] if self.headers.get("refused") else []) + [
+            (v, "tease") for v in (versions(self.headers["close"]) if self.headers.get("close") else [])]
 
     def lines(self) -> list[tuple[str, str]]:
         """Every line the voice will need: (text, tone), without the zap marks, each once, every version of it."""
@@ -465,6 +470,9 @@ def _exits(scene: Scene) -> list[tuple[int, str]]:
 
 
 def _names(story: Story, problems: list) -> None:
+    for text, _tone in story.side_lines():
+        if len(text) > MAX_CHARS:
+            problems.append(f"line 1: refused/close: too long ({len(text)} characters, at most {MAX_CHARS})")
     if story.came and story.came not in story.scenes:
         problems.append(f"line 1: came: there is no scene [{story.came}]")
     for scene in story.scenes.values():

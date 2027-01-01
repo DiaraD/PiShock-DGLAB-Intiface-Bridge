@@ -472,15 +472,23 @@ Plan:
 
 ## Stories
 
-*Stories* plays pre-written, branching stories without asking the Master ([how to write one](STORIES.md)). Three cards:
+*Stories* plays pre-written, branching stories without asking the Master ([how to write one](STORIES.md)). Four cards:
 
 - **Story:** pick one, *Start*, *Stop*, *Skip this part* (no debt), *Go on where it stopped*. *Add a copied story* takes
   it from the clipboard and checks it. *Keep / Change / Remove* and a note are your word on it; removed stories are only
   hidden.
-- **Get ready:** measures your positions, the zap that stings and the e-stim range, about 10 minutes for everything. Hold
+- **Strengths:** type how strong everything may get, before a story: weakest, good and strongest per output, and the zap's
+  length. *Try* lets you feel a number, without buttons or voice. *Today* turns vibes and e-stim down for one evening.
+- **Get ready:** only needed once per position, the results stay saved. It measures your positions, the zap that stings and the e-stim range, about 10 minutes for everything. Hold
   B2 for two seconds to skip a part, *Only this* repeats one.
-- **Toys:** where each output sits today, what else is within reach, and *Strength today* for vibes and e-stim (not zaps).
+- **Toys:** where each output sits today, and what else is within reach.
 
+**Your graphics card is full?** A story never asks the AI model. Once all its lines are recorded, it doesn't need the voice
+model either.
+**Close?** Press B2 once (in the breath round: a quick tap). Everything goes off for a moment and climbs back to a little
+less than before. The story learns where your edge is, and only lets go of it where you may come.
+**How strong was it?** The voice asks after every story. Two presses (too strong) turn *Today* down for the next one, three
+(too weak) turn it up.
 **You came early?** Press B2 three times, or say "I came". Everything goes off and the story ends gently, with no debt.
 **A toy drops out:** the big screen says *no connection*, the story goes on, and it climbs back over ten seconds when it
 returns. **A button drops out:** hold it for a few seconds to wake it. If it stays away for three minutes, the story goes

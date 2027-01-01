@@ -8,7 +8,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from ...session import story as book
-from ...session import storyplay
+from ...session import storyplay, strengths
 from ...session import toys as toybox
 from ...session.ready import PARTS as READY_PARTS
 from ..story_display import StoryDisplay
@@ -25,6 +25,8 @@ class StoriesPage(Page):
         self.last: dict = {}
         self._build_story()
         self.gap()
+        self._build_strengths()
+        self.gap()
         self._build_ready()
         self.gap()
         self._build_toys()
@@ -34,8 +36,8 @@ class StoriesPage(Page):
 
     # ------------------------------------------------------------ a story
     def _build_story(self):
-        card = Card(self.body, 'Story', 'Hold B2 for two seconds to refuse, press it three times when you come, '
-                                        'hold B1 to stop.')
+        card = Card(self.body, 'Story', 'B2 once: you are close. Three times: you came. Held for two seconds: you '
+                                        'refuse. B1 held: stop.')
         card.pack(fill='x')
         self.stop_button = ttk.Button(card.actions, text='Stop', style='Danger.TButton', command=self.stop)
         self.stop_button.pack(side='right')
@@ -95,6 +97,7 @@ class StoriesPage(Page):
         self.show_story(self.app.hub.story_status())
         self.show_ready(self.app.hub.getting_ready_status())
         self.fill_toys()
+        self.fill_strengths()
 
     on_show = rescan
 
@@ -118,9 +121,10 @@ class StoriesPage(Page):
         self.record_button.configure(state='disabled' if ready == total else 'normal')
         slow = state.get('engine') == 'chatterbox' and state.get('device') == 'cpu' and ready < total
         self.voice_note.set(
-            'It runs on the processor now, which is slow. Unload the AI model, then switch the engine to Cues only and '
+            'All recorded: it plays without the voice model and without the AI model.' if ready == total
+            else 'It runs on the processor now, which is slow. Unload the AI model, then switch the engine to Cues only and '
             'back to Chatterbox on the Voice page.' if slow
-            else '' if ready == total or state.get('tts') else str(state.get('detail') or 'The voice is not ready.'))
+            else '' if state.get('tts') else str(state.get('detail') or 'The voice is not ready.'))
 
     def on_audio(self, topic, _data):
         if topic in ('play.prepared', 'play.state', 'play.voice'):
@@ -269,7 +273,7 @@ class StoriesPage(Page):
     # ------------------------------------------------------------ getting ready
     def _build_ready(self):
         card = Card(self.body, 'Get ready (about 10 minutes for all)',
-                    'Measures you, so stories fit. The voice says what to do. Hold B2 for two seconds to skip a part.')
+                    'Only needed once: it stays saved. The voice says what to do. Hold B2 for two seconds to skip a part.')
         card.pack(fill='x')
         self.ready_stop = ttk.Button(card.actions, text='Stop', style='Danger.TButton', command=self.stop)
         self.ready_stop.pack(side='right')
@@ -324,6 +328,105 @@ class StoriesPage(Page):
                 mark.configure(text='·', fg=C.muted)
                 detail.set('')
 
+    # ------------------------------------------------------------ strengths
+    def _build_strengths(self):
+        card = Card(self.body, 'Strengths', 'Set them here before a story. Try lets you feel a number: a few seconds, or '
+                                            'one zap. Get ready can measure the same numbers, but you never have to.')
+        card.pack(fill='x')
+        self.try_stop = ttk.Button(card.actions, text='Stop', style='Danger.TButton', command=self.stop,
+                                   state='disabled')
+        self.try_stop.pack(side='right')
+        row = ttk.Frame(card.body, style='Card.TFrame')
+        row.pack(fill='x')
+        ttk.Label(row, text='Today', style='Card.TLabel', width=14).pack(side='left')
+        self.strength = tk.StringVar(value=f"{toybox.load()['strength']} %")
+        combo = ttk.Combobox(row, textvariable=self.strength, values=[f'{s} %' for s in toybox.STRENGTHS],
+                             state='readonly', width=8)
+        combo.pack(side='left')
+        combo.bind('<<ComboboxSelected>>', lambda e: self.save_toys())
+        ttk.Label(row, text='of these numbers, for vibes and e-stim. Lower lasts longer.',
+                  style='Faint.Card.TLabel').pack(side='left', padx=(S(10), 0))
+        self.strength_rows = ttk.Frame(card.body, style='Card.TFrame')
+        self.strength_rows.pack(fill='x', pady=(S(8), 0))
+        self.try_note = tk.StringVar()
+        wrap_label(card.body, textvariable=self.try_note, fill='x', pady=(S(6), 0))
+
+    def _strength_config(self):
+        cfg = self.app.hub.session_config()
+        cfg.kinds = {o.id: self.app.hub._output_family(o.id) for o in cfg.outputs}
+        return cfg
+
+    def fill_strengths(self):
+        for child in self.strength_rows.winfo_children():
+            child.destroy()
+        self.strength_vars, self.try_buttons = {}, []
+        self.strength.set(f"{toybox.load()['strength']} %")
+        try:
+            cfg = self._strength_config()
+        except Exception as exc:
+            self.try_note.set(f"Not set up yet: {exc}")
+            return
+        if self.try_note.get().startswith('Not set up yet'):
+            self.try_note.set('')
+        outputs = [o for o in cfg.outputs if strengths.family(cfg, o)]
+        for column, text in enumerate(('', 'Weakest', 'Good', 'Strongest', 'Seconds')):
+            ttk.Label(self.strength_rows, text=text, style='Faint.Card.TLabel').grid(
+                row=0, column=column, sticky='w', padx=(0, S(12)))
+        data, toys = strengths.load(), toybox.load()
+        for row, output in enumerate(outputs, 1):
+            place = toybox.place_of(toys, output.name)
+            name = output.name if place in ('somewhere else', output.name) else f'{output.name} ({place})'
+            ttk.Label(self.strength_rows, text=name, style='Card.TLabel', width=22).grid(row=row, column=0, sticky='w')
+            for key, value in strengths.numbers(data, cfg, output).items():
+                cell = ttk.Frame(self.strength_rows, style='Card.TFrame')
+                cell.grid(row=row, column={'felt': 1, 'good': 2, 'top': 3, 'seconds': 4}[key], sticky='w',
+                          padx=(0, S(12)), pady=S(2))
+                var = tk.StringVar(value=f'{value:g}')
+                top, step = (output.max_seconds, 0.5) if key == 'seconds' else (output.ceiling, 1)
+                box = ttk.Spinbox(cell, textvariable=var, from_=0.5 if key == 'seconds' else 0, to=top, increment=step,
+                                  width=5, command=lambda o=output, k=key: self.save_strength(o, k))
+                box.pack(side='left')
+                for event in ('<Return>', '<FocusOut>'):
+                    box.bind(event, lambda e, o=output, k=key: self.save_strength(o, k))
+                self.strength_vars[(output.name, key)] = var
+                if key != 'seconds':
+                    button = ttk.Button(cell, text='Try', style='Ghost.TButton',
+                                        command=lambda o=output, k=key: self.try_strength(o, k))
+                    button.pack(side='left', padx=(S(4), 0))
+                    self.try_buttons.append(button)
+
+    def save_strength(self, output, key):
+        """Returns what counts now for this output, or None when the field holds no number."""
+        cfg = self._strength_config()
+        now = strengths.numbers(strengths.load(), cfg, output)
+        try:
+            value = float(self.strength_vars[(output.name, key)].get().replace(',', '.'))
+        except ValueError:
+            value = None
+        if value is not None and value != now[key]:
+            now = strengths.put(cfg, output, **{key: value})
+            self.show_ready(self.app.hub.getting_ready_status())
+        for k, v in now.items():
+            self.strength_vars[(output.name, k)].set(f'{v:g}')
+        return now if value is not None else None
+
+    def try_strength(self, output, key):
+        now = self.save_strength(output, key)
+        if now is None:
+            return
+        try:
+            self.app.hub.start_try(output.id, now[key], now.get('seconds', strengths.TRY_S))
+        except Exception as exc:
+            self.try_note.set(f"Can't try it now: {exc}.")
+
+    def show_try(self, snap):
+        running = bool(snap.get('running'))
+        self.try_stop.configure(state='normal' if running else 'disabled')
+        for button in self.try_buttons:
+            button.configure(state='disabled' if self._busy() else 'normal')
+        self.try_note.set(f"{snap['output']}: {snap['percent']} %" + (
+            ' now' if running else f". {snap['error'].capitalize()}." if snap.get('error') else ', done.'))
+
     # ------------------------------------------------------------ toys
     def _build_toys(self):
         card = Card(self.body, 'Toys', 'Where each output sits today, and what else is within reach. Stories ask for '
@@ -351,15 +454,6 @@ class StoriesPage(Page):
             combo.grid(row=row, column=1, sticky='w', pady=S(2))
             combo.bind('<<ComboboxSelected>>', lambda e: self.save_toys())
             self.place_vars[output.name] = var
-        ttk.Label(self.toy_rows, text='Strength today', style='Card.TLabel').grid(row=98, column=0, sticky='w',
-                                                                                  pady=(S(8), 0))
-        self.strength = tk.StringVar(value=f"{toys['strength']} %")
-        combo = ttk.Combobox(self.toy_rows, textvariable=self.strength, values=[f'{s} %' for s in toybox.STRENGTHS],
-                             state='readonly', width=18)
-        combo.grid(row=98, column=1, sticky='w', pady=(S(8), 0))
-        combo.bind('<<ComboboxSelected>>', lambda e: self.save_toys())
-        ttk.Label(self.toy_rows, text='Vibes and e-stim in every story. Lower lasts longer.',
-                  style='Faint.Card.TLabel').grid(row=98, column=2, sticky='w', padx=(S(10), 0), pady=(S(8), 0))
         ticks = ttk.Frame(self.toy_rows, style='Card.TFrame')
         ticks.grid(row=99, column=0, columnspan=3, sticky='w', pady=(S(8), 0))
         ttk.Label(ticks, text='Here today:', style='Card.TLabel').grid(row=0, column=0, sticky='w', padx=(0, S(8)))
@@ -380,9 +474,15 @@ class StoriesPage(Page):
 
     # ------------------------------------------------------------ updates
     def on_session(self, topic, data):
-        if topic == 'session.ready':
+        if topic == 'session.try':
+            self.show_try(data)
+            if not data.get('running'):
+                self.show_story(self.app.hub.story_status())
+                self.show_ready(self.app.hub.getting_ready_status())
+        elif topic == 'session.ready':
             self.show_ready(data)
             if not data.get('running'):
+                self.fill_strengths()
                 self.show_story(self.app.hub.story_status())
                 self.check()
         elif topic == 'session.story':
