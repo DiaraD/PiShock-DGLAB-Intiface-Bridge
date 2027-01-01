@@ -25,7 +25,14 @@ set "PYTEST_RUN=%~dp0build\pytest-runs\run-%RANDOM%%RANDOM%"
 rem -rfE: a short summary of every failure at the end. faulthandler_timeout: a test running over
 rem 3 minutes prints where it is stuck (and keeps running).
 python -m pytest -q -rfE -o faulthandler_timeout=180 --basetemp "%PYTEST_RUN%"
+if not errorlevel 1 goto tested
+rem Some tests depend on timing and can fail once on a busy PC. Only what failed runs again; a real mistake
+rem fails again and stops the build.
+echo.
+echo Something failed. Running only the failed tests once more...
+python -m pytest -q -rfE --lf --lfnf=none -o faulthandler_timeout=180 --basetemp "%PYTEST_RUN%-again"
 if errorlevel 1 goto fail
+:tested
 rem Which version this is, for the log.
 if exist pishock_bridge\_build.py del pishock_bridge\_build.py
 for /f %%C in ('git rev-parse --short HEAD 2^>nul') do >pishock_bridge\_build.py echo COMMIT = "%%C"

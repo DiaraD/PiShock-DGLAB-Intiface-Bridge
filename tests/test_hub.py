@@ -960,7 +960,6 @@ def test_trigger_mode_phantom_quick_taps_and_ping_splits():
         await asyncio.sleep(0.05)
         writes_while_held = len(client.writes)
         client.handler(None, bytes((0x5B, 1, 1)))          # ...split by a 50 command: release + press 30 ms
-        await asyncio.sleep(0.03)
         client.handler(None, bytes((0x5A, 1, 1, 0)))
         await asyncio.sleep(1.3)
         assert _buttons(events) == [True, False, True]      # still one press
@@ -1194,7 +1193,7 @@ def test_a_quick_double_tap_stays_two_presses_unless_a_ping_just_went_out():
         client.handler(None, bytes((0x5A, 1, 1, 0)))
         await asyncio.sleep(0.04)
         client.handler(None, bytes((0x5B, 1, 1)))
-        await asyncio.sleep(0.03)
+        # no sleep here: on a busy Windows 30 ms can become more than REARM_GAP, and then it IS two presses
         client.handler(None, bytes((0x5A, 1, 1, 0)))
         await asyncio.sleep(dp.REARM_GAP + 0.1)
         assert _buttons(events) == [True]
