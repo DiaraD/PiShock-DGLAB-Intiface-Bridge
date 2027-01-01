@@ -173,6 +173,7 @@ class StoryRun(LiveRun):
         self.looked = 0.0
         self.close_from = time.monotonic()              # presses before this meant something else
         self.close_until = 0.0
+        self.came_from = 0.0                            # an answer or a "ready" before this is no part of three presses
         self.close_last = ""
         self.asking = False
         self.slips = 0                                  # how often a hand came down
@@ -414,7 +415,7 @@ class StoryRun(LiveRun):
         """Three brief presses of B2 in a row, or saying it. Counts once, and not after he was told to come."""
         if self.finished or self.state not in ("playing", "paused"):
             return False
-        taps = self.pressed("B2", now - max(CAME_S * self.pace, 0.6))
+        taps = self.pressed("B2", max(self.came_from, now - max(CAME_S * self.pace, 0.6)))
         said = any(t >= now - 3 and any(f" {w} " in f" {book.plain(text)} " for w in CAME_WORDS) for t, text in self.heard_at)
         return len(taps) >= 3 or said
 
@@ -929,7 +930,7 @@ class StoryRun(LiveRun):
         return answer.get("speech") if isinstance(answer, dict) else None
 
     def _do_ask(self, step, _scene) -> str:
-        self.asking = True
+        self.asking, self.came_from = True, time.monotonic()
         try:
             for attempt in range(2):
                 self.speak(book.spoken(step) if attempt == 0 else "One press for yes, two presses for no.", "neutral")
@@ -939,7 +940,7 @@ class StoryRun(LiveRun):
                     self.note("answer", answer=answer)
                     return step.targets[answer]
         finally:
-            self.asking = False
+            self.asking, self.came_from = False, time.monotonic()
         self.note("answer", answer="none")
         return step.targets.get("none", step.targets["no"])
 
@@ -961,7 +962,7 @@ class StoryRun(LiveRun):
                 self.stop("stopped: nobody pressed button two")
                 raise Stopped
         finally:
-            self.counting = ""
+            self.counting, self.came_from = "", time.monotonic()
         if position == "press":
             return
         if position == "hook":

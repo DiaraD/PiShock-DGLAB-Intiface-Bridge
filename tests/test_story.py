@@ -164,6 +164,8 @@ class Player(Person):
             threading.Timer(0.1, self.hold, (2, 0.6)).start()
         elif text.startswith("The story is over"):
             self.tap(2, self.verdict)
+        elif "Are you close?" in text:
+            self.tap(2, getattr(self, "close", 1))
         elif "How strong was it" in text:
             self.tap(2, getattr(self, "strong", 1))
         elif "again another time" in text:
@@ -805,3 +807,16 @@ def test_his_word_on_the_strength_sets_the_next_story(play, shub, presses, befor
         assert happened(run, "strength")[0][3]["next"] == after and run.verdict == "keep"
     finally:
         del Player.strong
+
+
+def test_ready_and_a_double_no_are_not_three_presses(play, shub, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(storyplay, "CAME_S", 60.0)               # as if it all happened within a moment
+    story.keep("title: N\n[start]\ntask: Lie down and press button two.\nready press\n"
+               "ask: Are you close? | yes -> down, no -> on, none -> down\n[on]\nsay: Good.\nend\n[down]\nsay: Done.\nend")
+    Player.close = 2
+    try:
+        run = play(title="N")
+        assert ended(run, 20) and [e[1] for e in happened(run, "scene")] == ["start", "on"]
+        assert not happened(run, "finished early")
+    finally:
+        del Player.close
