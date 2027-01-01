@@ -820,3 +820,15 @@ def test_ready_and_a_double_no_are_not_three_presses(play, shub, monkeypatch):  
         assert not happened(run, "finished early")
     finally:
         del Player.close
+
+
+def test_no_answer_to_a_check_counts_as_yes_at_once(play):
+    story.keep("title: C\n[start]\ntask: Lie down and press button two.\nready press\n"
+               "ask: Are you close? | yes -> stop, no -> on, none -> stop\n[on]\nend\n[stop]\nlevel all 0\nsay: Done.\nend")
+    Player.close = 0
+    try:
+        run = play(title="C")
+        assert ended(run, 20) and [e[1] for e in happened(run, "scene")] == ["start", "stop"]
+        assert happened(run, "answer")[0][3] == {"answer": "none"}
+    finally:
+        del Player.close

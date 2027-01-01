@@ -932,7 +932,8 @@ class StoryRun(LiveRun):
     def _do_ask(self, step, _scene) -> str:
         self.asking, self.came_from = True, time.monotonic()
         try:
-            for attempt in range(2):
+            # Where silence means the same as yes ("are you close?"), it isn't asked twice while everything runs on.
+            for attempt in range(1 if step.targets.get("none") == step.targets["yes"] else 2):
                 self.speak(book.spoken(step) if attempt == 0 else "One press for yes, two presses for no.", "neutral")
                 count = self.answer(8.0)
                 if count in (1, 2):
