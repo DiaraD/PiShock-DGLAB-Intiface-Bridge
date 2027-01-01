@@ -58,6 +58,9 @@ class FakeOpenWebUI:
 
             def _auth(self):
                 if self.headers.get("Authorization") != f"Bearer {owner.key}":
+                    # Read the request before refusing it: closing with unread data makes Windows cut the
+                    # connection, and the 401 never arrives (WinError 10053 stopped a build).
+                    self.rfile.read(int(self.headers.get("Content-Length", 0)))
                     self._send(401, {"detail": "Not authenticated"})
                     return False
                 return True
