@@ -5,6 +5,8 @@ the last one counts. Nothing here needs a button or the voice, and how the hands
 """
 from __future__ import annotations
 
+import time
+
 from .live import LiveRun, load_json, save_json
 from .ready import results_path
 
@@ -94,13 +96,24 @@ class TryOut(LiveRun):
         if not hub.output_connected(output_id):
             raise RuntimeError(f"{self.output.name} is not connected")
         self.used_labels = self.switched = ()             # the buttons stay as they are
+        self.really = ""
         self.percent, self.seconds = min(int(percent), int(self.output.ceiling)), float(seconds)
 
     def uses_output(self, output) -> bool:
         return output is self.output
 
     def snapshot(self) -> dict:
-        return {**super().snapshot(), "output": self.output.name, "percent": self.percent}
+        return {**super().snapshot(), "output": self.output.name, "percent": self.percent, "really": self.really}
+
+    def _look(self) -> str:
+        """What the Coyote itself says it gives, in its own numbers (0..200)."""
+        _family, device, channel = self.output.id.split(":")[0], self.output.id[6:-2].upper(), self.output.id[-1]
+        frame = self.hub.dg_frame.get(device) or {}
+        if not frame.get("actual"):
+            return ""
+        place = "AB".index(channel)
+        asked, gives = frame["asked"][place], frame["actual"][place]
+        return (f"asked {asked}, the Coyote gives {gives}" + (": its own limit holds it there" if gives < asked else ""))
 
     def run(self) -> None:
         self.say_text = f"{self.output.name}: {self.percent} %"
@@ -111,4 +124,13 @@ class TryOut(LiveRun):
                 self.error = f"the zap did not arrive: {problem}"
             return
         self.hub.session_level(self.output.id, self.percent)
+        if family(self.cfg, self.output) == "estim":
+            until = time.monotonic() + self.seconds * self.pace
+            self.wait(min(1.5, self.seconds))
+            self.really = self._look()
+            self.hub.log(f"Try {self.output.name} {self.percent} %: {self.really or 'the Coyote did not answer'}",
+                         source="session")
+            self._publish()
+            self.pump(None, max(0.0, until - time.monotonic()))
+            return
         self.wait(self.seconds)

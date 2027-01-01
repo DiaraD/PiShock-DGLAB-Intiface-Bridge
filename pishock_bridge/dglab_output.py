@@ -253,6 +253,10 @@ class DGOutputDriver:
         self._notified = []
         self.packet_count = 0
         self.traffic = None     # link_load.Traffic: counts messages, for the log
+        self.asked = (0, 0)     # Coyote 3.0: the strengths sent last (0..200), and ...
+        self.actual: tuple | None = None      # ... what it says it really gives (B1)
+        self._sequence = 0
+        self._told: set = set()
         self._zeros = 0         # zero frames in a row
         self._written = 0.0
         self.on_frame = on_frame
@@ -281,6 +285,14 @@ class DGOutputDriver:
             self._notified.append(frame[:4])
             if len(self._notified) > 6:
                 self._notified.pop(0)
+        if self.kind == COYOTE3 and len(frame) >= 4 and frame[0] == 0xB1:
+            self.actual = (frame[2], frame[3])
+            if frame[1] == self._sequence:
+                for channel, asked, gives in zip('AB', self.asked, self.actual):
+                    if gives < asked and (channel, gives) not in self._told:
+                        self._told.add((channel, gives))
+                        self.emit(f'{self.kind}: channel {channel} was asked for {asked} of 200 and gives {gives}. '
+                                  'That is the limit stored in the Coyote itself (DG-LAB app)')
         # No inferred command changes, autonomous stops, or waveform adjustments.
 
     def _pattern_samples(self, channel: str, level: int) -> tuple:
@@ -378,11 +390,15 @@ class DGOutputDriver:
                                    waveform=self.options.coyote_waveform,
                                    set_strength=self._last_levels != (a, b))
                     sample_a, sample_b = tuple(packet[8:12]), tuple(packet[16:20])
+                    if packet[1]:            # a new strength: with a number on it the Coyote answers what it really gives
+                        self._sequence = self._sequence % 15 + 1
+                        self.asked, self.actual = (packet[2], packet[3]), None
+                        packet = bytes((packet[0], self._sequence << 4 | packet[1])) + packet[2:]
                     await self._write(packet)
                 self._last_levels = (a, b)
                 self.packet_count += 1
                 if self.on_frame is not None and (self.packet_count % 5 == 1 or self._zeros > IDLE_AFTER):
-                    self.on_frame({'packet_count': self.packet_count,
+                    self.on_frame({'packet_count': self.packet_count, 'asked': self.asked, 'actual': self.actual,
                                    'A': {'level': a * 5, 'samples': sample_a},
                                    'B': {'level': b * 5, 'samples': sample_b}})
                 await asyncio.sleep(TICK_SECONDS)

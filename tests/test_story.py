@@ -832,3 +832,12 @@ def test_no_answer_to_a_check_counts_as_yes_at_once(play):
         assert happened(run, "answer")[0][3] == {"answer": "none"}
     finally:
         del Player.close
+
+
+def test_trying_e_stim_shows_what_the_coyote_really_gives(play, shub):  # noqa: F811
+    cfg = shub.session_config()
+    output = next(o for o in cfg.outputs if o.name == "estim-b")
+    shub.dg_frame[output.id[6:-2].upper()] = {"asked": (0, 122), "actual": (0, 30)}
+    shub.start_try(output.id, 80, 1.0)
+    run = shub.device_test
+    assert ended(run, 10) and "asked 122, the Coyote gives 30: its own limit" in run.snapshot()["really"]

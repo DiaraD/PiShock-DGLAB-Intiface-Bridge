@@ -425,7 +425,8 @@ class StoriesPage(Page):
         for button in self.try_buttons:
             button.configure(state='disabled' if self._busy() else 'normal')
         self.try_note.set(f"{snap['output']}: {snap['percent']} %" + (
-            ' now' if running else f". {snap['error'].capitalize()}." if snap.get('error') else ', done.'))
+            ' now' if running else f". {snap['error'].capitalize()}." if snap.get('error') else ', done.')
+            + (f" {snap['really'][:1].upper()}{snap['really'][1:]}." if snap.get('really') else ''))
 
     # ------------------------------------------------------------ toys
     def _build_toys(self):

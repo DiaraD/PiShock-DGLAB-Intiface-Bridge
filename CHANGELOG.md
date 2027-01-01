@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — what the Coyote really gives (Diara, 2027-01-01)
+
+- **The Coyote has a strength limit of its own,** set in the DG-LAB app and kept when it is switched off. It never goes above it, and the bridge didn't know: *Try* at 78 and 100 could feel like 20. *Strengths → Try* now shows what was asked and what the Coyote says it gives (of 200), and the log says when its limit holds it back. Nothing gets stronger by this, and the bridge still doesn't change that limit.
+
 ## Unreleased — room on the radio (log of 2027-01-01, *Pull 5*)
 
 - **Buttons and the Opossum ask Windows for a calmer link.** Every link met every 15 ms, whatever was sent; with six devices that left the radio hardly a gap. In *Pull 5* the Coyote broke off six times and then couldn't connect any more: found, but timed out. The Coyote keeps the fast rhythm, the others make room for it (Windows 11; older Windows stays as it was).
