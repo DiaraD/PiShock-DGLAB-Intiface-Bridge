@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 from dataclasses import dataclass, field
 from typing import Callable
 from .dglab_patterns import ChannelProfile, samples_for_frame, frequencies_for_frame
@@ -24,6 +25,8 @@ CHAR_WRITE = '0000150a-0000-1000-8000-00805f9b34fb'
 CHAR_NOTIFY = '0000150b-0000-1000-8000-00805f9b34fb'
 TICK_SECONDS = 0.1
 NOTIFY_TIMEOUT = 4.0   # notifications are diagnostic only; never block output on them
+IDLE_SECONDS = 1.0     # nothing to play on either channel: one zero frame a second is enough
+IDLE_AFTER = 5         # zero frames at the full rate first, so going silent is never a single packet
 WRITE_TIMEOUT = 3.0    # a GATT write that hangs this long is reported as an error
 OPOSSUM = 'Opossum vibration controller (V1)'
 COYOTE3 = 'DG-LAB Coyote e-stim 3.0'
@@ -249,6 +252,9 @@ class DGOutputDriver:
         self._last_levels: tuple[int, int] | None = None
         self._notified = []
         self.packet_count = 0
+        self.traffic = None     # link_load.Traffic: counts messages, for the log
+        self._zeros = 0         # zero frames in a row
+        self._written = 0.0
         self.on_frame = on_frame
         self._subscribed = False
         # Most DG-LAB manuals list this as a Write characteristic; Bleak must
@@ -268,6 +274,8 @@ class DGOutputDriver:
         self.levels[channel] = _range(level, 0, 20, 'Intiface level')
 
     def notification(self, sender, packet):
+        if self.traffic is not None:
+            self.traffic.into()
         frame = bytes(packet)
         if len(frame) >= 3 and frame[0] in (0xB1, 0xB3):
             self._notified.append(frame[:4])
@@ -290,6 +298,8 @@ class DGOutputDriver:
         return (100, 100, 100, 100)
 
     async def _write(self, packet: bytes, char: str = CHAR_WRITE, response: bool | None = None):
+        if self.traffic is not None:
+            self.traffic.out()
         used = await gatt_write(self.client, char, packet, self._response if response is None else response,
                                 WRITE_TIMEOUT)
         if response is None and used != self._response:
@@ -326,6 +336,12 @@ class DGOutputDriver:
         try:
             while self.client.is_connected:
                 a, b = self.levels['A'], self.levels['B']
+                silent = not a and not b and self._last_levels == (0, 0)
+                if silent and self._zeros >= IDLE_AFTER and time.monotonic() - self._written < IDLE_SECONDS:
+                    await asyncio.sleep(TICK_SECONDS)      # a new level still goes out within one tick
+                    continue
+                self._zeros = self._zeros + 1 if silent else 0
+                self._written = time.monotonic()
                 sample_a = self._pattern_samples('A', a)
                 sample_b = self._pattern_samples('B', b)
                 if self.kind == OPOSSUM:
@@ -365,7 +381,7 @@ class DGOutputDriver:
                     await self._write(packet)
                 self._last_levels = (a, b)
                 self.packet_count += 1
-                if self.on_frame is not None and self.packet_count % 5 == 1:
+                if self.on_frame is not None and (self.packet_count % 5 == 1 or self._zeros > IDLE_AFTER):
                     self.on_frame({'packet_count': self.packet_count,
                                    'A': {'level': a * 5, 'samples': sample_a},
                                    'B': {'level': b * 5, 'samples': sample_b}})

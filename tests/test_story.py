@@ -108,7 +108,12 @@ class Player(Person):
 
     def _stream(self):
         while not self.over:
+            run = self.hub.device_test          # like the real buttons: movement only from those in movement mode
+            moving = run.raw_now if run is not None else {"B1", "B2", "B3", "B4"}
             for n, angle in ((1, self.angle[1]), (2, self.angle[2]), (3, self.UP), (4, self.body)):
+                if f"B{n}" not in moving:
+                    self.hub._dg_event("pawprint", (PAWS[n], "heartbeat", {"source": "ping"}))
+                    continue
                 self.hub._dg_event("pawprint", (PAWS[n], "raw", {
                     "pressed": False, "acceleration": self.legs if n == 4 and self.legs else self.motion, "angle": list(angle), "voltage": 0, "sequence": 0,
                     "tilt": 0}))
@@ -659,3 +664,43 @@ def test_a_scene_called_down_is_the_ending_and_everything_stays_off(play, shub):
         loudest = max([loudest, *run.sent.values()])
         time.sleep(0.02)
     assert loudest == 0 and run.error == ""
+
+
+QUIET = """title: Quiet
+[start]
+task: Lie down and press button two.
+ready hands-up
+-> up
+[up]
+task: Keep your hands up.
+wait 4: moved -> rest, time -> rest
+[rest]
+say: Rest now.
+wait 30
+-> over
+[over]
+say: Done.
+end"""
+
+
+def test_a_story_asks_for_movement_only_where_a_scene_reads_it(play, shub):  # noqa: F811
+    story.keep(QUIET)
+    run = play("story", "Quiet")
+    assert run.raw_now == {"B1", "B2"}
+    assert wait_until(lambda: run.scene == "rest", 30) and wait_until(lambda: run.raw_now == {"B1"}, 5)
+    modes = {a[-2:]: c for a, c in shub.ble_manager.sensor_modes[-1].items()}
+    sent = {label: modes[run.buttons[label][-2:].upper()] for label in ("B1", "B2", "B3", "B4")}
+    assert {k: v["detection"] for k, v in sent.items()} == {"B1": "raw", "B2": "trigger", "B3": "trigger", "B4": "trigger"}
+    assert not any(v["motion_events"] for v in sent.values())
+    ended(run)
+    assert not run.error and not happened(run, "button lost")
+
+
+def test_a_button_windows_reports_gone_pauses_at_once(play, shub):  # noqa: F811
+    story.keep(QUIET)
+    run = play("story", "Quiet")
+    assert wait_until(lambda: run.scene == "rest", 30)
+    shub._dg_event("device-status", (PAWS[3], "Disconnected"))        # not needed here: the story goes on
+    shub._dg_event("device-status", (PAWS[1], "Disconnected"))
+    assert wait_until(lambda: happened(run, "button lost"), 2)
+    ended(run)

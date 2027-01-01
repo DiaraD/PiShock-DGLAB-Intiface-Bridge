@@ -15,6 +15,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
+from . import link_load
+
 ADDRESS_RE = re.compile(r"^(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$")
 
 
@@ -186,6 +188,7 @@ async def connect_paired_windows(address: str):
 # One connection attempt at a time, across every device: parallel attempts from several workers are the
 # hardest thing for a Windows Bluetooth adapter, and a busy adapter drops links it already holds.
 CONNECT_GATE = threading.Lock()
+BUTTON_WAITS = (2.0, 2.0, 2.0, 5.0)     # B1/B2: quick at first, then with air for the links that are still up
 WAITING_FIRST: set = set()  # managers that go before every other reconnect (B1 and B2 while something runs)
 CONNECT_LIMIT_S = 12.0      # the most one BLE connect may take, service discovery included
 
@@ -300,7 +303,10 @@ class DGConnectionManager:
         self.connector = connector or reconnect_remembered
         self.pairer = pairer or pair_initial
         self.retry_seconds = retry_seconds
-        self.preferred = 0         # 1: needed right now, retried often; 2: also before every other device
+        self.preferred = 0         # 1: needed right now, retried often; 2: also before every other device;
+                                   # -1: not needed by what runs now, so not searched for until it is over
+        self.traffic = None        # link_load.Traffic while connected
+        self._counted = None       # (client, address) whose messages are counted
         self.failures = 0          # reconnects that failed in a row: they space out (retry_delay)
         self.output_config = {'enabled': {'A': False, 'B': False},
                               'url': 'ws://127.0.0.1:54817', 'options': None,
@@ -363,10 +369,16 @@ class DGConnectionManager:
     def _wait(self) -> float:
         """Seconds between two tries."""
         delay = retry_delay(self.retry_seconds, self.failures)
-        return min(delay, {2: 2.0, 1: 15.0}.get(self.preferred, delay))
+        if self.preferred == 2:
+            return BUTTON_WAITS[min(self.failures, len(BUTTON_WAITS) - 1)]
+        if self.preferred == 1:
+            return 15.0 if self.failures <= 2 else 30.0
+        return delay
 
     def _my_turn(self, waited: float) -> bool:
         """B1 and B2 go first, but a button that stays away doesn't keep the rest waiting longer than a minute."""
+        if self.preferred < 0 and not self.once:
+            return False                 # every search takes radio time from the links that are in use
         if self.preferred == 2:
             WAITING_FIRST.add(id(self))
             return True
@@ -376,7 +388,7 @@ class DGConnectionManager:
         self.preferred = level
         if level < 2:
             WAITING_FIRST.discard(id(self))
-        if level:
+        if level > 0:
             self.failures = 0
 
     def reconnect(self):
@@ -592,6 +604,7 @@ class DGConnectionManager:
                             await self._release_link(current)
                         current = active = None
                 if current is not None and not current.is_connected:
+                    self._link_lost()
                     failed_output_client = None
                     await stop_output()
                     await stop_sensor()
@@ -608,6 +621,7 @@ class DGConnectionManager:
                         and CONNECT_GATE.acquire(blocking=False)):
                     attempted = time.monotonic()
                     self.events.put(("status", f"Reconnecting {self.remembered.label} without pairing mode…"))
+                    link_load.searching(self.remembered.label)
                     try:
                         import sys
                         if self.connector is reconnect_remembered:
@@ -641,7 +655,10 @@ class DGConnectionManager:
                                          + (f"next try in {wait:.0f} s" if self.auto_connect else
                                             "press Reconnect to try again")))
                     finally:
+                        attempted = time.monotonic()     # the pause counts from the end of a search, not its start
+                        link_load.search_over()
                         CONNECT_GATE.release()
+                self._count_link(current, active)
                 cfg = self.output_config
                 enabled = cfg['enabled']
                 supported = active is not None and active.kind in OUTPUT_KINDS
@@ -673,10 +690,12 @@ class DGConnectionManager:
                                 detection=opts.get('detection', 'trigger'),
                                 tilt_threshold=int(opts.get('tilt_threshold', 30)),
                                 tilt_reference=opts.get('tilt_reference'))
+                            sensor.motion_events = bool(opts.get('motion_events', True))
                         else:
                             sensor = CivetSession(
                                 current, lambda kind, data, a=addr: self.events.put(('civet', (a, kind, data))),
                                 squeeze_kpa=float(opts.get('squeeze_kpa', 10)))
+                        sensor.traffic = self.traffic
                         sensor_task = asyncio.create_task(sensor.run())
                         sensor_client = current
                         self._sensor = sensor
@@ -698,6 +717,7 @@ class DGConnectionManager:
                     driver = DGOutputDriver(current, active.kind, lambda msg: self.events.put(('status', msg)),
                                             cfg['options'],
                                             on_frame=lambda frame, a=addr: self.events.put(('output-frame', (a, frame))))
+                    driver.traffic = self.traffic
                     with self._sources_lock:   # a new writer (e.g. after a reconnect) resumes held levels
                         for ch in ('A', 'B'):
                             driver.levels[ch] = max(self.sources[ch].values(), default=0)
@@ -726,6 +746,7 @@ class DGConnectionManager:
                             # connected ("the object has been closed"): drop it, show it as disconnected, and
                             # let the normal reconnect build a fresh link. Before, the device stayed "Connected"
                             # and every level went nowhere.
+                            self._link_lost()
                             await stop_sensor()
                             await self._release_link(current, quiet=True)
                             address, label = active.address, active.label
@@ -768,8 +789,27 @@ class DGConnectionManager:
         finally:
             await stop_output('all')
             await stop_sensor()
+            self._count_link(None, None)
             if current is not None:
                 await self._release_link(current)
+
+    def _count_link(self, current, active) -> None:
+        """Start counting on a new link; stop (without calling it a drop) when it was let go on purpose."""
+        if current is None or active is None:
+            if self._counted is not None:
+                link_load.link_down(self._counted[1])
+            self._counted = self.traffic = None
+        elif self._counted is None or self._counted[0] is not current:
+            self._counted = (current, active.address)
+            self.traffic = link_load.link_up(active.address, active.label)
+
+    def _link_lost(self) -> None:
+        """A link that broke by itself: log what was going on, and pass it on (a story puts it in its report)."""
+        drop = link_load.link_down(self._counted[1]) if self._counted is not None else None
+        self._counted = self.traffic = None
+        if drop is not None:
+            self.events.put(("link-drop", drop))
+            self.events.put(("status", f"{drop['device']}: {link_load.describe(drop)}"))
 
     async def _release_link(self, client, quiet: bool = False) -> bool:
         """Disconnect and say whether it worked. A link Windows still holds after the bridge is gone keeps the
@@ -853,10 +893,12 @@ class DGMultiConnectionManager:
         return address.upper().replace('-', ':') in self.devices
 
     def prefer(self, needed: dict) -> None:
-        """{address: 1 or 2}: devices something needs right now; everything else goes back to normal."""
+        """{address: 1 or 2}: devices something needs right now. The others aren't searched for meanwhile (they
+        stay connected if they are); with nothing needed everything goes back to normal."""
+        rest = -1 if needed else 0
         for address, manager in self.managers.items():
             if hasattr(manager, 'prefer'):
-                manager.prefer(needed.get(address.upper(), 0))
+                manager.prefer(needed.get(address.upper(), rest))
 
     def reconnect(self, address: str | None = None):
         if address is None:
@@ -908,6 +950,14 @@ class DGMultiConnectionManager:
         self.output_session = {a.upper().replace('-', ':'): set(c) for a, c in (session or {}).items()}
         for address, manager in self.managers.items():
             self._configure(address, manager)
+
+    def configure_sensors(self, pawprint: dict) -> None:
+        """New sensor settings only, and only for the sensors whose settings changed (a story switches modes)."""
+        before = self.pawprint_config
+        self.pawprint_config = {a.upper().replace('-', ':'): dict(c) for a, c in pawprint.items()}
+        for address, manager in self.managers.items():
+            if self.pawprint_config.get(address) != before.get(address):
+                self._configure(address, manager)
 
     def _configure(self, address, manager):
         if not hasattr(manager, 'configure_outputs'):

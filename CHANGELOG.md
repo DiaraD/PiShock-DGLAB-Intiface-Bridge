@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased — fewer Bluetooth messages (Diara, 2027-01-01)
+
+All toys and buttons share one Bluetooth adapter. This sends and reads as little as possible over it, and logs what was going on when a link drops.
+
+- **Stories use movement mode only where a scene reads it.** A button in that mode sends ten messages a second; it used to stay on for the whole story. Now it is on for a button only while its angle or movement counts; the others just report presses. B1 never leaves movement mode in the middle of a story, because a button ignores presses for a moment after that switch and B1 has to stop at any time.
+- **Movement reports nobody listened to are off** during stories and tests.
+- **A toy with nothing to play gets one message a second** instead of ten. A new level still goes out within a tenth of a second, and switching off is still repeated at the full rate first.
+- **Searching for a lost device takes less radio time.** A search for B1 or B2 lasted up to 8 seconds with 2 seconds in between, over and over, while the other links needed the adapter. Now three quick tries, then 5 seconds in between. Toys and B3/B4: 15, then 30 seconds. The pause counts from the end of a search.
+- **Devices a story doesn't use aren't searched for** until it is over (Reconnect still works).
+- **Every dropped link is explained in the log and in *Copy the report*:** how long it was up, messages a second on every link in the last ten seconds, and whether the bridge was searching for something. The report also has the messages a second at the start of every scene.
+- A lost button is noticed as soon as Windows reports it. A link that breaks while a button is held no longer counts as a press. A button let go during a mode switch no longer stays "held".
+
 ## Unreleased — after the first real story (log 2026-12-25)
 
 - **Fix: every zap was sent at 20 %.** *Max shock* on the PiShock page (20 % unless changed) cut every zap of stories, measurements and sessions, while they showed 40 to 60 %. That limit is now part of what they count with, and *Zaps that sting* says which one to raise. Older measurements of it are ignored: measure it again. A story's zap now also lasts as long as the one that was measured.

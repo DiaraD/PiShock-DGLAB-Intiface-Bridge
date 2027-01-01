@@ -354,8 +354,9 @@ class Hub:
         run.running = True
         self.push()
         needed = {b.split(':', 1)[-1].upper(): 2 if label in ('B1', 'B2') else 1
-                  for label, b in run.buttons.items() if b and label in run.raw_labels}
-        needed.update({OutputId.parse(o.id).device.upper(): 1 for o in cfg.outputs if o.id.startswith('dglab:')})
+                  for label, b in run.buttons.items() if b and label in run.used_labels}
+        needed.update({OutputId.parse(o.id).device.upper(): 1 for o in cfg.outputs
+                       if o.id.startswith('dglab:') and run.uses_output(o)})
         self.ble_manager.prefer(needed)              # these come back fast when a link drops, B1 and B2 first
         run.start()
         return run.snapshot()
@@ -436,19 +437,24 @@ class Hub:
         return self.live_status(GettingReady)
 
     def _test_pawprint(self, options: dict) -> dict:
-        """The buttons a test or story reads movement from are in movement mode while it runs (never saved)."""
+        """The buttons a test or story reads movement from right now are in movement mode (never saved); the others
+        only report presses: ten messages a second less, each."""
         test = self.device_test
         if test is None:
             return options
         out = {address.upper(): dict(values) for address, values in options.items()}
-        for label in test.raw_labels:
+        for label in test.used_labels if test.running else test.switched:
             address = test.buttons[label].split(':', 1)[-1].upper()
             if not address:
                 continue
             # Afterwards the mode is always named: a button whose settings don't name one would otherwise keep
             # the movement mode, where a quick B1 tap can be missed.
-            mode = 'raw' if test.running else out.get(address, {}).get('detection', 'trigger')
-            out[address] = {**out.get(address, {}), 'detection': mode}
+            values = out.get(address, {})
+            if test.running:
+                out[address] = {**values, 'detection': 'raw' if label in test.raw_now else 'trigger',
+                                'motion_events': False}       # Exact mode's own movement reports: nobody listens
+            else:
+                out[address] = {**values, 'detection': values.get('detection', 'trigger')}
         return out
 
     def output_level_now(self, output_id: str) -> int:
@@ -842,6 +848,12 @@ class Hub:
             elif self.settings.api_enabled or self.settings.osc_enabled or self.settings.http_enabled:
                 self.ensure_server()
         self.audio_sync()
+
+    def push_sensors(self) -> None:
+        """Only the buttons' modes: the toys' settings and outputs aren't touched (any thread)."""
+        with self.lock:
+            self.ble_manager.configure_sensors(
+                self._test_pawprint({**self.settings.civet, **self.settings.pawprint}))
 
     def saved_profile(self, address: str, channel: str) -> ChannelProfile:
         saved = self.settings.dglab_patterns.get(address, {}).get(channel)

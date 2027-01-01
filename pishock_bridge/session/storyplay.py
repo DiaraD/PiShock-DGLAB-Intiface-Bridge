@@ -11,6 +11,7 @@ from __future__ import annotations
 import random
 import time
 
+from .. import link_load
 from . import story as book
 from . import toys as toybox
 from .ledger import Ledger
@@ -20,6 +21,7 @@ from .ready import POSITIONS, results_path, swings
 REFUSE_S = 2.0
 CONFIRM_S = 0.6             # a hand must stay away this long: a quick swing is free
 LOST_S = 3.0                # no reading from a button this long: it is gone
+LOST_QUIET_S = 4.5          # the same for a button that only reports presses (it answers once a second)
 LOST_WAIT_S = 180.0
 READY_AGAIN_S = 45.0
 ROUGH_LIMIT = 45            # angle units, until the position has been measured
@@ -119,6 +121,8 @@ class StoryRun(LiveRun):
         self.debt_before = self.ledger.debt
         self.scene = scene if scene in self.story.scenes else self.story.first
         self.visits: dict[str, int] = {}
+        self.raw_now = self.story.reads(self.scene)
+        self.mode_since = time.monotonic()
         self.task = ""
         self.line = {"tone": "neutral", "text": ""}
         self.state = "preparing"
@@ -172,8 +176,33 @@ class StoryRun(LiveRun):
             return max(0, int(self.breath_left + 0.99))
         return max(0, round(self.left_until - time.monotonic())) if self.counting else None
 
+    def uses_output(self, output) -> bool:
+        return super().uses_output(output) and toybox.place_of(self.toys, output.name) != "not used"
+
+    def _modes(self, scene) -> None:
+        """Movement mode only for the buttons this scene reads. Every button in it sends ten messages a second over
+        the one Bluetooth adapter all links share."""
+        need = self.story.reads(scene.name, self.position)
+        if self.position and self.story.still_counts(scene.name):
+            need |= book._turning(self.position)         # its angle at "ready" is still compared with
+        for following in self.story.ways(scene.name)[0]:
+            need |= self.story.reads(following, self.position) & self.raw_now      # no off and on again
+        now = time.monotonic()
+        for label in self.raw_now - need:
+            # Back to presses only. Not for B1: a button ignores presses for a moment after that switch, and B1 has
+            # to stop at any moment. Not in the middle of a press either.
+            if label == "B1" or label in self._down or self.pressed(label, now - 1.5):
+                need.add(label)
+        if need != self.raw_now:
+            self.raw_now, self.mode_since = need, now
+            self.note("movement mode", buttons=sorted(need))
+            self.hub.push_sensors()
+
     def _event(self, topic: str, data: dict) -> None:
         super()._event(topic, data)
+        if topic == "dglab.link-drop":
+            self.note("link drop", **data)
+            return
         # A pull on B3 that the scene isn't waiting for means "I like this": only noted, nothing happens.
         if topic == "pawprint.button" and data.get("pressed") and self.state == "playing" \
                 and self._label(data.get("sensor")) == "B3" and "tug" not in self.watch and self.position != "hook":
@@ -216,7 +245,8 @@ class StoryRun(LiveRun):
             if scene.most and self.visits[scene.name] > scene.most:
                 self.scene = scene.then
                 continue
-            self.note("scene", visit=self.visits[scene.name])
+            self.note("scene", visit=self.visits[scene.name], messages=link_load.now())
+            self._modes(scene)
             before = dict(self.levels)
             try:
                 following = self._play_scene(scene)
@@ -372,10 +402,15 @@ class StoryRun(LiveRun):
     def _lost(self, now: float) -> str:
         labels = {"B1", "B2"} | set(POSITIONS[self.position][1] if self.position else ())
         for label in sorted(labels):
-            rows = self.readings.get(label)
-            last = rows[-1][0] if rows else self.began + 5     # the mode change takes a moment
-            if now - last > LOST_S:
+            if label in self.cut:
                 return label
+            if label in self.raw_now:
+                last = max(self.seen.get(label, self.began + 5), self.mode_since + 1)   # the switch takes a moment
+                if now - last > LOST_S:
+                    return label
+            elif label not in self._down:                # held down it isn't asked, so it can't answer
+                if now - max(self.seen.get(label, self.began + 5), self.mode_since + 1) > LOST_QUIET_S:
+                    return label
         return ""
 
     def _happened(self, event: str, since: float, now: float) -> bool:
@@ -914,10 +949,10 @@ class StoryRun(LiveRun):
         self.state = "paused"
         self.speak(f"Pause. Button {number} is gone, and everything is off. Press and hold it for a few seconds to wake it."
                    + ("" if label == "B2" else " Or press button two three times if you are done."), "neutral")
-        rows = self.readings[label]
 
         def here():
-            return bool(rows) and rows[-1][0] > paused and time.monotonic() - rows[-1][0] < 1.0
+            seen = self.seen.get(label, 0.0)
+            return label not in self.cut and seen > paused and time.monotonic() - seen < 1.5
         self.pump(lambda: here() or self._has_come(time.monotonic()), LOST_WAIT_S * self.pace)
         if not here():
             return False                                 # done, or it stays gone: the story still ends well

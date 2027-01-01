@@ -1,7 +1,8 @@
 """What the device test, the calibration and the stories share: a thread that says lines, listens to the buttons,
 the movement and the microphone, and drives the session's outputs. No Master.
 
-* B1 and B2 (and whatever ``raw_labels`` adds) run in movement mode while it runs; the saved mode comes back.
+* The buttons in ``raw_now`` are in movement mode (ten readings a second, each), the others only report presses;
+  the saved mode comes back. A test keeps all its ``raw_labels`` there, a story only those its scene needs.
 * In that mode a touch can count as a press, so B1 held for STOP_HOLD_S stops. The spoken safeword stops too.
 * The hub allows one of these at a time, and never next to a session (``Hub.start_live``).
 """
@@ -49,6 +50,11 @@ class LiveRun:
         self.error = ""
         self.alive_at = time.monotonic()                    # the hub releases everything when this stands still
         self.stalled = False
+        self.raw_now: set[str] = set(self.raw_labels)       # in movement mode right now
+        self.used_labels = tuple(b for b, sensor in self.buttons.items() if sensor)
+        self.switched = self.used_labels                    # whose saved mode comes back afterwards
+        self.seen: dict[str, float] = {}                    # label -> last sign of life, in either mode
+        self.cut: set[str] = set()                          # buttons whose link Windows reported gone
         self.readings: dict[str, deque] = {b: deque(maxlen=3000) for b in self.raw_labels}
         self.presses: list[tuple[str, float, float]] = []   # (label, time, held for)
         self._down: dict[str, float] = {}
@@ -60,6 +66,9 @@ class LiveRun:
         self._stop = threading.Event()
         self._queue: queue.Queue | None = None
         self.thread: threading.Thread | None = None
+
+    def uses_output(self, output) -> bool:
+        return output.ceiling > 0
 
     def snapshot(self) -> dict:
         return {"running": self.running, "say": self.say_text, "error": self.error}
@@ -128,6 +137,17 @@ class LiveRun:
 
     def _event(self, topic: str, data: dict) -> None:
         now = time.monotonic()
+        if topic == "dglab.device-status":
+            address, state = data
+            label = next((b for b, s in self.buttons.items() if s and s.endswith(str(address).lower())), None)
+            if label is not None:
+                self.cut.discard(label) if state == "Connected" else self.cut.add(label)
+            return
+        if topic in ("pawprint.raw", "pawprint.heartbeat", "pawprint.button") and data.get("reason") != "disconnected":
+            label = self._label(data.get("sensor"))
+            if label is not None:
+                self.seen[label] = now
+                self.cut.discard(label)
         if topic == "pawprint.raw":
             label = self._label(data.get("sensor"))
             if label in self.readings:
@@ -140,6 +160,8 @@ class LiveRun:
                 self._down[label] = now
             elif label in self._down:
                 began = self._down.pop(label)
+                if data.get("reason") == "disconnected":
+                    return                            # the link broke while it was held: that is no press
                 self.presses.append((label, began, now - began))
         elif topic == "play.speaking":
             self._speaking.setdefault(data.get("id"), now)

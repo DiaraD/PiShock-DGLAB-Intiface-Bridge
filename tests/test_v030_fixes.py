@@ -592,10 +592,17 @@ def test_buttons_that_something_needs_come_back_first():
     button.prefer(2)
     coyote.prefer(1)
     button.failures = coyote.failures = 6
+    assert (button._wait(), coyote._wait()) == (5.0, 30.0)        # with air for the links that are still up
+    button.failures = coyote.failures = 0
     assert (button._wait(), coyote._wait()) == (2.0, 15.0)
+    idle = DGConnectionManager(queue.Queue())
+    idle.prefer(-1)
+    assert not idle._my_turn(9999)                                # nothing needs it: no search meanwhile
+    idle.once = True
     assert button._my_turn(3) and not coyote._my_turn(20) and coyote._my_turn(61)   # never shut out for good
     button.prefer(0)
     coyote.prefer(0)
+    button.failures = 6
     assert coyote._my_turn(1) and button._wait() == 120 and not WAITING_FIRST
 
 

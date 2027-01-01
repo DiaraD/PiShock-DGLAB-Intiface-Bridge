@@ -134,7 +134,7 @@ def parse_notification(frame: bytes) -> tuple[str, dict] | None:
 
 DOUBLE_WINDOW = 0.4    # s: a second press this soon after a release makes a double press
 DETECTIONS = ('trigger', 'raw')
-PHANTOM_WINDOW = 0.3   # s after a mode change: a 0x5A this soon is the mode-change phantom
+PHANTOM_WINDOW = 0.6   # s after a mode change: a 0x5A this soon is the mode-change phantom
 REARM_GAP = 0.06       # s: a release followed by a press this soon is one press (a 50 command while held)
 PING_INTERVAL = 1.0    # s between heartbeat pings in trigger mode
 PING_SPLIT_S = 0.25    # s: only a release this soon after a ping can be the ping's split (it reaches the device
@@ -163,6 +163,8 @@ class PawprintSession:
         if detection not in DETECTIONS:
             raise ValueError(f'detection must be one of {DETECTIONS}')
         self.client, self.publish = client, publish
+        self.traffic = None                 # link_load.Traffic: counts messages, for the log
+        self.motion_events = True           # Exact mode also reports movement (off when nothing uses it)
         self.color = color
         self.motion_threshold = motion_threshold
         self.long_press_ms = long_press_ms
@@ -200,9 +202,12 @@ class PawprintSession:
         """Live settings from the app (thread-safe enough: plain attribute writes)."""
         threshold = int(options.get('motion_threshold', self.motion_threshold))
         detection = options.get('detection', self.detection)
+        events = bool(options.get('motion_events', True))
         if detection in DETECTIONS and (detection != self.detection or
-                                        (detection == 'trigger' and threshold != self.motion_threshold)):
+                                        (detection == 'trigger' and (events != self.motion_events or (
+                                            events and threshold != self.motion_threshold)))):
             self._reconfigure = True
+        self.motion_events = events
         self.motion_threshold = threshold
         self.detection = detection if detection in DETECTIONS else self.detection
         self.long_press_ms = int(options.get('long_press_ms', self.long_press_ms))
@@ -214,7 +219,7 @@ class PawprintSession:
 
     def mode_command(self) -> bytes:
         if self.detection == 'trigger':
-            return cmd_mode_trigger(self.color, self.motion_threshold)
+            return cmd_mode_trigger(self.color, self.motion_threshold if self.motion_events else None)
         return cmd_mode_raw(self.color)
 
     # ------------------------------------------------------------ tilt (raw mode)
@@ -278,6 +283,8 @@ class PawprintSession:
 
     # ------------------------------------------------------------ notifications
     def on_notify(self, _sender, frame):
+        if self.traffic is not None:
+            self.traffic.into()
         decoded = parse_notification(frame)
         if decoded is None:
             return
@@ -290,14 +297,14 @@ class PawprintSession:
             self._alive('ping')
         elif kind == 'raw':
             reading: RawReading = data['reading']
-            previous = self.last
             self.last = reading
             changed = False
-            if previous is None or previous.pressed != reading.pressed:
-                if previous is not None or reading.pressed:
-                    self.pressed = reading.pressed
-                    self.publish('button', {'pressed': reading.pressed})
-                    changed = True
+            # Against the button's own state, not the previous reading: after a switch from Exact mode the last
+            # reading can be minutes old, and a button let go during the switch stayed "held".
+            if reading.pressed != self.pressed:
+                self.pressed = reading.pressed
+                self.publish('button', {'pressed': reading.pressed})
+                changed = True
             self._gestures(reading.pressed, changed)
             moving = reading.acceleration >= self.motion_threshold
             if moving != self.moving:
@@ -315,6 +322,7 @@ class PawprintSession:
             if kind == 'trigger-on':
                 if now < self._phantom_until and not self.pressed:
                     self._phantom_active = True          # the mode-change phantom: ignore it and its release
+                    self._phantom_until = 0.0            # there is only one: the next press is real
                     return
                 if self._release_handle is not None:     # release + press within REARM_GAP: one press
                     self._release_handle.cancel()
@@ -360,6 +368,8 @@ class PawprintSession:
     async def _write(self, packet: bytes):
         if self.response is None:
             self.response = write_with_response(self.client)
+        if self.traffic is not None:
+            self.traffic.out()
         self.response = await gatt_write(self.client, CHAR_WRITE, packet, self.response)
 
     async def _write_mode(self):

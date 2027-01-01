@@ -23,6 +23,7 @@ EVENTS = {  # what a story can wait for -> positions it needs (None: always ther
     "press": None, "tug": None, "loud": None, "legs": None, "said": None,
     "left": ("hands-up",), "right": ("hands-up",), "moved": tuple(POSITIONS), "fidget": ("hands-up", "kneel", "flat"),
 }
+MOVES = {"left", "right", "moved", "fidget"}       # seen in a button's angle or movement
 HEADERS = ("title", "about", "needs", "refusal", "refused", "minutes", "came")
 SAID = {"said": r"\b(say|beg|tell)", "legs": r"\b(leg|thigh|knee)", "left": r"\bleft\b", "right": r"\bright\b", "tug": r"\b(pull|tug)", "press": r"\bpress"}   # what a task must name
 WORDS_S = 0.42              # seconds a spoken word takes, for the estimated length
@@ -106,6 +107,54 @@ class Story:
     def uses_legs(self) -> bool:
         return any("legs" in step.targets or step.more.get("squirm") for s in self.scenes.values() for step in s.steps)
 
+    # -------------------------------------------- which buttons a scene reads movement from (the rest stay quiet)
+    def reads(self, name: str, position: str = "") -> set[str]:
+        """The buttons that must be in movement mode in this scene, entered in this position. A pull, a press and
+        the hook are presses: they never need it. Held breath keeps B2 there, so a dead link is noticed at once."""
+        need: set[str] = set()
+        scene = self.scenes.get(name)
+        for step in scene.steps if scene else ():
+            if step.verb == "ready":
+                position = "" if step.name == "press" else step.name
+                need |= _turning(position)
+            if MOVES & set(step.targets):
+                need |= _turning(position)
+            if "legs" in step.targets or step.more.get("squirm"):
+                need.add("B4")
+            if step.verb == "breath":
+                need.add("B2")
+        return need
+
+    def ways(self, name: str) -> tuple[set[str], bool]:
+        """(scenes that can follow while the position taken before still counts, whether this scene uses it)"""
+        scene = self.scenes.get(name)
+        if scene is None:
+            return set(), False
+        out = {scene.refuse, scene.then, self.came}
+        for step in scene.steps:
+            if step.verb == "ready":
+                return out, False
+            if MOVES & set(step.targets):
+                return out, True
+            out |= {t for t in (*step.targets.values(), *step.ways) if isinstance(t, str)}
+            if step.verb == "mix":
+                out |= set(self.ideas())
+        return out, False
+
+    def still_counts(self, name: str) -> bool:
+        """Can this scene, or one that follows before the next "ready", still use the position taken before?"""
+        seen, left = set(), [name]
+        while left:
+            here = left.pop()
+            if here in seen or here not in self.scenes:
+                continue
+            seen.add(here)
+            following, used = self.ways(here)
+            if used:
+                return True
+            left += following
+        return False
+
     def ideas(self) -> dict[str, str]:
         """scene -> what the experiment is called"""
         return {s.name: s.idea for s in self.scenes.values() if s.idea}
@@ -121,6 +170,11 @@ class Story:
                         if item not in out:
                             out.append(item)
         return out
+
+
+def _turning(position: str) -> set[str]:
+    """The buttons whose angle tells whether this position is kept. The hook is a steady press of B3."""
+    return set(POSITIONS[position][1]) if position and position != "hook" else set()
 
 
 def clean(text: str) -> str:

@@ -74,6 +74,9 @@ class FakeDG:
     def configure_outputs(self, enabled, url, options, external=None, pawprint=None, session=None):
         self.configured.append({'options': options, 'external': external, 'session': session})
 
+    def configure_sensors(self, pawprint):
+        self.sensor_modes = getattr(self, 'sensor_modes', []) + [pawprint]
+
     def set_level(self, address, channel, source, level):
         self.managers[address].set_level(channel, source, level)
         return True

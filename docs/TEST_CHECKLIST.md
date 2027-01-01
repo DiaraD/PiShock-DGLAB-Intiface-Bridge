@@ -131,3 +131,10 @@ For anything that failed: what you did, what happened, and the matching lines fr
 - [ ] During *Test round*, press B2 three times: everything goes off and it ends gently.
 - [ ] *Story → Test round → Start*: do what it says, but once let your hands come down when they should stay up.
 - [ ] *Copy the report* and paste it into the chat, with anything that felt off.
+
+### Bluetooth load (about 15 minutes)
+
+- [ ] Civet off and the DG-LAB app closed. Connect B1 to B4, the Coyote and the Opossum.
+- [ ] In bed, in the real positions: *Story → Test round → Start*, or a story of your own. B1 held stops it, lying down too.
+- [ ] If something drops: let the story go on, don't restart the bridge.
+- [ ] *Copy the report* right afterwards and paste it into the chat, also when nothing dropped.
