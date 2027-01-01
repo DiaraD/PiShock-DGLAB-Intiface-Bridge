@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — connecting (Diara's log, 2027-01-01)
+
+- **Fix: Reconnect closed links that worked.** Pressed while the search was still running, it took effect after the button had connected, closed it, and a PawPrint that was let go can't be found again until it is held. Reconnect, and *Reconnect all*, now leave a working link alone; a button that stopped answering is still replaced.
+- **One search for every missing device.** They were searched for one after the other, eight seconds each, so a button you had just woken could wait a minute for its turn. Now whatever wakes up first is connected first, whichever it is. For three minutes after the start, a drop or Reconnect there are only 3 seconds between two searches (8 while other links are up).
+- The log says which version is running.
+
 ## Unreleased — lasting longer, and strengths by hand (Diara, 2027-01-01)
 
 - **"I am close": press B2 once.** Everything goes off for 15 to 25 seconds and climbs back to where the story has it. In the breath round it is a quick tap. Three presses still mean "I came". Works in every story, also those already added; a `close:` line gives the Master something to say. A story can also check by itself (`ask: Are you close?`, see `docs/STORIES.md`).

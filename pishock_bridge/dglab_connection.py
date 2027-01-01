@@ -193,6 +193,35 @@ WAITING_FIRST: set = set()  # managers that go before every other reconnect (B1 
 CONNECT_LIMIT_S = 12.0      # the most one BLE connect may take, service discovery included
 
 
+# One search looks for every missing device at once. Searching for them one after the other (8 s each) meant a
+# button could be awake and wait for a minute until its turn came, and then be asleep again.
+SEARCH_S = 8.0
+SEEN_S = 5.0                # a device seen this recently is connected without another search
+EAGER_S = 180.0             # after the start, a drop or Reconnect: only EAGER_GAP_S between two searches
+EAGER_GAP_S = 3.0
+EAGER_BUSY_GAP_S = 8.0      # the same while other links are up: a search takes radio time from them
+WANTED: dict[str, str] = {}             # address -> label of every device that should be connected and isn't
+SEEN: dict[str, tuple] = {}             # address -> (when, the advertising device)
+MISSED: dict[str, float] = {}           # address -> end of the last search that looked for it in vain
+
+
+class _FoundAnother(Exception):
+    """The search found a device of another worker: that one connects now."""
+
+
+async def search_for(addresses: set, timeout: float):
+    """The first of these devices that advertises: (address, device), or None."""
+    from bleak import BleakScanner
+    device = await BleakScanner.find_device_by_filter(
+        lambda found, _adv: str(found.address).upper() in addresses, timeout=timeout)
+    return None if device is None else (str(device.address).upper(), device)
+
+
+def _seen(address: str):
+    entry = SEEN.get(address)
+    return entry[1] if entry is not None and time.monotonic() - entry[0] < SEEN_S else None
+
+
 def retry_delay(base: float, failures: int, longest: float = 120.0) -> float:
     """Seconds before the next reconnect: the normal interval first, then doubling up to two minutes, so a
     device that is off or out of range doesn't keep the adapter busy all session (once: 366 tries)."""
@@ -241,7 +270,7 @@ async def pair_initial(address: str, scanner=None, client_factory=None, *, bond:
     return client
 
 
-async def reconnect_remembered(address: str, *, client_factory=None, winrt_connector=None, windows=False,
+async def reconnect_remembered(address: str, *, device=None, client_factory=None, winrt_connector=None, windows=False,
                                prefer_paired_cache=False):
     """Reconnect using BLE, then the Windows bonded GATT cache.
 
@@ -265,7 +294,8 @@ async def reconnect_remembered(address: str, *, client_factory=None, winrt_conne
                     await client.disconnect()
                     raise ConnectionError("Windows GATT session was not connected")
                 return client, "Windows paired-device cache"
-            client = client_factory(address, pair=False, timeout=8.0)
+            # With the device from a search Bleak connects at once; with an address it searches first.
+            client = client_factory(device or address, pair=False, timeout=8.0)
             try:
                 # An overall limit: on Windows a connect (or its service discovery) can hang far past the
                 # client's own timeout, and the device's worker then hangs with it (a test: 3.5 minutes).
@@ -306,6 +336,7 @@ class DGConnectionManager:
         self.preferred = 0         # 1: needed right now, retried often; 2: also before every other device;
                                    # -1: not needed by what runs now, so not searched for until it is over
         self.traffic = None        # link_load.Traffic while connected
+        self.eager_from = -1e9     # searched for often from then on, for EAGER_S
         self._counted = None       # (client, address) whose messages are counted
         self.failures = 0          # reconnects that failed in a row: they space out (retry_delay)
         self.output_config = {'enabled': {'A': False, 'B': False},
@@ -373,7 +404,18 @@ class DGConnectionManager:
             return BUTTON_WAITS[min(self.failures, len(BUTTON_WAITS) - 1)]
         if self.preferred == 1:
             return 15.0 if self.failures <= 2 else 30.0
+        if time.monotonic() - self.eager_from < EAGER_S:
+            return min(delay, EAGER_BUSY_GAP_S if link_load.now() else EAGER_GAP_S)
         return delay
+
+    def _link_works(self, client) -> bool:
+        """Connected, and a sensor also answered in the last seconds (a button held down isn't asked, so it may be
+        quiet). A toy whose link is dead fails on the next write, and that reconnects it by itself."""
+        if client is None or not client.is_connected:
+            return False
+        if self._sensor is None or self.traffic is None or getattr(self._sensor, 'pressed', False):
+            return True
+        return time.monotonic() - self.traffic.last_got < 6.0
 
     def _my_turn(self, waited: float) -> bool:
         """B1 and B2 go first, but a button that stays away doesn't keep the rest waiting longer than a minute."""
@@ -519,6 +561,7 @@ class DGConnectionManager:
         pending_request = None
         if self.remembered and (self.auto_connect or self.once):
             pending_request = ("reconnect", None)
+        self.eager_from = time.monotonic()
         self.events.put(("status", "Disconnected"))
         try:
             while not self._stop.is_set():
@@ -538,6 +581,8 @@ class DGConnectionManager:
                         failed_output_client = None
                         await stop_output('all')
                         await stop_sensor()
+                        if self.remembered is not None:
+                            WANTED.pop(self.remembered.address.upper().replace('-', ':'), None)
                         self.remembered = None
                         self.auto_connect = False
                         if current is not None:
@@ -592,7 +637,13 @@ class DGConnectionManager:
                                 raise
                             self.events.put(("device-status", (arg.address, "Connection failed")))
                             self.events.put(("status", f"{arg.label}: Initial connection failed: {type(exc).__name__}: {str(exc)[:165]}"))
+                    elif cmd == "reconnect" and self.remembered and self._link_works(current):
+                        # Reconnect closed a good link, and a PawPrint that was let go can't be found again until it
+                        # is held (Diara's log, 2027-01-01: pressed while the search still ran, B1 and B2 came and
+                        # were closed a second later).
+                        self.events.put(("status", f"{self.remembered.label}: already connected; Reconnect is not needed"))
                     elif cmd == "reconnect" and self.remembered:
+                        self.eager_from = time.monotonic()
                         self.once = True
                         self.failures = 0
                         failed_output_client = None
@@ -605,6 +656,7 @@ class DGConnectionManager:
                         current = active = None
                 if current is not None and not current.is_connected:
                     self._link_lost()
+                    self.eager_from = time.monotonic()
                     failed_output_client = None
                     await stop_output()
                     await stop_sensor()
@@ -615,20 +667,59 @@ class DGConnectionManager:
                         self.events.put(("device-status", (self.remembered.address, "Disconnected")))
                     self.events.put(("status", f"{label}: Bluetooth disconnected; " + (
                         "reconnect pending" if self.auto_connect else "press Reconnect to connect it again")))
-                if (current is None and self.remembered is not None and (self.auto_connect or self.once) and
-                        time.monotonic() - attempted >= (0.0 if self.once else self._wait())
-                        and self._my_turn(time.monotonic() - attempted)
+                missing = current is None and self.remembered is not None and (self.auto_connect or self.once)
+                shared = self.connector is reconnect_remembered      # the real Bluetooth, not a test's stand-in
+                seen, due = None, time.monotonic() - attempted >= (0.0 if self.once else self._wait())
+                if shared and self.remembered is not None:
+                    here = self.remembered.address.upper().replace('-', ':')
+                    if missing and (self.preferred >= 0 or self.once):
+                        WANTED[here] = self.remembered.label
+                        seen = _seen(here)
+                        if MISSED.get(here, -1e9) > attempted:       # another worker's search looked for it too
+                            attempted = MISSED[here]
+                            self.failures += 1
+                            self.once = False
+                            due = False
+                            self.events.put(("device-status", (self.remembered.address, "Retry pending")))
+                        elif due and seen is None:                   # someone else's device waits to be connected
+                            due = not any(_seen(a) for a in list(SEEN) if a in WANTED)
+                    else:
+                        WANTED.pop(here, None)
+                if (missing and (seen is not None or (due and self._my_turn(time.monotonic() - attempted)))
                         and CONNECT_GATE.acquire(blocking=False)):
+                    before = attempted
                     attempted = time.monotonic()
-                    self.events.put(("status", f"Reconnecting {self.remembered.label} without pairing mode…"))
-                    link_load.searching(self.remembered.label)
+                    another = False
                     try:
                         import sys
-                        if self.connector is reconnect_remembered:
-                            current, method = await self.connector(
-                                self.remembered.address, windows=(sys.platform == "win32"),
-                                prefer_paired_cache=False)
+                        if shared:
+                            if seen is None:
+                                names = ", ".join(sorted(WANTED.values()))
+                                self.events.put(("status", f"Searching for {names} (hold a PawPrint to wake it)…"))
+                                link_load.searching(names)
+                                found = await search_for(set(WANTED), SEARCH_S)
+                                if found is None:
+                                    MISSED.update(dict.fromkeys(WANTED, time.monotonic()))
+                                elif found[0] != here:
+                                    SEEN[found[0]] = (time.monotonic(), found[1])
+                                    raise _FoundAnother
+                                else:
+                                    seen = found[1]
+                            SEEN.pop(here, None)
+                            if seen is None and not self.remembered.kind.endswith("3.0"):
+                                raise ConnectionError("not found; is it on and awake?")
+                            if seen is not None:
+                                self.events.put(("status", f"Reconnecting {self.remembered.label} without pairing mode…"))
+                                link_load.searching(self.remembered.label)
+                                current, method = await self.connector(
+                                    self.remembered.address, device=seen, windows=(sys.platform == "win32"),
+                                    prefer_paired_cache=False)
+                            else:         # a bonded Coyote 3.0 can advertise without its name or address
+                                current, method = await asyncio.wait_for(
+                                    connect_paired_windows(self.remembered.address), 14.0), "Windows paired-device cache"
                         else:
+                            self.events.put(("status", f"Reconnecting {self.remembered.label} without pairing mode…"))
+                            link_load.searching(self.remembered.label)
                             current, method = await self.connector(
                                 self.remembered.address, windows=(sys.platform == "win32"))
                         if not current.is_connected:
@@ -642,6 +733,8 @@ class DGConnectionManager:
                         note = link_details(current)
                         if note:
                             self.events.put(("status", f"{active.label}: {note}"))
+                    except _FoundAnother:
+                        another = True           # not a failure, and its own turn comes right after that one
                     except (Exception, asyncio.CancelledError) as exc:
                         if isinstance(exc, asyncio.CancelledError) and _cancelled_from_outside():
                             raise
@@ -655,7 +748,8 @@ class DGConnectionManager:
                                          + (f"next try in {wait:.0f} s" if self.auto_connect else
                                             "press Reconnect to try again")))
                     finally:
-                        attempted = time.monotonic()     # the pause counts from the end of a search, not its start
+                        # the pause counts from the end of a search, not its start
+                        attempted = before if another else time.monotonic()
                         link_load.search_over()
                         CONNECT_GATE.release()
                 self._count_link(current, active)
@@ -790,6 +884,8 @@ class DGConnectionManager:
             await stop_output('all')
             await stop_sensor()
             self._count_link(None, None)
+            if self.remembered is not None:
+                WANTED.pop(self.remembered.address.upper().replace('-', ':'), None)
             if current is not None:
                 await self._release_link(current)
 

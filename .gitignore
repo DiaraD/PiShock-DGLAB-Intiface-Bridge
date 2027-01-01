@@ -7,3 +7,4 @@ dist/
 *.dpapi
 settings.json
 *.log
+pishock_bridge/_build.py

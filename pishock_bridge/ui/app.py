@@ -145,7 +145,11 @@ class MainWindow:
             self.dg_selected = next(iter(self.ble_manager.devices))
 
         self.build_ui()
-        self.log(f'PiShock · DG-LAB Bridge {__version__} started. Log file: {config_directory() / "bridge.log"}',
+        try:
+            from .._build import COMMIT          # written by build_windows.bat
+        except ImportError:
+            COMMIT = 'not a build'
+        self.log(f'PiShock · DG-LAB Bridge {__version__} ({COMMIT}) started. Log file: {config_directory() / "bridge.log"}',
                  source='app')
         if settings_warning:
             self.set_error(settings_warning)

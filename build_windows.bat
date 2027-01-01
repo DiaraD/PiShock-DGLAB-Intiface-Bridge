@@ -26,6 +26,9 @@ rem -rfE: a short summary of every failure at the end. faulthandler_timeout: a t
 rem 3 minutes prints where it is stuck (and keeps running).
 python -m pytest -q -rfE -o faulthandler_timeout=180 --basetemp "%PYTEST_RUN%"
 if errorlevel 1 goto fail
+rem Which version this is, for the log.
+if exist pishock_bridge\_build.py del pishock_bridge\_build.py
+for /f %%C in ('git rev-parse --short HEAD 2^>nul') do >pishock_bridge\_build.py echo COMMIT = "%%C"
 python -m PyInstaller --clean --noconfirm --onefile --windowed --name PiShock-Intiface-Bridge --collect-submodules pishock_bridge --collect-submodules websockets --collect-submodules bleak --collect-submodules winrt --collect-all soundfile --add-data "pishock_bridge\play\worker.py;pishock_bridge\play" --add-data "pishock_bridge\play\cues;pishock_bridge\play\cues" --add-data "pishock_bridge\session\templates;pishock_bridge\session\templates" --add-data "pishock_bridge\session\stories;pishock_bridge\session\stories" main.py
 if errorlevel 1 goto fail
 echo.
