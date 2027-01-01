@@ -146,3 +146,42 @@ def test_a_broken_link_is_reported_and_a_released_one_is_not():
     manager.release()
     assert not drops(0.8)
     manager.shutdown()
+
+
+def test_others_get_a_calmer_link_and_the_coyote_keeps_the_fast_one(monkeypatch):
+    import pishock_bridge.dglab_connection as dc
+    from pishock_bridge.dglab_pawprint import PAWPRINT
+    asked, real_sleep = [], asyncio.sleep
+    monkeypatch.setattr(dc, "calm_link", lambda client: (asked.append(client) or object(), "30 to 50 ms"))
+    monkeypatch.setattr(dc, "link_details", lambda client: "link every 45 ms")
+
+    class Toy(Client):
+        async def read_gatt_char(self, char):
+            assert char == dc.BATTERY
+            return bytes((41,))
+
+    async def go(kind):
+        monkeypatch.setattr(dc.asyncio, "sleep", lambda _s: real_sleep(0))
+        events = queue.Queue()
+        device = RememberedDevice("AA:BB:CC:DD:EE:0F", kind, "It")
+        manager, toy = DGConnectionManager(events, device), Toy()
+        manager._count_link(toy, device)
+        for _ in range(20):
+            await real_sleep(0)
+        kept = manager._calm
+        manager._link_lost()
+        assert manager._calm is None
+        return toy, kept, " / ".join(str(d) for _k, d in list(events.queue))
+    toy, kept, log = asyncio.run(go(COYOTE3))
+    assert not asked and kept is None and "battery 41 %" in log and "Battery 41 %." in log
+    toy, kept, log = asyncio.run(go(OPOSSUM))
+    assert asked == [toy] and kept is not None and "link every 45 ms" in log
+    toy, kept, log = asyncio.run(go(PAWPRINT))
+    assert asked[-1] is toy and "battery" not in log
+
+
+def test_a_windows_that_cant_do_it_only_says_so():
+    import pytest
+    import pishock_bridge.dglab_connection as dc
+    with pytest.raises(Exception):
+        dc.calm_link(Client())

@@ -190,7 +190,9 @@ async def connect_paired_windows(address: str):
 CONNECT_GATE = threading.Lock()
 BUTTON_WAITS = (2.0, 2.0, 2.0, 5.0)     # B1/B2: quick at first, then with air for the links that are still up
 WAITING_FIRST: set = set()  # managers that go before every other reconnect (B1 and B2 while something runs)
-CONNECT_LIMIT_S = 12.0      # the most one BLE connect may take, service discovery included
+CONNECT_TRY_S = 14.0        # Bleak's own limit for one connect: with five links up, 8 s was often not enough
+CONNECT_LIMIT_S = 16.0      # the most one BLE connect may take, service discovery included
+BATTERY = "00001500-0000-1000-8000-00805f9b34fb"      # one byte, percent (Coyote 3.0, Opossum)
 
 
 # One search looks for every missing device at once. Searching for them one after the other (8 s each) meant a
@@ -202,6 +204,7 @@ EAGER_GAP_S = 3.0
 EAGER_BUSY_GAP_S = 8.0      # the same while other links are up: a search takes radio time from them
 WANTED: dict[str, str] = {}             # address -> label of every device that should be connected and isn't
 SEEN: dict[str, tuple] = {}             # address -> (when, the advertising device)
+SIGNAL: dict[str, int] = {}             # address -> dBm when it was found last (-50 strong, below -85 weak)
 MISSED: dict[str, float] = {}           # address -> end of the last search that looked for it in vain
 
 
@@ -212,8 +215,14 @@ class _FoundAnother(Exception):
 async def search_for(addresses: set, timeout: float):
     """The first of these devices that advertises: (address, device), or None."""
     from bleak import BleakScanner
-    device = await BleakScanner.find_device_by_filter(
-        lambda found, _adv: str(found.address).upper() in addresses, timeout=timeout)
+
+    def one_of_them(found, advertised):
+        address = str(found.address).upper()
+        if address not in addresses:
+            return False
+        SIGNAL[address] = getattr(advertised, "rssi", None)
+        return True
+    device = await BleakScanner.find_device_by_filter(one_of_them, timeout=timeout)
     return None if device is None else (str(device.address).upper(), device)
 
 
@@ -245,6 +254,19 @@ def link_details(client) -> str:
                 f"{now.link_timeout / 100:g} s")
     except Exception:
         return ""
+
+
+def calm_link(client) -> tuple:
+    """(request to keep, what was asked): ask Windows 11 for its "balanced" rhythm on this link.
+
+    Windows sets every link up to meet every 15 ms (Diara's log): with six devices the radio has hardly a gap left,
+    connecting one more times out and the weakest link breaks. A button needs ten messages a second at most. The
+    request counts only as long as the object is kept. Raises when Windows or the link can't do it."""
+    from winrt.windows.devices.bluetooth import BluetoothLEPreferredConnectionParameters
+    wanted = BluetoothLEPreferredConnectionParameters.balanced
+    request = client._backend._requester.request_preferred_connection_parameters(wanted)
+    return request, (f"{wanted.min_connection_interval * 1.25:g} to {wanted.max_connection_interval * 1.25:g} ms, "
+                     f"given up after {wanted.link_timeout / 100:g} s, answer {getattr(request.status, 'name', request.status)}")
 
 
 async def pair_initial(address: str, scanner=None, client_factory=None, *, bond: bool = True):
@@ -295,7 +317,7 @@ async def reconnect_remembered(address: str, *, device=None, client_factory=None
                     raise ConnectionError("Windows GATT session was not connected")
                 return client, "Windows paired-device cache"
             # With the device from a search Bleak connects at once; with an address it searches first.
-            client = client_factory(device or address, pair=False, timeout=8.0)
+            client = client_factory(device or address, pair=False, timeout=CONNECT_TRY_S)
             try:
                 # An overall limit: on Windows a connect (or its service discovery) can hang far past the
                 # client's own timeout, and the device's worker then hangs with it (a test: 3.5 minutes).
@@ -336,6 +358,8 @@ class DGConnectionManager:
         self.preferred = 0         # 1: needed right now, retried often; 2: also before every other device;
                                    # -1: not needed by what runs now, so not searched for until it is over
         self.traffic = None        # link_load.Traffic while connected
+        self._calm = None          # calm_link's request: dropped, and the link goes back to Windows' own rhythm
+        self.battery: int | None = None
         self.eager_from = -1e9     # searched for often from then on, for EAGER_S
         self._counted = None       # (client, address) whose messages are counted
         self.failures = 0          # reconnects that failed in a row: they space out (retry_delay)
@@ -709,7 +733,9 @@ class DGConnectionManager:
                             if seen is None and not self.remembered.kind.endswith("3.0"):
                                 raise ConnectionError("not found; is it on and awake?")
                             if seen is not None:
-                                self.events.put(("status", f"Reconnecting {self.remembered.label} without pairing mode…"))
+                                strength = SIGNAL.get(here)
+                                self.events.put(("status", f"Reconnecting {self.remembered.label} without pairing mode…"
+                                                 + (f" (signal {strength} dBm)" if strength is not None else "")))
                                 link_load.searching(self.remembered.label)
                                 current, method = await self.connector(
                                     self.remembered.address, device=seen, windows=(sys.platform == "win32"),
@@ -894,16 +920,46 @@ class DGConnectionManager:
         if current is None or active is None:
             if self._counted is not None:
                 link_load.link_down(self._counted[1])
-            self._counted = self.traffic = None
+            self._counted = self.traffic = self._calm = None
         elif self._counted is None or self._counted[0] is not current:
             self._counted = (current, active.address)
             self.traffic = link_load.link_up(active.address, active.label)
+            self.battery = None
+            if self.connector is reconnect_remembered:
+                asyncio.get_running_loop().create_task(self._settle(current, active))
+
+    async def _settle(self, client, device) -> None:
+        """A moment after connecting: the calmer rhythm, then what Windows made of it, and the battery, for the log.
+        The Coyote keeps the fast rhythm: it is the link that breaks, so the others make room for it."""
+        try:
+            await asyncio.sleep(2.0)
+            if not device.kind.startswith("DG-LAB Coyote"):
+                try:
+                    self._calm, asked = calm_link(client)
+                    self.events.put(("status", f"{device.label}: asked for a calmer link, {asked}"))
+                    await asyncio.sleep(4.0)
+                    self.events.put(("status", f"{device.label}: now {link_details(client) or 'unknown'}"))
+                except Exception as exc:
+                    self.events.put(("status", f"{device.label}: no calmer link ({type(exc).__name__}: {str(exc)[:80]})"))
+            if "Pawprint" not in device.kind and client.is_connected:
+                try:
+                    data = await asyncio.wait_for(client.read_gatt_char(BATTERY), timeout=5.0)
+                    if data and data[0] <= 100:
+                        self.battery = int(data[0])
+                        self.events.put(("status", f"{device.label}: battery {self.battery} %"))
+                except Exception as exc:
+                    self.events.put(("status", f"{device.label}: battery unknown ({type(exc).__name__})"))
+        except Exception:
+            pass
 
     def _link_lost(self) -> None:
         """A link that broke by itself: log what was going on, and pass it on (a story puts it in its report)."""
         drop = link_load.link_down(self._counted[1]) if self._counted is not None else None
-        self._counted = self.traffic = None
+        self._counted = self.traffic = self._calm = None
         if drop is not None:
+            battery = getattr(self._sensor, 'battery', None) or self.battery
+            if battery is not None:
+                drop["battery"] = battery
             self.events.put(("link-drop", drop))
             self.events.put(("status", f"{drop['device']}: {link_load.describe(drop)}"))
 

@@ -98,4 +98,5 @@ def describe(drop: dict) -> str:
     return (f"link lost after {drop['up_s']} s. Last 10 s, messages a second sent/received: "
             f"{drop['sent_s']:g}/{drop['got_s']:g}; other links: {others}; all together {total:.0f}. "
             + (f"The bridge was searching for {drop['searching_for']}." if drop["searching_for"]
-               else "The bridge wasn't searching for anything."))
+               else "The bridge wasn't searching for anything.")
+            + (f" Battery {drop['battery']} %." if drop.get("battery") is not None else ""))

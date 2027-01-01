@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — room on the radio (log of 2027-01-01, *Pull 5*)
+
+- **Buttons and the Opossum ask Windows for a calmer link.** Every link met every 15 ms, whatever was sent; with six devices that left the radio hardly a gap. In *Pull 5* the Coyote broke off six times and then couldn't connect any more: found, but timed out. The Coyote keeps the fast rhythm, the others make room for it (Windows 11; older Windows stays as it was).
+- Connecting may take 14 seconds instead of 8.
+- The log shows how strong a device's signal is when it is found, how each link is set up afterwards, and the battery of toys; a dropped link shows the battery too.
+
 ## Unreleased — connecting (Diara's log, 2027-01-01)
 
 - **Fix: Reconnect closed links that worked.** Pressed while the search was still running, it took effect after the button had connected, closed it, and a PawPrint that was let go can't be found again until it is held. Reconnect, and *Reconnect all*, now leave a working link alone; a button that stopped answering is still replaced.
