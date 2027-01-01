@@ -2,7 +2,7 @@
 
 ## Unreleased — lasting longer, and strengths by hand (Diara, 2027-01-01)
 
-- **"I am close": press B2 once.** Everything goes off for 12 to 20 seconds and climbs back to a little less than what was too much. Each press teaches the story where the edge is that evening; only the scenes where he may come go past it. In the breath round it is a quick tap. Three presses still mean "I came". Works in every story, also those already added; a `close:` line gives the Master something to say.
+- **"I am close": press B2 once.** Everything goes off for 15 to 25 seconds and climbs back to where the story has it. In the breath round it is a quick tap. Three presses still mean "I came". Works in every story, also those already added; a `close:` line gives the Master something to say. A story can also check by itself (`ask: Are you close?`, see `docs/STORIES.md`).
 - **After a story the voice asks how strong it was:** two presses turn the next one down by 10 points (20 if it ended too early), three turn it up.
 - **Strengths card on the Stories page:** weakest, good and strongest per output, typed instead of measured, with *Try* to feel each number without buttons or voice. Measuring is still there and fills in the same numbers. *Strength today* moved here as *Today*.
 - **A recorded story plays without the voice model** (and never needed the AI model), so a full graphics card is no reason not to play. What the bridge says around a story is recorded with it.

@@ -749,8 +749,7 @@ def test_one_number_can_be_felt_without_buttons_or_voice(play, shub):  # noqa: F
         shub.start_try(out["estim-a"].id, 5)
 
 
-def test_one_press_means_close_and_it_comes_back_lower(play, shub, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(storyplay, "CLOSE_GIVES", 0.0)
+def test_one_press_means_close_and_it_comes_back_as_strong(play, shub):  # noqa: F811
     story.keep(LONG.format(came="came: calm\nclose: Not yet.\n").replace("level vibe 60", "level vibe 80"))
     run = play(title="Q")
     key = next(o.id for o in run.cfg.outputs if o.name == "vibe-a")
@@ -760,9 +759,8 @@ def test_one_press_means_close_and_it_comes_back_lower(play, shub, monkeypatch):
     run.person.tap(2)
     assert wait_until(lambda: run.sent[key] == 0, 2) and run.snapshot()["close"] and run.scene == "on"
     assert wait_until(lambda: run.sent[key] > 0, 10)
-    assert wait_until(lambda: run.sent[key] == run._percent(run.cfg.output(key), 56), 10)        # 70 % of 80
-    assert run.sent[key] < full and run.levels[key] == 80 and run.scene == "on"
-    assert happened(run, "close")[0][3] == {"at": 80, "how": "close"}
+    assert wait_until(lambda: run.sent[key] == full, 10) and run.scene == "on"                   # nothing is taken away
+    assert happened(run, "close")[0][3] == {"at": 80}
     run.person.tap(2, 3)                                         # three are still "I came"
     assert ended(run, 20) and [e[1] for e in happened(run, "scene")][-1] == "calm"
 
@@ -779,10 +777,9 @@ def test_a_press_that_means_something_else_is_not_close(play, shub):  # noqa: F8
     time.sleep(0.3)
     run.person.tap(2)
     assert wait_until(lambda: run.scene == "last" and "press" in run.watch and run.sent.get(key), 20)
-    assert happened(run, "close")[0][3]["how"] == "press" and run.top < 80                       # learned from it
-    assert wait_until(lambda: run.sent[key] == run._percent(run.cfg.output(key), 100), 5)        # now he may come
+    assert wait_until(lambda: run.sent[key] == run._percent(run.cfg.output(key), 100), 5)
     run.person.tap(2)
-    assert ended(run, 20) and len(happened(run, "close")) == 1
+    assert ended(run, 20) and not happened(run, "close") and run.scene == "end"
 
 
 def test_recorded_lines_play_without_the_voice_model(play, shub, monkeypatch):  # noqa: F811

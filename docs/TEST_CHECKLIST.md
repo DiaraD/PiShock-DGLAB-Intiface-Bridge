@@ -129,7 +129,7 @@ For anything that failed: what you did, what happened, and the matching lines fr
 - [ ] PiShock page → *Max shock*: set it, then *Get ready → Zaps that sting → Only this*. The number shown is now what is sent.
 - [ ] In bed, everything connected, no play: roll around for two minutes and look at the DG-LAB page. Nothing should drop.
 - [ ] *Stories → Strengths*: change a number, press *Try*, feel it. Each output, and one zap.
-- [ ] During *Test round*, press B2 once while something runs: everything goes off and climbs back lower.
+- [ ] During *Test round*, press B2 once while something runs: everything goes off and climbs back.
 - [ ] During *Test round*, press B2 three times: everything goes off and it ends gently.
 - [ ] *Story → Test round → Start*: do what it says, but once let your hands come down when they should stay up.
 - [ ] *Copy the report* and paste it into the chat, with anything that felt off.

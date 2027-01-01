@@ -485,8 +485,7 @@ Plan:
 
 **Your graphics card is full?** A story never asks the AI model. Once all its lines are recorded, it doesn't need the voice
 model either.
-**Close?** Press B2 once (in the breath round: a quick tap). Everything goes off for a moment and climbs back to a little
-less than before. The story learns where your edge is, and only lets go of it where you may come.
+**Close?** Press B2 once (in the breath round: a quick tap). Everything goes off for about 20 seconds, then climbs back.
 **How strong was it?** The voice asks after every story. Two presses (too strong) turn *Today* down for the next one, three
 (too weak) turn it up.
 **You came early?** Press B2 three times, or say "I came". Everything goes off and the story ends gently, with no debt.

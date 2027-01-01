@@ -29,11 +29,11 @@ mistake with its line number.
 The first scene plays first. Scene names are yours. Every scene ends with `-> scene`, `end`, an `ask`, or a `wait`
 that has `time ->`. `needs`, `about`, `refusal` (debt for a refusal, 1 if left out), `refused`, `came` and `close` are optional.
 
-**Close:** Diara can press B2 once at any moment nothing else waits for it. Everything goes off for 12 to 20 seconds and
-climbs back, but only to 70 % of where it was too much; that top comes back slowly (3 a minute). The scene goes on
-meanwhile, so lines and zaps still come. The line from `close:` is said, if there is one. A story's own
-`on press -> edge` works as before, and teaches the same top when `[edge]` has a `level all 0`. In a scene where
-`on press` leads to the `came` scene (or `[down]`), nothing is held back any more: there he may come.
+**Close:** Diara can press B2 once at any moment nothing else waits for it. Everything goes off for 15 to 25 seconds and
+climbs back to where the story has it. The scene goes on meanwhile, so lines and zaps still come. The line from `close:`
+is said, if there is one. To keep him from coming too early, also **check him**: `ask: Are you close? | yes -> stop-one,
+no -> next, none -> stop-one`, where `[stop-one]` begins with `level all 0` and waits before it goes on. Somebody who is
+right there may not manage to answer, so no answer should mean yes.
 
 **Finishing early:** Diara can press B2 three times, or say "I came", at any moment. Everything goes off at once and the
 story goes on at the scene named in `came:`. Write that scene for exactly this: he came without your word. Without

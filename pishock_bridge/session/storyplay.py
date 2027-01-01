@@ -31,11 +31,8 @@ LOUD_DB = 14
 QUIET_DB = -55              # a headset that mutes silence reads far lower: then this is the quiet
 CAME_S = 2.5                # three presses of B2 within this time: he came
 CAME_WORDS = ("i came", "i just came", "i have come", "i finished")   # not "I'm coming": nothing goes off in that moment
-CLOSE_S = (12.0, 20.0)      # "I am close": everything is off this long ...
-CLOSE_BACK_S = 15.0         # ... and climbs back this slowly ...
-CLOSE_KEEPS = 0.7           # ... but only to this share of where it was too much ...
-CLOSE_FLOOR = 25.0          # ... and never below this top ...
-CLOSE_GIVES = 3.0           # ... which comes back by this much a minute
+CLOSE_S = (15.0, 25.0)      # "I am close": everything is off this long ...
+CLOSE_BACK_S = 15.0         # ... and climbs back to where the story has it this slowly
 TAP_S = 0.4                 # in the breath round a hold is a breath, so only a real tap means "I am close"
 RAMP_S = 10.0               # an output that comes back climbs to its level again
 BURST_S = 1.5
@@ -174,8 +171,6 @@ class StoryRun(LiveRun):
         self.offline: dict[str, bool] = {}              # output id -> gone right now
         self.back: dict[str, float] = {}                # output id -> when it came back
         self.looked = 0.0
-        self.top = 100.0                                # the strongest a story gets, after "I am close"
-        self.topped = time.monotonic()
         self.close_from = time.monotonic()              # presses before this meant something else
         self.close_until = 0.0
         self.close_last = ""
@@ -383,8 +378,6 @@ class StoryRun(LiveRun):
                 continue
             if self._happened(event, since, now):
                 self.free = False
-                if event == "press" and self._backs_off(target):
-                    self._learn_top("press")
                 if event in ("moved", "left", "right"):
                     self.slips += event == "moved"
                     self.position = ""                   # a new "ready" is needed before it counts again
@@ -392,8 +385,8 @@ class StoryRun(LiveRun):
 
     # ------------------------------------------------------------ "I am close"
     def _watch_close(self, now: float) -> None:
-        """One brief press of B2 that nothing waits for: he is close. Everything goes off, then climbs back to a
-        little less than what was too much. Each one teaches the story where his edge is tonight."""
+        """One brief press of B2 that nothing waits for: he is close. Everything goes off, then climbs back to
+        where the story has it. Nothing gets weaker for it: he only gets the time he needs."""
         if self.finished or self.state != "playing" or self.counting == "ready" or self.asking or "press" in self.watch:
             self.close_from = now
         else:
@@ -401,23 +394,14 @@ class StoryRun(LiveRun):
             if any(held <= most for held in self.pressed("B2", self.close_from)):
                 self.close_from = now
                 if now >= self.close_until:
-                    self._learn_top("close")
+                    self.note("close", at=max(self.levels.values(), default=0))
                     self._close_line()
                 self.close_until = now + self.dice.uniform(*CLOSE_S) * self.pace
                 for key in self.levels:
                     self._send(self.cfg.output(key), 0)
-        if self.top < 100:
-            self.top = min(100.0, self.top + CLOSE_GIVES * (now - self.topped) / 60)
-        self.topped = now
-        if self.top < 100 or now < self.close_until + CLOSE_BACK_S * self.pace:
+        if self.close_until and now < self.close_until + CLOSE_BACK_S * self.pace + 1:     # + 1: the last step counts
             for key, strength in list(self.levels.items()):
                 self._set(self.cfg.output(key), strength)
-
-    def _learn_top(self, how: str) -> None:
-        at = min(self.top, max(self.levels.values(), default=0))
-        self.note("close", at=round(at), how=how)
-        if at > 0:
-            self.top = min(self.top, max(CLOSE_FLOOR, at * CLOSE_KEEPS))
 
     def _close_line(self) -> None:
         if not self.story.headers.get("close"):
@@ -425,15 +409,6 @@ class StoryRun(LiveRun):
         options = book.versions(self.story.headers["close"])
         self.close_last = self.dice.choice([o for o in options if o != self.close_last] or options)
         self.hub.play_speak(self.close_last, "tease")
-
-    def _backs_off(self, scene: str) -> bool:
-        """A scene that turns everything off: the story's own answer to "I am close"."""
-        return any(s.verb == "level" and s.name == "all" and s.number == 0
-                   for s in getattr(self.story.scenes.get(scene), "steps", ()))
-
-    def _may_come(self) -> bool:
-        """In a scene where a press means "I came", nothing holds back any more."""
-        return bool(self.story.came) and self.watch.get("press", ("",))[0] == self.story.came
 
     def _has_come(self, now: float) -> bool:
         """Three brief presses of B2 in a row, or saying it. Counts once, and not after he was told to come."""
@@ -583,7 +558,7 @@ class StoryRun(LiveRun):
     def _set(self, output, strength: float) -> None:
         self.levels[output.id] = round(strength)
         now = time.monotonic()
-        percent = self._percent(output, strength if self._may_come() else min(strength, self.top))
+        percent = self._percent(output, strength)
         if now < self.close_until:
             percent = 0
         elif now < self.close_until + CLOSE_BACK_S * self.pace:
